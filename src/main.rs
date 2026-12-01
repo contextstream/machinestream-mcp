@@ -35,6 +35,9 @@ enum Command {
         /// Turn remote checks on without asking (they are billed in Context Credits by run time).
         #[arg(long)]
         enable_remote_checks: bool,
+        /// Turn extra languages on (Java/Kotlin, .NET, Ruby, PHP, C/C++, Bun, Deno, Dart, Elixir, Zig, Swift).
+        #[arg(long)]
+        more_engines: bool,
         /// Do not sign in.
         #[arg(long)]
         skip_login: bool,
@@ -179,6 +182,7 @@ fn main() -> anyhow::Result<()> {
                 yes,
                 client,
                 enable_remote_checks,
+                more_engines,
                 skip_login,
                 no_browser,
             }) => {
@@ -188,6 +192,7 @@ fn main() -> anyhow::Result<()> {
                         yes,
                         clients: client,
                         enable_remote_checks,
+                        enable_more_engines: more_engines,
                         skip_login,
                         no_browser,
                     },

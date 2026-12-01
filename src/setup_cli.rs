@@ -26,6 +26,8 @@ pub struct SetupArgs {
     pub clients: Vec<Client>,
     /// Turn remote checks on without asking.
     pub enable_remote_checks: bool,
+    /// Turn extra languages on without asking (or in addition to auto-detected project languages).
+    pub enable_more_engines: bool,
     /// Do not sign in.
     pub skip_login: bool,
     /// Print the sign-in link without opening a browser.
@@ -128,6 +130,20 @@ fn short(path: &Path, home: &Path) -> String {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
     }
+}
+
+/// Decide whether setup should turn on the extra-languages switch (`more_engines`)
+/// based on the current folder's detected manifests or an explicit `--more-engines` flag.
+pub fn extra_languages_to_enable(
+    root: &Path,
+    checks: &mcp_client::remote_checks::RemoteChecks,
+    requested: bool,
+) -> (bool, Vec<String>) {
+    let detected = mcp_tools::domains::remote_checks::local_languages(Some(root), checks)
+        .map(|project| project.more)
+        .unwrap_or_default();
+    let should_enable = checks.more_engines != Some(true) && (requested || !detected.is_empty());
+    (should_enable, detected)
 }
 
 fn step(ok: bool, text: &str) {
@@ -278,16 +294,71 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                 if let Some(balance) = checks.balance_line() {
                     println!("       {balance}.");
                 }
+                let (needs_more, detected_more) =
+                    extra_languages_to_enable(root, &checks, args.enable_more_engines);
+                if needs_more {
+                    if !detected_more.is_empty() {
+                        println!(
+                            "       Detected {} in this folder (uses MachineStream's extra languages).",
+                            detected_more.join(", ")
+                        );
+                    }
+                    let agree_more = args.enable_more_engines
+                        || args.enable_remote_checks
+                        || (!scripted
+                            && yes(asker.as_mut().and_then(|asker| {
+                                asker.ask("  Turn extra languages on now? [y/N] ")
+                            })));
+                    if agree_more {
+                        let (workspace, _) = engine.scope().await;
+                        match mcp_tools::domains::remote_checks::settings(
+                            &engine.client,
+                            workspace.as_deref(),
+                            None,
+                            Some(true),
+                        )
+                        .await
+                        {
+                            Ok(now) if now.more_engines == Some(true) => {
+                                step(true, "Extra languages: on");
+                            }
+                            Ok(_) => step(
+                                false,
+                                "Extra languages are still off: the change was not applied",
+                            ),
+                            Err(error) => step(
+                                false,
+                                &format!(
+                                    "Extra languages could not be turned on ({})",
+                                    status::short_error(&engine.redact(&error.to_string()))
+                                ),
+                            ),
+                        }
+                    } else {
+                        step(
+                            false,
+                            "Extra languages: off. Turn them on any time with: machinestream-mcp setup --more-engines",
+                        );
+                    }
+                }
                 ready = true;
             }
             Ok(checks) if !checks.available => {
                 step(false, "Remote checks are unavailable for this account");
             }
             Ok(checks) => {
+                let (needs_more, detected_more) =
+                    extra_languages_to_enable(root, &checks, args.enable_more_engines);
                 println!("  Remote checks are off for this account. Turning them on means checks your agent sends run remotely, billed in Context Credits by run time.");
                 println!("       {}", checks.price_line());
                 if let Some(balance) = checks.balance_line() {
                     println!("       {balance}.");
+                }
+                if !detected_more.is_empty() && needs_more {
+                    println!(
+                        "       Detected {} in this folder; extra languages will be enabled along with remote checks.",
+                        detected_more.join(", ")
+                    );
                 }
                 println!("       Details: {}", config::PRICING_URL);
                 let agreed = args.enable_remote_checks
@@ -297,16 +368,20 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                             .and_then(|asker| asker.ask("  Turn remote checks on now? [y/N] "))));
                 if agreed {
                     let (workspace, _) = engine.scope().await;
+                    let more_arg = needs_more.then_some(true);
                     match mcp_tools::domains::remote_checks::settings(
                         &engine.client,
                         workspace.as_deref(),
                         Some(true),
-                        None,
+                        more_arg,
                     )
                     .await
                     {
                         Ok(now) if now.enabled => {
                             step(true, "Remote checks: on");
+                            if needs_more && now.more_engines == Some(true) {
+                                step(true, "Extra languages: on");
+                            }
                             ready = true;
                         }
                         Ok(_) => step(
@@ -440,5 +515,46 @@ mod tests {
             "~/.cursor/mcp.json"
         );
         assert_eq!(short(Path::new("/etc/x"), home), "/etc/x");
+    }
+
+    #[test]
+    fn setup_auto_detects_extra_languages_in_project_folder() {
+        let checks = |more_engines: bool| -> mcp_client::remote_checks::RemoteChecks {
+            serde_json::from_value(serde_json::json!({
+                "tool": "check",
+                "enabled": false,
+                "available": true,
+                "more_engines": more_engines,
+                "pricing": {"credits_per_10s": 20, "unit": "Context Credits", "billing": "run_time", "free": []},
+                "credits": {"available": 10000, "no_charge": false},
+                "languages": [
+                    {"id": "rust", "name": "Rust", "tools": "cargo", "more": false, "markers": ["Cargo.toml"]},
+                    {"id": "ruby", "name": "Ruby", "tools": "rspec", "more": true, "markers": ["Gemfile"]}
+                ]
+            }))
+            .unwrap()
+        };
+
+        let rust_dir = tempfile::tempdir().unwrap();
+        std::fs::write(rust_dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        assert_eq!(
+            extra_languages_to_enable(rust_dir.path(), &checks(false), false),
+            (false, Vec::<String>::new())
+        );
+        assert_eq!(
+            extra_languages_to_enable(rust_dir.path(), &checks(false), true),
+            (true, Vec::<String>::new())
+        );
+
+        let ruby_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ruby_dir.path().join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+        assert_eq!(
+            extra_languages_to_enable(ruby_dir.path(), &checks(false), false),
+            (true, vec!["Ruby".to_string()])
+        );
+        assert_eq!(
+            extra_languages_to_enable(ruby_dir.path(), &checks(true), false),
+            (false, vec!["Ruby".to_string()])
+        );
     }
 }
