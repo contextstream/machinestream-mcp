@@ -18,7 +18,7 @@ use mcp_client::checkout_snapshot::CheckoutSnapshot;
 use mcp_client::command_hints;
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_tools::domains::hosted_tools::{
-    begin_snapshot, call_api, call_id_of, drive_stream, enrich_frame_diagnostics,
+    begin_snapshot, call_api, call_id_of, drive_run, enrich_frame_diagnostics,
     format_diagnostic_report, repo_key_of, stream_call, CallRefusal, HostedTool, ADD_CREDITS,
     CREDIT_MESSAGE,
 };
@@ -58,6 +58,8 @@ pub enum CheckEvent {
     Output { index: usize, bytes: Vec<u8> },
     /// The service is still working on it.
     Heartbeat { index: usize },
+    /// A message from the client about the connection.
+    Notice { index: usize, message: String },
     /// A step of a multi-step check started.
     Stage {
         index: usize,
@@ -366,6 +368,7 @@ fn failures_of(frame: &Value) -> Vec<Value> {
 struct Issued {
     index: usize,
     data: Value,
+    arguments: Value,
 }
 
 /// Run `specs` remotely against one snapshot of the checkout, and return one result per
@@ -376,6 +379,17 @@ pub async fn run_checks(
     specs: &[CheckSpec],
     options: &RunOptions,
     events: Option<UnboundedSender<CheckEvent>>,
+) -> Vec<CheckResult> {
+    run_checks_with_stop(engine, store, specs, options, events, frames::Stop::never()).await
+}
+
+pub(crate) async fn run_checks_with_stop(
+    engine: &Arc<Engine>,
+    store: &RunStore,
+    specs: &[CheckSpec],
+    options: &RunOptions,
+    events: Option<UnboundedSender<CheckEvent>>,
+    stop: frames::Stop,
 ) -> Vec<CheckResult> {
     let ids: Vec<String> = specs.iter().map(|_| runlog::new_id()).collect();
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -397,6 +411,7 @@ pub async fn run_checks(
         &mut repo_name,
         &mut withheld,
         &mut tree,
+        stop,
     );
     let (price, ()) = tokio::join!(price, remote);
 
@@ -466,6 +481,7 @@ async fn remote_attempt(
     repo_name: &mut String,
     withheld: &mut Vec<WithheldPath>,
     tree: &mut Option<String>,
+    stop: frames::Stop,
 ) {
     let all = |outcomes: &mut [Option<Outcome>], away: TurnedAway| {
         for outcome in outcomes.iter_mut().filter(|outcome| outcome.is_none()) {
@@ -500,6 +516,7 @@ async fn remote_attempt(
         *repo_name = name.to_string();
     }
 
+    let checkout = pending.identity.clone();
     let calls = specs.iter().enumerate().map(|(index, spec)| {
         let folder = resolve_cwd(&pending.folder, spec.cwd.as_deref());
         let tool = &tool;
@@ -537,14 +554,22 @@ async fn remote_attempt(
                         .unwrap_or_else(|| "the call was not taken".to_string()),
                 ),
             });
-            (index, folder, answer)
+            (
+                index,
+                folder,
+                answer.map(|data| Issued {
+                    index,
+                    data,
+                    arguments,
+                }),
+            )
         }
     });
     let mut issued = Vec::new();
     for (index, folder, answer) in join_all(calls).await {
         folders[index] = folder;
         match answer {
-            Ok(data) => issued.push(Issued { index, data }),
+            Ok(call) => issued.push(call),
             Err(away) => outcomes[index] = turned(away),
         }
     }
@@ -574,11 +599,35 @@ async fn remote_attempt(
         let capture = store.capture(&ids[call.index]);
         let workspace = workspace.as_deref();
         let project = project.as_deref();
+        let stop = stop.clone();
+        let tool = &tool;
+        let checkout = &checkout;
         async move {
+            let call_again = || async {
+                call_api(
+                    &engine.client,
+                    &engine.session,
+                    tool,
+                    &call.arguments,
+                    Some(checkout.clone()),
+                )
+                .await
+                .map_err(|refusal| engine.redact(&refusal.reason()))
+            };
             let index = call.index;
             (
                 index,
-                drive(engine, snapshot, call, capture, events, workspace, project).await,
+                drive(
+                    engine,
+                    snapshot,
+                    &call,
+                    capture,
+                    events,
+                    (workspace, project),
+                    stop,
+                    call_again,
+                )
+                .await,
             )
         }
     });
@@ -588,14 +637,16 @@ async fn remote_attempt(
 }
 
 /// Drive one call's stream to its result, saving the output as it arrives.
-async fn drive(
+#[allow(clippy::too_many_arguments)]
+async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
     engine: &Engine,
     snapshot: &CheckoutSnapshot,
-    call: Issued,
+    call: &Issued,
     mut capture: Capture,
     events: Option<&UnboundedSender<CheckEvent>>,
-    workspace: Option<&str>,
-    project: Option<&str>,
+    scope: (Option<&str>, Option<&str>),
+    stop: frames::Stop,
+    call_again: impl FnMut() -> Fut,
 ) -> Outcome {
     let index = call.index;
     let stream = match stream_call(&call.data) {
@@ -616,6 +667,7 @@ async fn drive(
                     capture.push(&bytes);
                     CheckEvent::Output { index, bytes }
                 }
+                Event::Notice(message) => CheckEvent::Notice { index, message },
                 Event::Heartbeat => CheckEvent::Heartbeat { index },
                 Event::StageProgress {
                     stage,
@@ -635,19 +687,31 @@ async fn drive(
         }
     };
     let (result, ()) = tokio::join!(
-        drive_stream(&stream, snapshot, Delivery::Streamed, sender),
+        drive_run(
+            &stream,
+            snapshot,
+            Delivery::Streamed,
+            sender,
+            stop,
+            call_again
+        ),
         pump
     );
     let wall = started.elapsed();
     let wrote = capture.bytes > 0;
-    match verdict(result, wrote) {
+    let (frame, answered) = match result {
+        Ok(run) => (Ok(run.frame), run.joined_call),
+        Err(failure) => (Err(failure.words()), None),
+    };
+    match verdict(frame, wrote) {
         Verdict::Ran(mut frame) => {
+            let answered = answered.as_ref().unwrap_or(&call.data);
             enrich_frame_diagnostics(
                 &engine.client,
-                call_id_of(&call.data),
-                workspace,
-                project,
-                repo_key_of(&call.data),
+                call_id_of(answered),
+                scope.0,
+                scope.1,
+                repo_key_of(answered),
                 &mut frame,
             )
             .await;

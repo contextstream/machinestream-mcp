@@ -3,7 +3,7 @@
   "name": "io.github.contextstream/machinestream-mcp",
   "title": "MachineStream",
   "description": "Remote builds, tests, lints and type checks for AI coding agents, on your exact checkout.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "repository": {
     "url": "https://github.com/contextstream/machinestream-mcp",
     "source": "github"
@@ -23,7 +23,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@contextstream/machinestream-mcp",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "transport": {
         "type": "stdio"
       },

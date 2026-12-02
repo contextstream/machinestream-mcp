@@ -1,7 +1,7 @@
 {
   "name": "@contextstream/machinestream-mcp",
   "mcpName": "io.github.contextstream/machinestream-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server for MachineStream: remote builds, tests, lints and type checks for AI coding agents",
   "type": "module",
   "license": "MIT",

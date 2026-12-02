@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- When a connection breaks during a remote check, the client can rejoin the same run and resume after the last output it received.
+- Setup now detects projects that need extra languages, supports `--more-engines`, and reports whether the current repository is ready for remote checks.
+
 ## 0.1.0
 
 The first version.

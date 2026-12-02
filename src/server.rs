@@ -487,7 +487,9 @@ async fn forward_progress(
                 false,
                 format!("still running ({} s)", started.elapsed().as_secs()),
             ),
-            CheckEvent::Stage { index, message, .. } => (index, true, message),
+            CheckEvent::Stage { index, message, .. } | CheckEvent::Notice { index, message } => {
+                (index, true, message)
+            }
             CheckEvent::LocalFallback { index, reason } => (
                 index,
                 true,

@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "machinestream-mcp",
   "display_name": "MachineStream",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run builds, tests, lints and type checks remotely, on the exact state of your checkout.",
   "long_description": "MachineStream runs an AI coding agent's tests, type checks, linters and builds remotely, on the exact state of your checkout (committed, uncommitted and untracked files), and returns the same exit code and output a local run gives. This extension adds five tools: `check` runs one command, `check_parallel` runs several against one snapshot, `status` says whether checks are ready and what they cost, `setup` signs you in and turns checks on when you agree, and `run_output` reads a saved run. When the service cannot run a command it says so, and the command runs on your machine as before. Checks are billed in Context Credits by run time; see https://machinestream.io/pricing.",
   "author": {

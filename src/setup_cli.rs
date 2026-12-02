@@ -570,7 +570,11 @@ mod tests {
         };
 
         let rust_dir = tempfile::tempdir().unwrap();
-        std::fs::write(rust_dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        std::fs::write(
+            rust_dir.path().join("Cargo.toml"),
+            "[package]\nname=\"demo\"\n",
+        )
+        .unwrap();
         assert_eq!(
             extra_languages_to_enable(rust_dir.path(), &checks(false), false),
             (false, Vec::<String>::new())
@@ -581,7 +585,11 @@ mod tests {
         );
 
         let ruby_dir = tempfile::tempdir().unwrap();
-        std::fs::write(ruby_dir.path().join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+        std::fs::write(
+            ruby_dir.path().join("Gemfile"),
+            "source 'https://rubygems.org'\n",
+        )
+        .unwrap();
         assert_eq!(
             extra_languages_to_enable(ruby_dir.path(), &checks(false), false),
             (true, vec!["Ruby".to_string()])

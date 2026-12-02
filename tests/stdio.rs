@@ -484,6 +484,45 @@ async fn a_stream_that_breaks_mid_run_is_reported_and_its_output_kept() {
 }
 
 #[tokio::test]
+async fn a_kept_check_rejoins_after_a_cut_with_its_exact_output_and_exit() {
+    let (fake, _sandbox, mut client) = signed_in().await;
+    let result = client
+        .call_with_progress(
+            "check",
+            json!({"command": "fixture rejoin", "fresh": true}),
+            "cut",
+        )
+        .await;
+    let answer = &result["structuredContent"];
+    assert_eq!(answer["where"], "remote", "{result}");
+    assert_eq!(answer["exit_code"], 7);
+    assert_eq!(
+        std::fs::read_to_string(answer["log_path"].as_str().unwrap()).unwrap(),
+        "before the break\nafter the break\n"
+    );
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    let hellos = fake.hellos();
+    assert_eq!(hellos.len(), 2);
+    assert!(hellos[0]["run_key"]
+        .as_str()
+        .is_some_and(|key| !key.is_empty()));
+    assert!(hellos[0].get("have").is_none());
+    assert!(hellos[1]["have"].as_u64().unwrap() > 0);
+    assert_ne!(hellos[0]["id"], hellos[1]["id"]);
+    assert_eq!(
+        client
+            .progress("cut")
+            .iter()
+            .filter(|line| line.contains("joining the run again"))
+            .count(),
+        1
+    );
+    client.stop().await;
+}
+
+#[tokio::test]
 async fn parallel_checks_share_one_snapshot_and_run_together() {
     let (fake, sandbox, mut client) = signed_in().await;
     std::fs::write(

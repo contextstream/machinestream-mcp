@@ -1,6 +1,6 @@
 [package]
 name = "machinestream-mcp"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -23,10 +23,10 @@ path = "src/lib.rs"
 [dependencies]
 # The remote-check engine (snapshot, stream protocol, catalog, device login) is shared
 # with the ContextStream MCP server so results stay identical. See docs/design.md.
-mcp-client = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.103" }
-mcp-tools = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.103" }
-mcp-session = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.103" }
-mcp-types = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.103" }
+mcp-client = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.137" }
+mcp-tools = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.137" }
+mcp-session = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.137" }
+mcp-types = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.137" }
 
 rmcp = { version = "3.11", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "elicitation"] }
 tokio = { version = "1.43", features = ["full"] }

@@ -172,16 +172,24 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
                     // A reader that went away is no reason to stop the run.
                     let _ = stdout.write_all(&bytes).and_then(|()| stdout.flush());
                 }
-                CheckEvent::Stage { message, .. } => say(&message),
+                CheckEvent::Stage { message, .. } | CheckEvent::Notice { message, .. } => {
+                    say(&message)
+                }
                 CheckEvent::Heartbeat { .. } | CheckEvent::LocalFallback { .. } => {}
             }
         }
     });
     let store = RunStore::default();
     let specs = [spec];
+    let (stopper, stop) = mcp_client::frames::stop_switch();
+    let run = check::run_checks_with_stop(&engine, &store, &specs, &options, Some(events), stop);
+    tokio::pin!(run);
     let mut results = tokio::select! {
-        results = check::run_checks(&engine, &store, &specs, &options, Some(events)) => results,
+        results = &mut run => results,
         _ = tokio::signal::ctrl_c() => {
+            stopper.stop();
+            // Give an open stream time to send the service its normal stop frame.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut run).await;
             say("interrupted");
             return 130;
         }

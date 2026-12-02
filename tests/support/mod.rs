@@ -431,6 +431,25 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
         return;
     }
     match words.get(1).copied() {
+        Some("rejoin") => {
+            let kept = br#"{"type":"info","kept":true}"#;
+            let first = b"before the break\n";
+            if hello.get("have").is_none() {
+                send_frame(&mut sink, b'J', kept).await;
+                send_frame(&mut sink, b'O', first).await;
+                // Drop the socket before the result, without a closing handshake.
+                return;
+            }
+            let have = encode_frame(b'J', kept).len() + encode_frame(b'O', first).len();
+            let first_hello = state.hellos.lock().unwrap()[0].clone();
+            if hello["have"] != have || hello["run_key"] != first_hello["run_key"] {
+                return;
+            }
+            let joined = json!({"type": "info", "joined": true, "have": have});
+            send_frame(&mut sink, b'J', &serde_json::to_vec(&joined).unwrap()).await;
+            send_frame(&mut sink, b'O', b"after the break\n").await;
+            send_frame(&mut sink, b'J', &result(json!({"ran": true, "exit": 7}))).await;
+        }
         Some("echo") => {
             let text = words[2..].join(" ");
             let first = state
