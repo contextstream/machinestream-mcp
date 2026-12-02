@@ -146,6 +146,32 @@ pub fn extra_languages_to_enable(
     (should_enable, detected)
 }
 
+/// Format an instant Day-1 repo proof line showing which detected languages in `root`
+/// are ready for remote checks right now.
+pub fn repo_ready_summary(
+    root: &Path,
+    checks: &mcp_client::remote_checks::RemoteChecks,
+) -> Option<String> {
+    let project = mcp_tools::domains::remote_checks::local_languages(Some(root), checks)?;
+    let mut active = project.standard.clone();
+    if checks.more_engines == Some(true) {
+        active.extend(project.more.iter().cloned());
+    }
+    if active.is_empty() && project.more.is_empty() {
+        return None;
+    }
+    if active.is_empty() {
+        return Some(format!(
+            "This repo: {} detected (run `machinestream-mcp setup --more-engines` to enable remote checks)",
+            project.more.join(", ")
+        ));
+    }
+    Some(format!(
+        "This repo: {} ready on MachineStream (cached repeats & idle VMs cost $0)",
+        active.join(", ")
+    ))
+}
+
 fn step(ok: bool, text: &str) {
     println!("  [{}] {text}", if ok { "ok" } else { "--" });
 }
@@ -286,6 +312,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
 
     // 4. The price, the balance, and remote checks (only after a yes).
     let mut ready = false;
+    let mut repo_proof: Option<String> = None;
     if let Some(engine) = Engine::connect(&settings, root).await {
         match engine.refresh_status().await {
             Ok(checks) if checks.enabled => {
@@ -294,6 +321,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                 if let Some(balance) = checks.balance_line() {
                     println!("       {balance}.");
                 }
+                let mut effective_checks = checks.clone();
                 let (needs_more, detected_more) =
                     extra_languages_to_enable(root, &checks, args.enable_more_engines);
                 if needs_more {
@@ -321,6 +349,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                         {
                             Ok(now) if now.more_engines == Some(true) => {
                                 step(true, "Extra languages: on");
+                                effective_checks = now;
                             }
                             Ok(_) => step(
                                 false,
@@ -341,6 +370,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                         );
                     }
                 }
+                repo_proof = repo_ready_summary(root, &effective_checks);
                 ready = true;
             }
             Ok(checks) if !checks.available => {
@@ -382,6 +412,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                             if needs_more && now.more_engines == Some(true) {
                                 step(true, "Extra languages: on");
                             }
+                            repo_proof = repo_ready_summary(root, &now);
                             ready = true;
                         }
                         Ok(_) => step(
@@ -420,6 +451,9 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     }
 
     println!();
+    if let Some(proof) = repo_proof {
+        println!("{proof}");
+    }
     if ready && !chosen.is_empty() {
         println!("Ready. Restart your agent, open a project and say: \"Run my tests with MachineStream.\"");
     } else if ready {
@@ -555,6 +589,14 @@ mod tests {
         assert_eq!(
             extra_languages_to_enable(ruby_dir.path(), &checks(true), false),
             (false, vec!["Ruby".to_string()])
+        );
+        assert_eq!(
+            repo_ready_summary(rust_dir.path(), &checks(false)).as_deref(),
+            Some("This repo: Rust ready on MachineStream (cached repeats & idle VMs cost $0)")
+        );
+        assert_eq!(
+            repo_ready_summary(ruby_dir.path(), &checks(true)).as_deref(),
+            Some("This repo: Ruby ready on MachineStream (cached repeats & idle VMs cost $0)")
         );
     }
 }
