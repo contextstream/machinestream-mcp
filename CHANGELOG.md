@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2
+
+This release contains security fixes. We recommend that everyone updates.
+
+- Git is asked only about a real checkout, never about a folder inside it that merely looks like a repository.
+- Tool versions for a warm-up are asked in your home folder and not in the repository.
+- What the service says for you during a run, such as a missing library on its machine, is shown as a notice.
+- The code shared with the ContextStream MCP server is now that of its 1.0.203, and `serde_json` is 1.0.157.
+
 ## 0.1.1
 
 - When a connection breaks during a remote check, the client can rejoin the same run and resume after the last output it received.

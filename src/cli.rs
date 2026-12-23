@@ -450,7 +450,7 @@ fn bytes_text(bytes: u64) -> String {
 }
 
 fn git_lines(root: &Path, args: &[&str]) -> Vec<String> {
-    std::process::Command::new("git")
+    mcp_types::git::command()
         .args(args)
         .current_dir(root)
         .output()

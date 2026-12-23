@@ -1072,7 +1072,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "machinestream-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1122,8 +1122,8 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-client"
-version = "1.0.137"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.137#309243c9592d531e1380965139dd70dcc4d4f145"
+version = "1.0.203"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.203#4bacd34b533b5dc1b109b7d87b3f3b05b28b9e3f"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1158,8 +1158,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-model-registry"
-version = "1.0.137"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.137#309243c9592d531e1380965139dd70dcc4d4f145"
+version = "1.0.203"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.203#4bacd34b533b5dc1b109b7d87b3f3b05b28b9e3f"
 dependencies = [
  "mcp-types",
  "serde",
@@ -1168,8 +1168,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-session"
-version = "1.0.137"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.137#309243c9592d531e1380965139dd70dcc4d4f145"
+version = "1.0.203"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.203#4bacd34b533b5dc1b109b7d87b3f3b05b28b9e3f"
 dependencies = [
  "chrono",
  "dashmap",
@@ -1188,8 +1188,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-tools"
-version = "1.0.137"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.137#309243c9592d531e1380965139dd70dcc4d4f145"
+version = "1.0.203"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.203#4bacd34b533b5dc1b109b7d87b3f3b05b28b9e3f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1217,6 +1217,7 @@ dependencies = [
  "tiktoken-rs",
  "tokio",
  "tracing",
+ "unicode-segmentation",
  "urlencoding",
  "uuid",
  "which",
@@ -1224,8 +1225,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-types"
-version = "1.0.137"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.137#309243c9592d531e1380965139dd70dcc4d4f145"
+version = "1.0.203"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.203#4bacd34b533b5dc1b109b7d87b3f3b05b28b9e3f"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2406,6 +2407,12 @@ checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "untrusted"

@@ -667,7 +667,11 @@ async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
                     capture.push(&bytes);
                     CheckEvent::Output { index, bytes }
                 }
-                Event::Notice(message) => CheckEvent::Notice { index, message },
+                Event::Notice(message) | Event::Info(message) => {
+                    CheckEvent::Notice { index, message }
+                }
+                // Files are sent only to a call that asks for them, and none here does.
+                Event::Artifact(_) | Event::ArtifactData(_) => continue,
                 Event::Heartbeat => CheckEvent::Heartbeat { index },
                 Event::StageProgress {
                     stage,
@@ -921,7 +925,7 @@ async fn run_locally(
 
 /// The folder a local run starts in: the repository's root joined with the result's folder.
 async fn local_dir(root: &Path, result: &CheckResult) -> std::path::PathBuf {
-    let top = tokio::process::Command::new("git")
+    let top = tokio::process::Command::from(mcp_types::git::command())
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(root)
         .stdin(std::process::Stdio::null())
