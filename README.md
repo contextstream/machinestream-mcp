@@ -279,7 +279,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 
 `run` falls back to this machine when the command is not run remotely, as the shell would have run it. `--no-local` exits with status 75 instead.
 
-`setup` takes `--yes` (connect every client found, never turn on anything that costs), `--client a,b`, `--enable-remote-checks` and `--skip-login` for scripts.
+`setup` takes `--yes` (connect every client found, never turn on anything that costs), `--client a,b`, `--enable-remote-checks`, `--more-engines` (turn on the extra languages), `--skip-login` and `--no-browser` for scripts. If the folder uses one of the extra languages, turning remote checks on turns those languages on too.
 
 ## Configuration
 
