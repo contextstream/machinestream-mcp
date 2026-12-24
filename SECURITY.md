@@ -12,6 +12,7 @@ We will acknowledge the report, confirm its scope, coordinate a fix and its disc
 - **The saved login** (`~/.contextstream/credentials.json`) is written with owner-only permissions, through a temporary file, and never through a symlink.
 - **Your checkout.** A check sends a snapshot of it. What is sent, what is withheld and the switches that turn it off are in the README under "What leaves your machine"; `machinestream-mcp doctor --explain-upload` shows it for the current folder without sending anything.
 - **Saved output.** Each run's output is kept in `~/.cache/machinestream/runs` with owner-only permissions. Over HTTP each account's runs are kept in a folder of their own.
+- **States that passed.** The changed and new files of a passing check are kept in `~/.cache/machinestream/green`, in folders only you can read, so that you can go back to them. They are never sent. Files that look like a credential are not kept. Going back writes only inside the checkout, never through a link that leads out of it, and never over a file whose present content was not kept first. None of this exists over HTTP.
 - **Commands.** The server sends commands to the service. It runs a command on your machine only when you set `MACHINESTREAM_LOCAL_FALLBACK=1`, and never over HTTP.
 
 ## The HTTP transport

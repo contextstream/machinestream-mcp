@@ -15,6 +15,17 @@ async fn signed_in() -> (Fake, Sandbox, McpClient) {
     (fake, sandbox, client)
 }
 
+/// What this server lists itself, before the catalog's tools.
+const OWN_TOOLS: [&str; 7] = [
+    "check",
+    "check_parallel",
+    "status",
+    "setup",
+    "run_output",
+    "last_green",
+    "restore_last_green",
+];
+
 fn tool_names(list: &Value) -> Vec<String> {
     list["result"]["tools"]
         .as_array()
@@ -31,21 +42,14 @@ async fn lists_its_own_tools_and_the_catalogs() {
     let mut names = Vec::new();
     for _ in 0..20 {
         names = tool_names(&client.request("tools/list", json!({})).await);
-        if names.len() > 5 {
+        if names.iter().any(|name| name == "echo") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
         names,
-        [
-            "check",
-            "check_parallel",
-            "status",
-            "setup",
-            "run_output",
-            "echo"
-        ],
+        [&OWN_TOOLS[..], &["echo"]].concat(),
         "the catalog's own check is not listed twice"
     );
     let list = client.request("tools/list", json!({})).await;
@@ -423,8 +427,7 @@ async fn signed_out_everything_names_the_next_step() {
 
     let names = tool_names(&client.request("tools/list", json!({})).await);
     assert_eq!(
-        names,
-        ["check", "check_parallel", "status", "setup", "run_output"],
+        names, OWN_TOOLS,
         "without an account only the server's own tools are listed"
     );
 
@@ -620,8 +623,8 @@ async fn setup_signs_in_then_turns_checks_on_only_when_asked() {
     .unwrap();
     let mut client = McpClient::start(sandbox.command(&fake, None)).await;
     assert_eq!(
-        tool_names(&client.request("tools/list", json!({})).await).len(),
-        5
+        tool_names(&client.request("tools/list", json!({})).await),
+        OWN_TOOLS
     );
 
     // Not signed in: the sign-in is started, approved (by the fake) and picked up in the call.

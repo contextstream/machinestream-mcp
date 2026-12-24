@@ -365,6 +365,9 @@ impl HttpServer {
             answer["result"]["serverInfo"]["name"], "machinestream",
             "{answer}"
         );
+        let told = answer["result"]["instructions"].as_str().unwrap();
+        assert!(told.contains("`check`"), "{told}");
+        assert!(!told.contains("last_green"), "not over HTTP: {told}");
         let session = session.expect("a session id");
         self.post(
             Some(&session),
@@ -447,6 +450,24 @@ async fn http_serves_several_accounts_and_keeps_their_runs_apart() {
         check["result"]["structuredContent"]["passed"], true,
         "{check}"
     );
+
+    // Several accounts share these files, so none may put another state of them in place.
+    let (_, list) = server
+        .post(
+            Some(&alpha),
+            Some(KEY),
+            None,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+        )
+        .await;
+    let listed = list["result"]["tools"].to_string();
+    assert!(listed.contains("run_output"), "{listed}");
+    assert!(!listed.contains("last_green"), "{listed}");
+    for tool in ["last_green", "restore_last_green"] {
+        let refused = server.call(&alpha, Some(KEY), None, tool, json!({})).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+    }
+    assert!(!sandbox.cache().join("green").exists());
 
     // One account's saved runs are not shown to another.
     let own = server

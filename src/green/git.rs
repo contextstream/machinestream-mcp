@@ -1,0 +1,563 @@
+//! The git commands Last Green needs.
+//!
+//! They read the checkout the way the engine does. What they write goes to a scratch index,
+//! to Last Green's own object store and to a staging folder, never to the repository's index,
+//! refs, objects or stash.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use mcp_client::checkout_snapshot::EMPTY_TREE;
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+
+/// Paths handed to one git command at most, and their characters together.
+const PATHS_PER_CALL: usize = 200;
+const CHARS_PER_CALL: usize = 16_000;
+/// Over this many paths, a tree is listed whole instead of asked path by path.
+const LIST_WHOLE_OVER: usize = 2000;
+/// Commits looked at to say whether one is in the history of another.
+const HISTORY: &str = "--max-count=5000";
+/// How long one git command may take. Only a filter that hangs takes this long.
+const LIMIT: Duration = Duration::from_secs(120);
+
+/// A file in a tree: its mode and the id of its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blob {
+    pub mode: String,
+    pub oid: String,
+}
+
+impl Blob {
+    pub fn is_submodule(&self) -> bool {
+        self.mode == "160000"
+    }
+}
+
+/// Where the checkout stands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Head {
+    /// `None` when no branch is checked out.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// `None` before the first commit.
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+impl Head {
+    pub async fn read(root: &Path) -> Self {
+        let line = |out: Result<Vec<u8>, String>| {
+            out.ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+                .filter(|text| !text.is_empty())
+        };
+        let (branch, commit) = tokio::join!(
+            run(root, &[], None, &["symbolic-ref", "-q", "--short", "HEAD"]),
+            run(
+                root,
+                &[],
+                None,
+                &["rev-parse", "-q", "--verify", "HEAD^{commit}"]
+            ),
+        );
+        Self {
+            branch: line(branch),
+            commit: line(commit),
+        }
+    }
+}
+
+/// The checkout's repository, for reading.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub root: PathBuf,
+    objects: PathBuf,
+}
+
+/// Run git in `dir`. The repository's hooks, file monitor and split index stay out of it.
+async fn run(
+    dir: &Path,
+    env: &[(&str, OsString)],
+    stdin: Option<Vec<u8>>,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut command = tokio::process::Command::from(mcp_types::git::command());
+    command
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.splitIndex=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        // The environment a hook or a wrapper left must not point git elsewhere.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_COMMON_DIR")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .envs(env.iter().map(|(name, value)| (*name, value)))
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let name = args.first().copied().unwrap_or("");
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("git {name}: {error}"))?;
+    if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // Written beside the reading, so a long list cannot fill both pipes.
+        tokio::spawn(async move {
+            let _ = pipe.write_all(&data).await;
+            let _ = pipe.shutdown().await;
+        });
+    }
+    let output = tokio::time::timeout(LIMIT, child.wait_with_output())
+        .await
+        .map_err(|_| format!("git {name} took more than {} s", LIMIT.as_secs()))?
+        .map_err(|error| format!("git {name}: {error}"))?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    let line = said
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("failed");
+    Err(format!(
+        "git {name}: {}",
+        crate::status::one_line(line, 200)
+    ))
+}
+
+/// Folders as one value of `GIT_ALTERNATE_OBJECT_DIRECTORIES`, each quoted when it holds the
+/// list's own separator.
+fn object_folders(folders: &[&Path]) -> OsString {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    folders
+        .iter()
+        .map(|folder| {
+            let text = folder.to_string_lossy();
+            if text.contains(separator) || text.starts_with('"') {
+                format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(&separator.to_string())
+        .into()
+}
+
+/// The strings of a NUL-separated list.
+fn nul_separated(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|item| !item.is_empty())
+        .map(|item| String::from_utf8_lossy(item).into_owned())
+}
+
+/// Rows for `git update-index -z --index-info`.
+fn index_rows(files: &[(String, Blob)]) -> Vec<u8> {
+    let mut rows = Vec::new();
+    for (path, blob) in files {
+        rows.extend_from_slice(format!("{} {}\t{path}", blob.mode, blob.oid).as_bytes());
+        rows.push(0);
+    }
+    rows
+}
+
+impl Repo {
+    pub async fn open(root: &Path) -> Result<Self, String> {
+        let out = run(
+            root,
+            &[],
+            None,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+        )
+        .await?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            objects: PathBuf::from(String::from_utf8_lossy(&out).trim()),
+        })
+    }
+
+    /// The commits in the history of the one checked out, that one included.
+    pub async fn history(&self) -> HashSet<String> {
+        run(&self.root, &[], None, &["rev-list", HISTORY, "HEAD"])
+            .await
+            .map(|out| {
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// How many commits were made on top of `commit`; `None` when it is not in the history.
+    pub async fn commits_since(&self, commit: &str) -> Option<u64> {
+        run(
+            &self.root,
+            &[],
+            None,
+            &["merge-base", "--is-ancestor", commit, "HEAD"],
+        )
+        .await
+        .ok()?;
+        let range = format!("{commit}..HEAD");
+        let out = run(&self.root, &[], None, &["rev-list", "--count", &range])
+            .await
+            .ok()?;
+        String::from_utf8_lossy(&out).trim().parse().ok()
+    }
+
+    /// The paths two trees do not agree on.
+    pub async fn names_between(&self, one: &str, other: &str) -> Result<Vec<String>, String> {
+        let out = run(
+            &self.root,
+            &[],
+            None,
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                one,
+                other,
+            ],
+        )
+        .await?;
+        Ok(nul_separated(&out).collect())
+    }
+
+    /// What `tree` holds at each of `paths`. A path that is no file in it is left out.
+    pub async fn files_at(
+        &self,
+        tree: &str,
+        paths: &[String],
+    ) -> Result<HashMap<String, Blob>, String> {
+        if paths.is_empty() || tree == EMPTY_TREE {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut found = HashMap::new();
+        let mut calls: Vec<Vec<&str>> = Vec::new();
+        // Asked for by its path, a folder is one row, and not all that is in it.
+        let mut depth = &[][..];
+        if paths.len() > LIST_WHOLE_OVER {
+            depth = &["-r"][..];
+            calls.push(Vec::new());
+        } else {
+            let mut characters = 0;
+            for path in paths {
+                let full = calls.last().is_none_or(|call| {
+                    call.len() >= PATHS_PER_CALL || characters + path.len() > CHARS_PER_CALL
+                });
+                if full {
+                    calls.push(Vec::new());
+                    characters = 0;
+                }
+                characters += path.len();
+                if let Some(call) = calls.last_mut() {
+                    call.push(path);
+                }
+            }
+        }
+        for call in calls {
+            let mut args = vec!["ls-tree", "-z", "--full-tree"];
+            args.extend(depth);
+            args.extend([tree, "--"]);
+            args.extend(call);
+            let out = run(&self.root, &[], None, &args).await?;
+            for row in nul_separated(&out) {
+                // "<mode> <type> <oid>\t<path>"
+                let Some((head, path)) = row.split_once('\t') else {
+                    continue;
+                };
+                let mut words = head.split(' ');
+                if let (Some(mode), Some(kind), Some(oid)) =
+                    (words.next(), words.next(), words.next())
+                {
+                    if kind != "tree" && wanted.contains(path) {
+                        found.insert(
+                            path.to_string(),
+                            Blob {
+                                mode: mode.to_string(),
+                                oid: oid.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The id git gives each of `paths` as it is on disk now. A path that is no file and no
+    /// link, or that cannot be read, is left out.
+    pub async fn ids_on_disk(&self, paths: &[String]) -> HashMap<String, String> {
+        let mut ids = HashMap::new();
+        let mut listed: Vec<&String> = Vec::new();
+        let mut alone: Vec<&String> = Vec::new();
+        for path in paths {
+            let full = self.root.join(path);
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                // A link's content is where it points, as git keeps it.
+                let Ok(target) = std::fs::read_link(&full) else {
+                    continue;
+                };
+                let text = target.to_string_lossy().into_owned().into_bytes();
+                if let Ok(out) = run(
+                    &self.root,
+                    &[],
+                    Some(text),
+                    &["hash-object", "--no-filters", "--stdin"],
+                )
+                .await
+                {
+                    ids.insert(path.clone(), String::from_utf8_lossy(&out).trim().into());
+                }
+            } else if meta.is_file() {
+                // A name git cannot read from a line is asked for by itself.
+                if path.contains('\n') || path.starts_with('"') {
+                    alone.push(path);
+                } else {
+                    listed.push(path);
+                }
+            }
+        }
+        if !listed.is_empty() {
+            let mut list = String::new();
+            for path in &listed {
+                list.push_str(path);
+                list.push('\n');
+            }
+            let out = run(
+                &self.root,
+                &[],
+                Some(list.into_bytes()),
+                &["hash-object", "--stdin-paths"],
+            )
+            .await
+            .unwrap_or_default();
+            let out = String::from_utf8_lossy(&out).into_owned();
+            let found: Vec<&str> = out.split_whitespace().collect();
+            if found.len() == listed.len() {
+                for (path, id) in listed.iter().zip(found) {
+                    ids.insert((*path).clone(), id.to_string());
+                }
+            } else {
+                // One of them went away or cannot be read: ask one by one.
+                alone.append(&mut listed);
+            }
+        }
+        for path in alone {
+            if let Ok(out) = run(&self.root, &[], None, &["hash-object", "--", path]).await {
+                ids.insert(path.clone(), String::from_utf8_lossy(&out).trim().into());
+            }
+        }
+        ids
+    }
+
+    /// Which of `paths` git ignores as the checkout is now. A tracked file is not ignored.
+    pub async fn ignored(&self, paths: &[String]) -> HashSet<String> {
+        if paths.is_empty() {
+            return HashSet::new();
+        }
+        // This command does not take literal names, so none may look like anything else.
+        let env = [("GIT_LITERAL_PATHSPECS", "0".into())];
+        let list: String = paths.iter().map(|path| format!("./{path}\0")).collect();
+        let args = ["check-ignore", "-z", "--stdin"];
+        // It fails when none is ignored.
+        let out = run(&self.root, &env, Some(list.into_bytes()), &args).await;
+        nul_separated(&out.unwrap_or_default())
+            .filter_map(|path| path.strip_prefix("./").map(str::to_string))
+            .collect()
+    }
+
+    /// Put the objects of `pack` into the folder `store`, whatever the repository has already.
+    pub async fn unpack(&self, pack: Vec<u8>, store: &Path) -> Result<(), String> {
+        if pack.is_empty() {
+            return Ok(());
+        }
+        run(
+            &self.root,
+            &[("GIT_OBJECT_DIRECTORY", store.into())],
+            Some(pack),
+            &["unpack-objects", "-q"],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Write `files` below the folder `into`, as a checkout of them would (line endings,
+    /// filters, links and modes included). `scratch` is an empty folder for the index.
+    pub async fn write_below(
+        &self,
+        files: &[(String, Blob)],
+        store: &Path,
+        scratch: &Path,
+        into: &Path,
+    ) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let env = [
+            ("GIT_INDEX_FILE", scratch.join("index").into()),
+            ("GIT_OBJECT_DIRECTORY", store.into()),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                object_folders(&[&self.objects]),
+            ),
+        ];
+        run(
+            &self.root,
+            &env,
+            Some(index_rows(files)),
+            &["update-index", "-z", "--index-info"],
+        )
+        .await?;
+        let prefix = format!("--prefix={}/", into.to_string_lossy());
+        run(
+            &self.root,
+            &env,
+            None,
+            &["checkout-index", "--all", "--force", &prefix],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// What changed from `before` to `after`, as a patch. `stores` hold the contents the
+    /// repository does not; `scratch` is an empty folder.
+    pub async fn patch(
+        &self,
+        before: &[(String, Blob)],
+        after: &[(String, Blob)],
+        stores: &[&Path],
+        scratch: &Path,
+        colour: bool,
+    ) -> Result<String, String> {
+        let objects = scratch.join("objects");
+        std::fs::create_dir_all(&objects).map_err(|error| error.to_string())?;
+        let mut folders = stores.to_vec();
+        folders.push(&self.objects);
+        let shared = [
+            ("GIT_OBJECT_DIRECTORY", OsString::from(&objects)),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", object_folders(&folders)),
+        ];
+        let mut trees = Vec::new();
+        for (name, files) in [("before", before), ("after", after)] {
+            let mut env = shared.to_vec();
+            env.push(("GIT_INDEX_FILE", scratch.join(name).into()));
+            run(
+                &self.root,
+                &env,
+                Some(index_rows(files)),
+                &["update-index", "-z", "--index-info"],
+            )
+            .await?;
+            let out = run(&self.root, &env, None, &["write-tree", "--missing-ok"]).await?;
+            trees.push(String::from_utf8_lossy(&out).trim().to_string());
+        }
+        let out = run(
+            &self.root,
+            &shared,
+            None,
+            &[
+                "diff-tree",
+                "-r",
+                "-p",
+                "-M",
+                "--no-ext-diff",
+                "--no-textconv",
+                if colour {
+                    "--color=always"
+                } else {
+                    "--color=never"
+                },
+                &trees[0],
+                &trees[1],
+            ],
+        )
+        .await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_object_folder_with_the_separator_in_its_name_is_quoted() {
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let plain = Path::new("/srv/project/objects");
+        let odd = format!("/srv/a{separator}b/objects");
+        assert_eq!(object_folders(&[plain]), OsString::from(plain));
+        assert_eq!(
+            object_folders(&[plain, Path::new(&odd)]),
+            OsString::from(format!("/srv/project/objects{separator}\"{odd}\""))
+        );
+    }
+
+    #[tokio::test]
+    async fn ignored_files_are_told_from_others_whatever_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), &[], None, &["init", "-q"]).await.unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "*.local\nbuild/\n").unwrap();
+        let repo = Repo::open(dir.path()).await.unwrap();
+        let ask = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|path| path.to_string())
+                .collect::<Vec<_>>()
+        };
+        let ignored = ["a b.local", ":(glob)x.local", "build/deep/x", "-n.local"];
+        let shown = ["a.txt", ":!y.txt", "b/build.txt"];
+        let mut all = ask(&ignored);
+        all.extend(ask(&shown));
+        let found = repo.ignored(&all).await;
+        assert_eq!(found, ask(&ignored).into_iter().collect());
+        assert!(repo.ignored(&ask(&shown)).await.is_empty());
+        assert!(repo.ignored(&[]).await.is_empty());
+    }
+
+    #[test]
+    fn index_rows_keep_every_kind_of_name() {
+        let blob = Blob {
+            mode: "100644".into(),
+            oid: "a".repeat(40),
+        };
+        let rows = index_rows(&[("a b\nc.txt".into(), blob)]);
+        assert_eq!(
+            rows,
+            format!("100644 {}\ta b\nc.txt\0", "a".repeat(40)).into_bytes()
+        );
+    }
+}

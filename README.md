@@ -49,7 +49,7 @@ The installer puts one binary on your machine, connects the MCP clients you pick
 
 ## What it does
 
-[MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools and nothing else.
+[MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools, and two more to go back to the last state that passed.
 
 ```text
 > check {"command": "cargo check"}
@@ -70,6 +70,7 @@ That is a real result: an uncommitted edit, checked remotely, with the compiler 
 - **Exact.** A check sees your working tree as it is now, not your last commit.
 - **Honest.** When the service cannot run a command faithfully it says so, and the command runs on your machine as it always did.
 - **Free to repeat.** The same command on unchanged files comes back from the cache at no cost.
+- **A way back.** The files of each passing check are kept on your machine, uncommitted work included. When something fails that passed before, the result names the files changed since, and [one step puts them back](#last_green).
 
 ## Install
 
@@ -177,11 +178,48 @@ Read a saved run without running anything.
 
 Defaults to the latest run. It takes `run_id`, `grep` (a regular expression), `context`, `head`, `tail` and `max_lines`. Saved runs are also MCP resources (`machinestream://runs/<id>`).
 
+### `last_green`
+
+It passed before. What broke it?
+
+```json
+{ "diff": true }
+```
+
+Each time a remote check passes, the exact files it ran on are kept on your machine, uncommitted and untracked ones included. When a command fails that passed before, its result says so:
+
+```text
+This command last passed 47 s ago (state 6273c587ef). Changed since: src/discount.rs, src/lib.rs.
+```
+
+`last_green` shows that state, what passed on it, and every file that is different now. With `diff: true` it returns the changes themselves. It picks the newest state on which the commands that fail now passed: a state that only a formatter passed on is no way back from a failing test. Read-only, local and free.
+
+<sub>Arguments: `diff`, `state` (a kept state, by its id), `command` (the last state this command passed on), `max_lines`.</sub>
+
+### `restore_last_green`
+
+Go back to it, when you say so.
+
+```json
+{}
+```
+
+Files that were changed since are changed back, new ones are taken out, and deleted ones return. These are exactly the files that passed, so running the check again is usually answered from the cache, at once and at no cost. The agent is told to ask you first, and the tool is marked as one that changes files, so that your client can ask too.
+
+- **Nothing is lost.** The files as they are now are kept first, and `undo: true` brings them back.
+- **Only files change.** Commits, branches, the staging area, the stash and the files git ignores are not touched. Commits made since then stay.
+- **What it cannot give back, it leaves alone.** A file that looks like a credential, one that `.contextignore` lists, or a local change git was told to ignore stays as it is, and the result names it.
+- **All or nothing.** When one file cannot be put in place, every other one goes back to where it was.
+
+You can do the same yourself with `machinestream-mcp last-green`. Only checks that this program ran remotely count: one that ran on your machine instead keeps nothing. Over HTTP the two tools are not offered.
+
+<sub>Arguments: `state` and `command`, as above, and `undo`.</sub>
+
 ### Also in the box
 
 - **A prompt, `verify-changes`.** It finds the project's checks, runs them with `check_parallel`, and summarises failures with file and line.
 - **Instructions for the model**, sent when the client connects: use `check` instead of the shell for builds, tests, lints and type checks; run locally when a result says so; never send commands that deploy, publish or need secrets.
-- **Tools your account's catalog defines.** If the service defines more tools for your account, they are listed beside these five exactly as the service describes them.
+- **Tools your account's catalog defines.** If the service defines more tools for your account, they are listed beside these exactly as the service describes them.
 
 ## MachineStream MCP or ContextStream MCP?
 
@@ -189,10 +227,11 @@ They use the same account and the same service. Pick by how much you want.
 
 | | **MachineStream MCP** (this repository) | **[ContextStream MCP](https://github.com/contextstream/mcp-server)** |
 | --- | --- | --- |
-| What it is | Remote checks, and nothing else | The context platform for AI agents. It includes MachineStream |
+| What it is | Remote checks, and the way back to the last state that passed | The context platform for AI agents. It includes MachineStream |
 | Remote builds, tests, lints and type checks | Yes | Yes |
+| Names what changed since a check last passed, and goes back to it | Yes | No |
 | Finds the right files and recalls saved decisions | No | Yes |
-| Tools your agent sees | Five | The full ContextStream set |
+| Tools your agent sees | Seven | The full ContextStream set |
 | Account | Your ContextStream account | The same account |
 | Install | The two commands at the top of this page | See [its README](https://github.com/contextstream/mcp-server#readme) |
 | Choose it when | You want your agent's checks off your machine, and only that | You also want your agent to know your code and the decisions behind it |
@@ -241,6 +280,7 @@ Files that are already committed are not withheld: if the service asks for the l
 **Kept on your machine**
 
 - The full output of each run, in `~/.cache/machinestream/runs` (readable by you only; the newest 50 runs, at most 200 MB).
+- The changed and new files of the states that passed, in `~/.cache/machinestream/green`, so that you can go back to them (readable by you only; about 20 states and 200 MB for each checkout, for 30 days). They are never sent, and the files a check withholds are not among them. `MACHINESTREAM_LAST_GREEN=off` keeps none.
 
 More on how checks are kept apart on the service: [machinestream.io/security](https://machinestream.io/security). The public description of what a check sends: [machinestream.io/docs#data](https://machinestream.io/docs#data).
 
@@ -270,6 +310,10 @@ machinestream-mcp                      # the MCP server on stdin and stdout
 machinestream-mcp setup                # connect your clients, sign in, get ready
 machinestream-mcp status [--json]      # ready or not, price, balance, recent runs (exit 0 when ready)
 machinestream-mcp run -- cargo test    # run remotely, stream the output, exit with the command's status
+machinestream-mcp last-green           # the last state that passed, and the files changed since
+machinestream-mcp last-green diff      # the changes themselves, as a patch
+machinestream-mcp last-green restore   # go back to it (it asks first; undo brings your files back)
+machinestream-mcp last-green list      # every state that is kept
 machinestream-mcp doctor [--explain-upload]
 machinestream-mcp install <client> [--print] [--global]
 machinestream-mcp login                # sign in through the browser
@@ -289,9 +333,10 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | `MACHINESTREAM_API_URL` | API base URL (default `https://api.contextstream.io`). `CONTEXTSTREAM_API_URL` works too. |
 | `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
+| `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green` and `restore_last_green`. |
 | `MACHINESTREAM_USAGE_LOG` | A file that gets one JSON line per check, for per-use billing (see [docs/marketplaces.md](docs/marketplaces.md)). |
 | `MACHINESTREAM_LOG` | `debug` writes structured logs to stderr. Nothing but protocol is ever written to stdout. |
-| `MACHINESTREAM_CACHE_DIR` | Where saved runs are kept (default `~/.cache/machinestream`). |
+| `MACHINESTREAM_CACHE_DIR` | Where saved runs and the states that passed are kept (default `~/.cache/machinestream`). |
 | `MACHINESTREAM_SETUP_WAIT_SECONDS` | How long a `setup` tool call waits for the browser approval (default 50). |
 
 The key is never printed. Logs and error messages show a short fingerprint of it instead.
@@ -314,9 +359,11 @@ The key is never printed. Logs and error messages show a short fingerprint of it
 
 **Can this server run commands on my machine?** Not unless you set `MACHINESTREAM_LOCAL_FALLBACK=1`.
 
+**Can it change my files?** A remote check never does. Only `restore_last_green` and `machinestream-mcp last-green restore` do, to go back to a state that passed, and they keep the files that are there first.
+
 **Where do checks run?** On Linux, in an isolated environment of your account's own. A project that needs macOS or Windows to build or test should run those checks locally.
 
-**How do I upgrade or remove it?** Run the install command again to upgrade. To remove it, delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login.
+**How do I upgrade or remove it?** Run the install command again to upgrade. To remove it, delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login. What it kept is in `~/.cache/machinestream`.
 
 ## Development
 

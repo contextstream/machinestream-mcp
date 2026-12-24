@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. This project is deliberately small: an MCP server whose only job is remote checks. Changes that keep it that way are the easy ones to accept.
+Thanks for helping. This project is deliberately small: an MCP server whose job is remote checks, and the way back to the last ones that passed. Changes that keep it that way are the easy ones to accept.
 
 ## Before you start
 

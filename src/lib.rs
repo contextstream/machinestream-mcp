@@ -1,4 +1,5 @@
-//! machinestream-mcp: an MCP server whose only job is remote checks.
+//! machinestream-mcp: an MCP server whose job is remote checks, and the way back to the last
+//! ones that passed.
 //!
 //! MachineStream runs an AI coding agent's tests, type checks, linters and builds remotely,
 //! on the exact state of the checkout, and returns the same exit code and output a local
@@ -14,6 +15,7 @@ pub mod config;
 pub mod credentials;
 pub mod engine;
 pub mod format;
+pub mod green;
 pub mod http;
 pub mod install;
 pub mod peer;

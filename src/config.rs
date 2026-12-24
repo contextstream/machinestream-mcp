@@ -22,6 +22,8 @@ pub const ENV_LOG: &str = "MACHINESTREAM_LOG";
 pub const ENV_USAGE_LOG: &str = "MACHINESTREAM_USAGE_LOG";
 /// Where saved runs and the catalog cache are kept (default: `~/.cache/machinestream`).
 pub const ENV_CACHE_DIR: &str = "MACHINESTREAM_CACHE_DIR";
+/// `off` keeps no states that passed.
+pub const ENV_LAST_GREEN: &str = "MACHINESTREAM_LAST_GREEN";
 
 /// The engine reads these two itself.
 const ENGINE_DEVICE_PORTAL: &str = "CONTEXTSTREAM_DEVICE_PORTAL";
@@ -145,6 +147,16 @@ pub fn local_fallback_enabled() -> bool {
         matches!(
             value.to_ascii_lowercase().as_str(),
             "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// Whether the files of passing checks are kept on this machine, to go back to.
+pub fn last_green_enabled() -> bool {
+    !env_value(ENV_LAST_GREEN).is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
         )
     })
 }

@@ -29,6 +29,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
 use crate::engine::Engine;
+use crate::green::{GreenStore, Head, LastPassed, Ran};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
 
 /// One command to run.
@@ -49,6 +50,8 @@ pub struct RunOptions {
     pub local_fallback: bool,
     /// The tool that asked (`check`, `check_parallel`, `run`), for the records.
     pub tool: &'static str,
+    /// Where the files of a passing check are kept, to go back to. `None` keeps none.
+    pub green: Option<GreenStore>,
 }
 
 /// What a running check says on the way.
@@ -129,6 +132,8 @@ pub struct CheckResult {
     /// The engine's compact failure report, when the command failed and it has one.
     pub diagnostic_report: Option<String>,
     pub withheld: Vec<WithheldPath>,
+    /// For a command that failed: when it last passed here, and what is different since.
+    pub last_passed: Option<LastPassed>,
     pub billing: Billing,
     /// The newest part of the output (all of it unless it was very long).
     pub output: String,
@@ -398,6 +403,7 @@ pub(crate) async fn run_checks_with_stop(
     let mut repo_name = String::new();
     let mut withheld = Vec::new();
     let mut tree = None;
+    let mut last_passed: Vec<Option<LastPassed>> = specs.iter().map(|_| None).collect();
     let price = engine.price();
     let remote = remote_attempt(
         engine,
@@ -411,6 +417,7 @@ pub(crate) async fn run_checks_with_stop(
         &mut repo_name,
         &mut withheld,
         &mut tree,
+        &mut last_passed,
         stop,
     );
     let (price, ()) = tokio::join!(price, remote);
@@ -432,6 +439,7 @@ pub(crate) async fn run_checks_with_stop(
             &withheld,
             tree.as_deref(),
         );
+        result.last_passed = last_passed[index].take();
         if !result.ran && options.local_fallback && result.reason_code != Some("invalid_cwd") {
             run_locally(engine, store, &mut result, options, index, events.as_ref()).await;
         }
@@ -481,6 +489,7 @@ async fn remote_attempt(
     repo_name: &mut String,
     withheld: &mut Vec<WithheldPath>,
     tree: &mut Option<String>,
+    last_passed: &mut [Option<LastPassed>],
     stop: frames::Stop,
 ) {
     let all = |outcomes: &mut [Option<Outcome>], away: TurnedAway| {
@@ -515,6 +524,12 @@ async fn remote_attempt(
     {
         *repo_name = name.to_string();
     }
+    // Where the checkout stands is read while the snapshot is taken, not when the runs end:
+    // somebody may commit meanwhile.
+    let head = options.green.as_ref().map(|_| {
+        let root = engine.root.clone();
+        tokio::spawn(async move { Head::read(&root).await })
+    });
 
     let checkout = pending.identity.clone();
     let calls = specs.iter().enumerate().map(|(index, spec)| {
@@ -633,6 +648,29 @@ async fn remote_attempt(
     });
     for (index, outcome) in join_all(runs).await {
         outcomes[index] = Some(outcome);
+    }
+    if let (Some(green), Some(head)) = (&options.green, head) {
+        let head = head.await.unwrap_or_default();
+        let (places, ran): (Vec<usize>, Vec<Ran<'_>>) = outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, outcome)| match outcome {
+                Some(Outcome::Ran { frame, .. }) => Some((
+                    index,
+                    Ran {
+                        command: &specs[index].command,
+                        cwd: &folders[index],
+                        exit: exit_status(frame),
+                        run_id: &ids[index],
+                    },
+                )),
+                _ => None,
+            })
+            .unzip();
+        let answers = green.record(&snapshot, &head, &ran).await;
+        for (index, answer) in places.into_iter().zip(answers) {
+            last_passed[index] = answer;
+        }
     }
 }
 
@@ -793,6 +831,7 @@ fn finish(
                 },
                 diagnostic_report,
                 withheld: withheld.to_vec(),
+                last_passed: None,
                 billing: billing::estimate(usage, price),
                 output,
             }
@@ -825,6 +864,7 @@ fn finish(
                 failures: Vec::new(),
                 diagnostic_report: None,
                 withheld: withheld.to_vec(),
+                last_passed: None,
                 billing: billing::estimate(Usage::NotRun, price),
                 output,
             }
@@ -1045,6 +1085,7 @@ pub fn not_signed_in(spec: &CheckSpec) -> CheckResult {
         failures: Vec::new(),
         diagnostic_report: None,
         withheld: Vec::new(),
+        last_passed: None,
         billing: Billing::free("not_run_remotely"),
         output: String::new(),
         output_lines: 0,
@@ -1080,6 +1121,7 @@ mod tests {
             fresh: false,
             local_fallback: false,
             tool: "check",
+            green: None,
         }
     }
 

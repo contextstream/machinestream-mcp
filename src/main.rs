@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use machinestream_mcp::cli;
 use machinestream_mcp::config;
+use machinestream_mcp::green::Ask;
 use machinestream_mcp::http::{self, HttpOptions};
 use machinestream_mcp::install::Client;
 use machinestream_mcp::server::{MachineStream, Roots};
@@ -79,6 +80,16 @@ enum Command {
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
+    /// Show the last state that passed its checks and what changed since, or go back to it.
+    ///
+    /// The files of each passing check are kept on this machine, uncommitted work included.
+    LastGreen {
+        #[command(subcommand)]
+        action: Option<LastGreen>,
+        /// Print the structured form.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Check git, credentials, the service and the catalog.
     Doctor {
         /// Show what a snapshot of this checkout would send, without sending it.
@@ -111,6 +122,51 @@ enum Command {
         #[arg(long)]
         any_host: bool,
     },
+}
+
+/// Which kept state is meant: without either, the last one that passed.
+#[derive(clap::Args)]
+struct Which {
+    /// The state with this id, or the start of it.
+    #[arg(value_name = "STATE", conflicts_with = "command")]
+    state: Option<String>,
+    /// The last state this command passed on, written exactly as it was run.
+    #[arg(long, value_name = "COMMAND")]
+    command: Option<String>,
+}
+
+impl From<Which> for Ask {
+    fn from(which: Which) -> Self {
+        Self {
+            state: which.state,
+            command: which.command,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum LastGreen {
+    /// Show what changed since then, as a patch.
+    Diff {
+        #[command(flatten)]
+        which: Which,
+    },
+    /// Put the files back. What is there now is kept first, and `undo` brings it back.
+    Restore {
+        #[command(flatten)]
+        which: Which,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Bring back the files the last restore replaced.
+    Undo {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List every state that is kept for this checkout.
+    List,
 }
 
 fn init_logging() {
@@ -220,6 +276,19 @@ fn main() -> anyhow::Result<()> {
                     },
                 )
                 .await
+            }
+            Some(Command::LastGreen { action, json }) => {
+                let action = match action {
+                    None => cli::GreenAction::Show,
+                    Some(LastGreen::Diff { which }) => cli::GreenAction::Diff(which.into()),
+                    Some(LastGreen::Restore { which, yes }) => cli::GreenAction::Restore {
+                        ask: which.into(),
+                        yes,
+                    },
+                    Some(LastGreen::Undo { yes }) => cli::GreenAction::Undo { yes },
+                    Some(LastGreen::List) => cli::GreenAction::List,
+                };
+                cli::last_green(&root, action, json).await
             }
             Some(Command::Doctor { explain_upload }) => cli::doctor(&root, explain_upload).await,
             Some(Command::Install {

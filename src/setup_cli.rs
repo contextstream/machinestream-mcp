@@ -65,24 +65,43 @@ impl<R: BufRead, W: Write> Ask for Lines<R, W> {
     }
 }
 
+/// Ask a yes or no question on this process's own terminal; anything but a yes is a no.
+/// `None` when its input is no terminal: a program that runs this command gets an answer at
+/// once, and no question on the terminal of the person it works for.
+pub(crate) fn confirm(question: &str) -> Option<bool> {
+    let mut asker = own_terminal().flatten()?;
+    Some(yes(asker.ask(&format!("{question} [y/N] "))))
+}
+
 /// The terminal to ask on: this process's input when it is one, else the terminal device
 /// (so a script that came through a pipe can still ask). `None` when there is neither.
 fn terminal() -> Option<Box<dyn Ask>> {
+    own_terminal().unwrap_or_else(terminal_device)
+}
+
+/// This process's input when it is a terminal, or the file that stands for one. `Some(None)`:
+/// that file cannot be read.
+fn own_terminal() -> Option<Option<Box<dyn Ask>>> {
     if let Some(path) = std::env::var_os(ENV_INPUT) {
-        let file = std::fs::File::open(path).ok()?;
-        return Some(Box::new(Lines {
-            reader: BufReader::new(file),
-            writer: std::io::stdout(),
-            echo: true,
-        }));
+        let asker = std::fs::File::open(path).ok().map(|file| {
+            Box::new(Lines {
+                reader: BufReader::new(file),
+                writer: std::io::stdout(),
+                echo: true,
+            }) as Box<dyn Ask>
+        });
+        return Some(asker);
     }
-    if std::io::stdin().is_terminal() {
-        return Some(Box::new(Lines {
+    std::io::stdin().is_terminal().then(|| {
+        Some(Box::new(Lines {
             reader: BufReader::new(std::io::stdin()),
             writer: std::io::stdout(),
             echo: false,
-        }));
-    }
+        }) as Box<dyn Ask>)
+    })
+}
+
+fn terminal_device() -> Option<Box<dyn Ask>> {
     let (input, output) = if cfg!(windows) {
         ("CONIN$", "CONOUT$")
     } else {

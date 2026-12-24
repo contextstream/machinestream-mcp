@@ -7,6 +7,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::check::{CheckResult, Place};
+use crate::green::{last_passed_text, Reader};
 
 /// Lines of output shown when the caller does not say.
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 200;
@@ -44,7 +45,7 @@ pub fn strip_ansi(text: &str) -> String {
         .join("\n")
 }
 
-fn cut_line(line: &str) -> String {
+pub(crate) fn cut_line(line: &str) -> String {
     if line.chars().count() <= MAX_LINE_CHARS {
         return line.to_string();
     }
@@ -230,6 +231,9 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
             named.join("; ")
         ));
     }
+    if let Some(last) = &result.last_passed {
+        lines.push(last_passed_text(last, Reader::Agent, chrono::Utc::now()));
+    }
     if let Some(report) = &result.diagnostic_report {
         lines.push(String::new());
         lines.push("Failures:".to_string());
@@ -290,6 +294,7 @@ pub fn structured_check(result: &CheckResult, truncated: bool) -> Value {
         "reason_code": result.reason_code,
         "run_locally": (!result.ran).then(|| result.command.clone()),
         "withheld": result.withheld,
+        "last_passed": result.last_passed,
         "billing": result.billing,
     })
 }
@@ -318,6 +323,14 @@ pub fn check_output_schema() -> Value {
             "reason_code": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "run_locally": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The command to run on this machine when ran is false."},
             "withheld": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "reason": {"type": "string"}}}, "description": "Paths left on this machine and not sent."},
+            "last_passed": {"anyOf": [{"type": "object", "properties": {
+                "state": {"type": "string", "description": "The id of the kept state it passed on."},
+                "at": {"type": "string"},
+                "branch": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "same_files": {"type": "boolean", "description": "It passed on exactly these files, so no change in them explains the failure."},
+                "changed": {"type": "array", "items": {"type": "string"}, "description": "Files that are different since (the first ones)."},
+                "changed_count": {"type": "integer"}
+            }}, {"type": "null"}], "description": "For a command that failed: when it last passed in this checkout, and what is different since."},
             "billing": {
                 "type": "object",
                 "properties": {
@@ -580,6 +593,7 @@ mod tests {
             failures: Vec::new(),
             diagnostic_report: None,
             withheld: Vec::new(),
+            last_passed: None,
             billing: billing::estimate(
                 Usage::Remote { seconds: 4.21 },
                 Some(Price {

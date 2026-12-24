@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- When a command fails that passed before, the result says when it last passed and names the files changed since.
+- Two new tools go back to the last state that passed. `last_green` shows that state and what is different now. `restore_last_green` puts its files back, uncommitted work included, after keeping the ones that are there, and `undo` brings those back. On the command line it is `machinestream-mcp last-green`, with `diff`, `restore`, `undo` and `list`.
+- For this, the changed and new files of each passing remote check are kept in `~/.cache/machinestream/green`, readable by you only. They are never sent. `MACHINESTREAM_LAST_GREEN=off` switches it off.
+
 ## 0.1.2
 
 This release contains security fixes. We recommend that everyone updates.

@@ -2,9 +2,9 @@
 
 ## What this is
 
-`machinestream-mcp` is a small MCP server and CLI whose only job is remote checks: run a build, test, lint or type-check command on MachineStream against the exact state of a checkout, and give back the command's own exit code and output.
+`machinestream-mcp` is a small MCP server and CLI whose job is remote checks: run a build, test, lint or type-check command on MachineStream against the exact state of a checkout, and give back the command's own exit code and output. It also keeps the last states that passed, on the user's machine, so that a failure can be traced to what changed and undone.
 
-It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `doctor`, `install`) are the same code paths for people and CI.
+It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `last-green`, `doctor`, `install`) are the same code paths for people and CI.
 
 ## Why the engine is shared
 
@@ -32,6 +32,13 @@ src/
   check.rs       one or several commands against one snapshot; turned-away answers; local fallback
   format.rs      result text and structured content; output bounding; run_output selection
   runlog.rs      saved runs (output and record), pruning
+  green.rs       the states that passed: keeping them, comparing with them, going back to one
+    index.rs       which states are kept, how commands came out on them, which one is meant
+    shelf.rs       a checkout's states on disk
+    compare.rs     what is different, and what may be done about each file
+    swap.rs        putting files in place, all of them or none
+    git.rs         the git commands this needs
+    say.rs         what it says, as text and as structured content
   billing.rs     the credit estimate and the usage log
   status.rs      the readiness report
   setup.rs       sign-in state and saving the login
@@ -41,7 +48,7 @@ src/
   engine.rs      one account's handles on the engine, for one working folder
   credentials.rs the saved login (shared with the ContextStream MCP)
   install.rs     per-client MCP configuration writers
-  cli.rs         login, logout, status, run, doctor, install
+  cli.rs         login, logout, status, run, last-green, doctor, install
   http.rs        the Streamable HTTP transport and its folder allowlist
   peer.rs        glue between the engine's progress channel and the MCP SDK
 ```
@@ -61,6 +68,8 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 5. Drive each stream: send the snapshot's description and the changed files, answer the service's requests for files it lacks, and take output as it prints. Output goes to the run's log file and, when the client asked for progress, to progress notifications.
 6. Read the result. A run the service stands by is a verdict whatever its exit status. Anything else (a decline, a failure the service reports as its own, a stream that ended early) is "not run remotely" with the reason.
 
+7. When a run was a verdict, remember how the command came out on this tree, and keep the tree's files if it passed (`green.rs`). A failed one gets the last state it passed on and the files that differ. Nothing that goes wrong here changes the result of the check.
+
 `check_parallel` does steps 3, 5 and 6 for all commands at the same time, against the one snapshot.
 
 Cancelling the MCP request drops the run's future, which closes its stream.
@@ -74,6 +83,12 @@ Cancelling the MCP request drops the run's future, which closes its stream.
 **Nothing is turned on or spent without an explicit argument.** `setup` explains and waits for `enable_remote_checks: true`.
 
 **Output is bounded, and never lost.** A result carries a tail (200 lines for a failing command, 30 for a passing one, a few per command in a parallel call, all adjustable) and the path of the full log. `run_output` reads the rest.
+
+**What is kept is what was checked.** A state that passed is the very snapshot the check was sent with, not a second look at the checkout after the run: somebody may have edited it meanwhile. It is the tree of the commit and the changed files on top of it, so it needs the commit but takes little room. The results of commands are matched word for word. Nothing here knows what a command does, so a state counts as a way back only for the commands that passed on it.
+
+**Going back cannot lose work.** The rule is that no file is overwritten or deleted unless a copy of its present content was kept first. So the checkout is snapshotted and kept before anything is touched; a file whose content on disk is not what that copy holds is left alone and named (a withheld file, one git ignores, a change git was told not to see); and a file written to in the last moment stops the whole restore. New files are made ready in a folder of their own, so a filter that fails or a full disk ends it before the checkout is touched, and then they change places with the old ones, all of them or none. Git's own index, refs, objects and stash are never written.
+
+**Every change can be undone, or it is not made.** An undo goes by what a snapshot shows. So the checkout is looked at once more when the files are in place, and a change the snapshot does not show is taken back: to a file from an old commit that looks like a credential, to one that is ignored now, to one git was told not to look at. When no snapshot can be taken any more, the whole restore is. And what looks different then, although it was not touched, was not recorded as it was, so an undo leaves it alone.
 
 **The credit figure is an estimate.** It is the published price times the command time the service reports, rounded up per check. The account's ledger is the authority, and the field is named and flagged accordingly.
 
@@ -98,5 +113,6 @@ Three small pieces live in this repository because the engine keeps its own vers
 ## Tests
 
 - Unit tests beside the code: result formatting, output bounding, the run store, argument validation, the credit estimate, the configuration writers, the saved login.
-- Integration tests (`tests/`) start the built binary and speak JSON-RPC to it over stdio or HTTP, against a fake API and a fake stream server on localhost. The fakes define generic tools (a `check` whose behaviour is chosen by its command, and an `echo`). They cover listing, catalog tools, a check, the cache, failures, progress, cancellation, turned-away checks, out of credits, signed out, a stream broken mid-run, parallel checks on one snapshot, setup, saved runs, the local fallback, the usage log, the CLI and the HTTP transport.
+- Integration tests (`tests/`) start the built binary and speak JSON-RPC to it over stdio or HTTP, against a fake API and a fake stream server on localhost. The fakes define generic tools (a `check` whose behaviour is chosen by its command, and an `echo`). They cover listing, catalog tools, a check, the cache, failures, progress, cancellation, turned-away checks, out of credits, signed out, a stream broken mid-run, parallel checks on one snapshot, setup, saved runs, the local fallback, the usage log, going back to the last state that passed, the CLI and the HTTP transport.
+- The tests of `green.rs` work on real git checkouts: bytes, modes and links before and after, with the repository's own files compared too. One of them does random things to a checkout and goes back and forth in between. `LAST_GREEN_ROUNDS=500 cargo test --lib no_mixture` runs more of it, and `LAST_GREEN_SEED` starts it elsewhere.
 - A live end-to-end test (`tests/e2e_live.rs`, ignored by default) runs a real check through the stdio interface.

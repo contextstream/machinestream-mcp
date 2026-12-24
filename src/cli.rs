@@ -1,6 +1,7 @@
-//! The commands people and CI run: `login`, `logout`, `status`, `run`, `doctor`, `install`.
+//! The commands people and CI run: `login`, `logout`, `status`, `run`, `last-green`, `doctor`,
+//! `install`.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use crate::check::{self, CheckEvent, CheckSpec, RunOptions};
 use crate::config::{self, Settings};
 use crate::engine::{Engine, CHECK_TOOL};
 use crate::format;
+use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
@@ -157,6 +159,7 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         fresh: args.fresh,
         local_fallback: false,
         tool: "run",
+        green: GreenStore::enabled(),
     };
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
@@ -205,12 +208,137 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
             format::status_line(&result),
             result.run_id
         ));
+        if let Some(last) = &result.last_passed {
+            let text = green::last_passed_text(last, Reader::Person, chrono::Utc::now());
+            text.lines().for_each(say);
+        }
         return result.exit_code.unwrap_or(1);
     }
     if let Some(next) = &result.next_step {
         say(next);
     }
     here(result.reason.as_deref())
+}
+
+/// What `last-green` is to do.
+pub enum GreenAction {
+    Show,
+    Diff(Ask),
+    Restore { ask: Ask, yes: bool },
+    Undo { yes: bool },
+    List,
+}
+
+/// `last-green`: the last state that passed, what changed since, and the way back to it.
+/// Local: no account and no network.
+pub async fn last_green(root: &Path, action: GreenAction, json: bool) -> i32 {
+    let Some(store) = GreenStore::enabled() else {
+        eprintln!(
+            "States that passed are not kept here: {}=off.",
+            config::ENV_LAST_GREEN
+        );
+        return 1;
+    };
+    match last_green_in(&store, root, action, json).await {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{error}.");
+            1
+        }
+    }
+}
+
+async fn last_green_in(
+    store: &GreenStore,
+    root: &Path,
+    action: GreenAction,
+    json: bool,
+) -> Result<(), String> {
+    let now = chrono::Utc::now();
+    let print = |value: serde_json::Value| {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        );
+    };
+    match action {
+        GreenAction::Show => {
+            let look = store.look(root, &Ask::default(), None).await?;
+            if json {
+                print(green::look_structured(&look, 0));
+            } else {
+                println!("{}", green::look_text(&look, Reader::Person, now, 0));
+            }
+        }
+        GreenAction::Diff(ask) => {
+            let colour = !json && std::io::stdout().is_terminal();
+            let look = store.look(root, &ask, Some(colour)).await?;
+            if json {
+                print(green::look_structured(&look, usize::MAX));
+            } else if let Some(patch) = &look.patch {
+                // The patch alone, for a pager or `git apply`.
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(patch.as_bytes());
+            } else {
+                println!("{}", green::look_text(&look, Reader::Person, now, 0));
+            }
+        }
+        GreenAction::Restore { yes: false, .. } | GreenAction::Undo { yes: false } if json => {
+            return Err("This changes files, and --json leaves no room to ask. Add --yes once the person whose files they are has agreed".into());
+        }
+        GreenAction::Restore { mut ask, yes } => {
+            if !yes {
+                let look = store.look(root, &ask, None).await?;
+                let Some(choice) = look.choice.as_ref().filter(|_| !look.current) else {
+                    println!("{}", green::look_text(&look, Reader::Person, now, 0));
+                    return Ok(());
+                };
+                println!("{}\n", green::before_restore_text(&look, now));
+                if !agreed("Go back?")? {
+                    println!("Nothing was changed.");
+                    return Ok(());
+                }
+                // What was shown, also when a check passes meanwhile.
+                ask = Ask {
+                    state: Some(choice.state.tree.clone()),
+                    command: None,
+                };
+            }
+            say_restored(&store.restore(root, &ask).await?, json, print);
+        }
+        GreenAction::Undo { yes } => {
+            if !yes && !agreed("Bring back the files the last restore replaced?")? {
+                println!("Nothing was changed.");
+                return Ok(());
+            }
+            say_restored(&store.undo(root).await?, json, print);
+        }
+        GreenAction::List => {
+            let kept = store.list(root).await?;
+            if json {
+                print(green::kept_structured(&kept));
+            } else {
+                println!("{}", green::kept_text(&kept, now));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn say_restored(done: &green::Restored, json: bool, print: impl Fn(serde_json::Value)) {
+    if json {
+        print(green::restored_structured(done));
+    } else {
+        println!(
+            "{}",
+            green::restored_text(done, Reader::Person, chrono::Utc::now())
+        );
+    }
+}
+
+fn agreed(question: &str) -> Result<bool, String> {
+    crate::setup_cli::confirm(question)
+        .ok_or_else(|| "This changes files, and there is no terminal to ask on. Add --yes once the person whose files they are has agreed".into())
 }
 
 /// Whether the catalog's check tool says it takes `command` (the engine's own hints).
@@ -415,6 +543,17 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
     }
     if let Some(path) = config::usage_log_path() {
         println!("       usage log: {}", path.display());
+    }
+    match GreenStore::enabled() {
+        Some(store) => println!(
+            "       last green: {} kept for this checkout, in {}",
+            match store.list(root).await.map_or(0, |kept| kept.len()) {
+                1 => "1 state".to_string(),
+                count => format!("{count} states"),
+            },
+            store.dir().display()
+        ),
+        None => println!("       last green: off ({}=off)", config::ENV_LAST_GREEN),
     }
     if command_hints::switched_off(std::env::var(command_hints::ENV_SWITCH).ok().as_deref()) {
         line(

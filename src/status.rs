@@ -284,7 +284,7 @@ impl Status {
             );
         }
         if !self.recent.is_empty() {
-            lines.push("Recent runs:".to_string());
+            lines.push("Recent runs, each on the files as they were then:".to_string());
             let now = chrono::Utc::now();
             for run in &self.recent {
                 let timing = run

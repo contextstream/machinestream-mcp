@@ -7,6 +7,7 @@
 //! - `fixture echo <text>`: prints the text, exits 0. An exact repeat on the same tree is a cache hit.
 //! - `fixture slow <ms> <label>`: prints `<label> tick N` every 50 ms for that long, exits 0.
 //! - `fixture fail`: prints a compiler-style error and exits 101, with one extracted failure.
+//! - `fixture gate`: exits 1 when a changed file has `broken` in its name, else 0.
 //! - `fixture refuse`, or any command holding `#refuse`: the stream declines it (exit 75).
 //! - `fixture break`: prints some output, then drops the connection.
 //! - `fixture credits`: the API answers that the account is out of credits.
@@ -511,6 +512,20 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
             );
             send_frame(&mut sink, b'J', &frame).await;
         }
+        Some("gate") => {
+            let broken = hello["overlay"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row[2].as_str().is_some_and(|path| path.contains("broken")));
+            let said: &[u8] = if broken { b"broken\n" } else { b"fine\n" };
+            send_frame(&mut sink, b'O', said).await;
+            let frame = result(
+                json!({"ran": true, "exit": i32::from(broken), "seconds": 0.2,
+                "ran_seconds": 0.1, "cache": "miss"}),
+            );
+            send_frame(&mut sink, b'J', &frame).await;
+        }
         Some("stage") => {
             for step in 1..=2 {
                 let info = json!({"type": "info", "stage": format!("part {step}"), "step": step, "total": 2});
@@ -679,6 +694,8 @@ pub struct McpClient {
     next_id: u64,
     /// Notifications (and anything else that was not an answer) seen so far.
     pub notifications: Vec<Value>,
+    /// What the server told the client about itself.
+    pub instructions: String,
 }
 
 impl McpClient {
@@ -697,6 +714,10 @@ impl McpClient {
             )
             .await;
         assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+        client.instructions = initialized["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         client.notify("notifications/initialized", json!({})).await;
         client
     }
@@ -728,6 +749,7 @@ impl McpClient {
             stdin,
             inbox,
             next_id: 0,
+            instructions: String::new(),
             notifications: Vec::new(),
         }
     }

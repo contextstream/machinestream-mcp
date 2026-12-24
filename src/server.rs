@@ -2,8 +2,10 @@
 //!
 //! `check` and `check_parallel` run commands remotely, `status` says whether that is ready
 //! and what it costs, `setup` does the next missing step, and `run_output` reads a saved
-//! run. Tools the account's catalog defines beyond these are listed as the API describes
-//! them. Results are short, lead with the answer and say the next step.
+//! run. `last_green` compares the files with the last state that passed, and
+//! `restore_last_green` goes back to it. Tools the account's catalog defines beyond these are
+//! listed as the API describes them. Results are short, lead with the answer and say the next
+//! step.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,7 @@ use crate::check::{self, CheckEvent, CheckResult, CheckSpec, RunOptions};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
+use crate::green::{self, Ask, GreenStore, Reader};
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
@@ -45,6 +48,20 @@ MachineStream runs builds, tests, lints and type checks remotely, on the exact s
 - If a result says a command was not run remotely, run it locally as written. That is a routing answer, not an error.
 - Do not send commands that deploy, publish, change files, start servers or need secrets.
 - `status` says whether checks are ready and what they cost, `setup` does the next missing step, and `run_output` reads a saved run's full output.";
+
+/// Said too where states that passed are kept.
+const LAST_GREEN_INSTRUCTIONS: &str = "
+- When a command fails that passed before, the result names the files changed since. `last_green` shows those changes, and `restore_last_green` puts the files back: ask the user first.";
+
+/// What a client is told about this server, with `last_green` or without it.
+pub fn instructions(last_green: bool) -> String {
+    let more = if last_green {
+        LAST_GREEN_INSTRUCTIONS
+    } else {
+        ""
+    };
+    format!("{INSTRUCTIONS}{more}")
+}
 
 /// How a session's working folder is chosen.
 #[derive(Debug, Clone)]
@@ -82,6 +99,8 @@ struct Scope {
     http: bool,
     /// Where this caller's runs are saved. Over HTTP each account has its own.
     store: RunStore,
+    /// Where the files of passing checks are kept, when they are.
+    green: Option<GreenStore>,
 }
 
 fn text_result(text: impl Into<String>) -> CallToolResult {
@@ -253,6 +272,59 @@ fn run_output_tool_definition() -> Tool {
     })))
 }
 
+fn last_green_tool_definition() -> Tool {
+    Tool::new(
+        LAST_GREEN,
+        "Show the last state of this checkout that passed its checks, and which files are different now. Use it when something that passed before fails now, to see what broke it (`diff: true` returns the changes themselves, from that state to now), or before you offer the user to go back. The exact files of each passing check are kept on this machine, uncommitted work included. Read-only, local and free. To put the files back, use `restore_last_green`.",
+        object(json!({
+            "type": "object",
+            "properties": {
+                "diff": {"type": "boolean", "description": "Also return what changed, as a patch from that state to the files as they are now."},
+                "state": {"type": "string", "maxLength": 64, "description": "Look at this kept state instead, by its id (from a check result or from `older`)."},
+                "command": {"type": "string", "maxLength": 2000, "description": "Look at the last state this command passed on, written exactly as it was run."},
+                "max_lines": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "The most lines of the patch to return. Default 200."}
+            },
+            "additionalProperties": false
+        })),
+    )
+    .with_title("Compare with the last state that passed")
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(true)
+            .idempotent(true)
+            .open_world(false),
+    )
+    .with_raw_output_schema(object(green::look_schema()))
+}
+
+fn restore_last_green_tool_definition() -> Tool {
+    Tool::new(
+        RESTORE_LAST_GREEN,
+        "Put this checkout's files back to the last state that passed its checks, uncommitted work included. Use it only after the user asked to go back or agreed to it: it undoes everything that changed since, also what was good. The files as they are now are kept first, and `undo: true` brings them back. It never touches commits, branches, the staging area, the stash, files git ignores or files that look like credentials. Local and free. To look first, use `last_green`.",
+        object(json!({
+            "type": "object",
+            "properties": {
+                "state": {"type": "string", "maxLength": 64, "description": "Go back to this kept state instead, by its id (from `last_green`)."},
+                "command": {"type": "string", "maxLength": 2000, "description": "Go back to the last state this command passed on, written exactly as it was run."},
+                "undo": {"type": "boolean", "description": "Bring back the files the last restore replaced."}
+            },
+            "additionalProperties": false
+        })),
+    )
+    .with_title("Go back to the last state that passed")
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(false)
+            .open_world(false),
+    )
+    .with_raw_output_schema(object(green::restored_schema()))
+}
+
+const LAST_GREEN: &str = "last_green";
+const RESTORE_LAST_GREEN: &str = "restore_last_green";
+
 /// This server's own tools, in the order they are listed.
 pub fn builtin_tools() -> Vec<Tool> {
     vec![
@@ -261,6 +333,8 @@ pub fn builtin_tools() -> Vec<Tool> {
         status_tool_definition(),
         setup_tool_definition(),
         run_output_tool_definition(),
+        last_green_tool_definition(),
+        restore_last_green_tool_definition(),
     ]
 }
 
@@ -444,6 +518,53 @@ pub fn parse_output_arguments(args: &JsonObject) -> Result<(Option<String>, Outp
     ))
 }
 
+/// Which kept state `state` or `command` names; neither is the last that passed.
+fn parse_ask(args: &JsonObject) -> Result<Ask, String> {
+    let text = |name: &str, max: usize| -> Result<Option<String>, String> {
+        let value = arg_string(args, name)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        match value {
+            Some(value) if value.len() > max => {
+                Err(format!("{name} is longer than {max} characters"))
+            }
+            value => Ok(value),
+        }
+    };
+    let ask = Ask {
+        state: text("state", 64)?,
+        command: text("command", 2000)?,
+    };
+    if ask.state.is_some() && ask.command.is_some() {
+        return Err("give state or command, not both".to_string());
+    }
+    Ok(ask)
+}
+
+/// The arguments of `last_green`: which state, whether with a patch, and how long a one.
+pub fn parse_look_arguments(args: &JsonObject) -> Result<(Ask, bool, usize), String> {
+    known_arguments(args, &["diff", "state", "command", "max_lines"])?;
+    Ok((
+        parse_ask(args)?,
+        arg_bool(args, "diff")?.unwrap_or(false),
+        arg_integer(args, "max_lines", 1, 2000)?.unwrap_or(200) as usize,
+    ))
+}
+
+/// The arguments of `restore_last_green`; `None` is an undo.
+pub fn parse_restore_arguments(args: &JsonObject) -> Result<Option<Ask>, String> {
+    known_arguments(args, &["state", "command", "undo"])?;
+    let ask = parse_ask(args)?;
+    match arg_bool(args, "undo")? {
+        Some(true) if ask != Ask::default() => Err(
+            "undo takes no state and no command: it goes back to what the last restore replaced"
+                .to_string(),
+        ),
+        Some(true) => Ok(None),
+        _ => Ok(Some(ask)),
+    }
+}
+
 /// Turn what running checks say into progress notifications: the newest output lines, at
 /// most about once a second.
 async fn forward_progress(
@@ -569,6 +690,15 @@ impl MachineStream {
         Some(engine)
     }
 
+    /// Where the files of passing checks are kept. Nowhere over HTTP: several accounts may
+    /// share a folder there, and none is to put another state of its files in place.
+    fn green(&self) -> Option<GreenStore> {
+        match self.core.roots {
+            Roots::Fixed(_) => GreenStore::enabled(),
+            Roots::Allowed(_) => None,
+        }
+    }
+
     /// Who this request is for: the key of an HTTP request's `Authorization` header, else
     /// the process's own; and the folder it works in.
     async fn scope(
@@ -628,6 +758,7 @@ impl MachineStream {
             engine,
             http,
             store,
+            green: self.green(),
         })
     }
 
@@ -749,6 +880,7 @@ impl MachineStream {
             fresh: arguments.fresh,
             local_fallback: config::local_fallback_enabled() && !scope.http,
             tool: "check",
+            green: scope.green.clone(),
         };
         let specs = [arguments.spec];
         let Some(mut results) = self
@@ -784,6 +916,7 @@ impl MachineStream {
                     fresh: arguments.fresh,
                     local_fallback: config::local_fallback_enabled() && !scope.http,
                     tool: "check_parallel",
+                    green: scope.green.clone(),
                 };
                 match self
                     .run_with_progress(&engine, &scope.store, &arguments.specs, &options, context)
@@ -1196,6 +1329,51 @@ impl MachineStream {
         )
     }
 
+    async fn tool_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
+        let (ask, diff, max_lines) = match parse_look_arguments(&args) {
+            Ok(parsed) => parsed,
+            Err(error) => return tool_error(format!("last_green looked at nothing: {error}.")),
+        };
+        let Some(store) = &scope.green else {
+            return tool_error(green_is_off(scope));
+        };
+        match store.look(&scope.root, &ask, diff.then_some(false)).await {
+            Ok(look) => structured_result(
+                green::look_text(&look, Reader::Agent, chrono::Utc::now(), max_lines),
+                green::look_structured(&look, max_lines),
+            ),
+            Err(error) => tool_error(format!("last_green has no answer: {error}.")),
+        }
+    }
+
+    async fn tool_restore_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
+        let ask = match parse_restore_arguments(&args) {
+            Ok(ask) => ask,
+            Err(error) => {
+                return tool_error(format!("restore_last_green changed nothing: {error}."))
+            }
+        };
+        let Some(store) = &scope.green else {
+            return tool_error(green_is_off(scope));
+        };
+        // In a task of its own: a client that stops waiting does not stop it halfway.
+        let (store, root) = (store.clone(), scope.root.clone());
+        let done = tokio::spawn(async move {
+            match &ask {
+                Some(ask) => store.restore(&root, ask).await,
+                None => store.undo(&root).await,
+            }
+        })
+        .await;
+        match done.unwrap_or_else(|error| Err(format!("it was stopped ({error})"))) {
+            Ok(done) => structured_result(
+                green::restored_text(&done, Reader::Agent, chrono::Utc::now()),
+                green::restored_structured(&done),
+            ),
+            Err(error) => tool_error(format!("restore_last_green did not go back: {error}.")),
+        }
+    }
+
     /// Run a tool the account's catalog defines, through the engine.
     async fn tool_catalog(
         &self,
@@ -1242,6 +1420,18 @@ impl MachineStream {
     }
 }
 
+/// Why there are no kept states to look at.
+fn green_is_off(scope: &Scope) -> String {
+    if scope.http {
+        "States that passed are kept only by a server that runs on your own machine.".to_string()
+    } else {
+        format!(
+            "States that passed are not kept here: {}=off.",
+            config::ENV_LAST_GREEN
+        )
+    }
+}
+
 impl ServerHandler for MachineStream {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
@@ -1259,7 +1449,7 @@ impl ServerHandler for MachineStream {
                     "Remote builds, tests, lints and type checks for AI coding agents.",
                 ),
         )
-        .with_instructions(INSTRUCTIONS)
+        .with_instructions(instructions(self.green().is_some()))
     }
 
     async fn list_tools(
@@ -1270,6 +1460,9 @@ impl ServerHandler for MachineStream {
         self.remember_peer(&context.peer);
         let scope = self.scope(&context.extensions, &context.peer).await?;
         let mut tools = builtin_tools();
+        if scope.green.is_none() {
+            tools.retain(|tool| tool.name != LAST_GREEN && tool.name != RESTORE_LAST_GREEN);
+        }
         let mut listed = Value::Array(Vec::new()).to_string();
         if let Some(engine) = &scope.engine {
             let entries = self
@@ -1308,6 +1501,8 @@ impl ServerHandler for MachineStream {
             "status" => self.tool_status(scope, args).await,
             "setup" => self.tool_setup(scope, args, &context).await,
             "run_output" => self.tool_run_output(&scope.store, args),
+            LAST_GREEN => self.tool_last_green(&scope, args).await,
+            RESTORE_LAST_GREEN => self.tool_restore_last_green(&scope, args).await,
             other => self.tool_catalog(scope, other, args, &context).await?,
         };
         tracing::debug!(
@@ -1464,7 +1659,7 @@ pub fn verify_prompt_text(scope: Option<&str>) -> String {
          1. Find this project's checks: read the build files (for example Cargo.toml, package.json scripts, pyproject.toml, go.mod, a Makefile) and any CI configuration to learn the lint, type-check and test commands this project really uses.\n\
          2. Run them in one call with the `check_parallel` tool (2 to 8 commands; for a single command use `check`). Leave out anything that deploys, publishes, changes files, starts a server or needs secrets.\n\
          3. If a command comes back as not run remotely, run it locally exactly as written.\n\
-         4. Summarise the outcome: which checks passed, and for each failure the file and line, the message, and the fix you propose. When a result was truncated, read more with `run_output`.\n\
+         4. Summarise the outcome: which checks passed, and for each failure the file and line, the message, and the fix you propose. When a result names the files that changed since the command last passed, start with those. When a result was truncated, read more with `run_output`.\n\
          Do not change any code until you have reported the failures.",
     );
     if let Some(scope) = scope {
@@ -1518,11 +1713,68 @@ mod tests {
             .filter(|tool| tool.annotations.as_ref().unwrap().read_only_hint == Some(true))
             .map(|tool| tool.name.as_ref())
             .collect();
-        assert_eq!(read_only, ["status", "run_output"]);
-        for name in ["check", "check_parallel", "status", "run_output"] {
+        assert_eq!(read_only, ["status", "run_output", "last_green"]);
+        for name in [
+            "check",
+            "check_parallel",
+            "status",
+            "run_output",
+            "last_green",
+            "restore_last_green",
+        ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert!(tool.output_schema.is_some(), "{name}: an output schema");
         }
+        // The only tool that replaces files says so, for a client to ask before it runs.
+        let destructive: Vec<&str> = tools
+            .iter()
+            .filter(|tool| tool.annotations.as_ref().unwrap().destructive_hint == Some(true))
+            .map(|tool| tool.name.as_ref())
+            .collect();
+        assert_eq!(destructive, ["restore_last_green"]);
+    }
+
+    #[test]
+    fn last_green_arguments_are_validated() {
+        let (ask, diff, max_lines) = parse_look_arguments(&args(json!({}))).unwrap();
+        assert_eq!((ask, diff, max_lines), (Ask::default(), false, 200));
+        let (ask, diff, max_lines) = parse_look_arguments(&args(
+            json!({"command": " cargo test ", "diff": true, "max_lines": 50}),
+        ))
+        .unwrap();
+        assert_eq!(ask.command.as_deref(), Some("cargo test"));
+        assert_eq!((diff, max_lines), (true, 50));
+
+        assert_eq!(
+            parse_restore_arguments(&args(json!({}))),
+            Ok(Some(Ask::default()))
+        );
+        assert_eq!(
+            parse_restore_arguments(&args(json!({"undo": true}))),
+            Ok(None)
+        );
+        let named = parse_restore_arguments(&args(json!({"state": "0123456789", "undo": false})));
+        assert_eq!(named.unwrap().unwrap().state.as_deref(), Some("0123456789"));
+
+        for (bad, why) in [
+            (
+                json!({"state": "0123456789", "command": "x"}),
+                "give state or command, not both",
+            ),
+            (json!({"state": 5}), "state must be a string"),
+            (json!({"state": "a".repeat(65)}), "state is longer than 64"),
+        ] {
+            for error in [
+                parse_look_arguments(&args(bad.clone())).unwrap_err(),
+                parse_restore_arguments(&args(bad.clone())).unwrap_err(),
+            ] {
+                assert!(error.contains(why), "{bad}: {error}");
+            }
+        }
+        let error = parse_look_arguments(&args(json!({"undo": true}))).unwrap_err();
+        assert!(error.contains("unknown argument undo"), "{error}");
+        let error = parse_restore_arguments(&args(json!({"undo": true, "state": "0123456789"})));
+        assert!(error.unwrap_err().contains("undo takes no state"));
     }
 
     #[test]
@@ -1654,7 +1906,8 @@ mod tests {
 
     #[test]
     fn the_instructions_are_short_and_say_the_rules() {
-        assert!(INSTRUCTIONS.len() < 1200);
+        let whole = instructions(true);
+        assert!(whole.len() < 1200);
         for phrase in [
             "`check`",
             "`check_parallel`",
@@ -1664,7 +1917,9 @@ mod tests {
         ] {
             assert!(INSTRUCTIONS.contains(phrase), "{phrase}");
         }
-        assert!(!INSTRUCTIONS.contains('\u{2014}'));
+        assert!(whole.contains("`restore_last_green` puts the files back: ask the user first"));
+        assert!(!whole.contains('\u{2014}'));
+        assert!(!instructions(false).contains("last_green"));
     }
 
     #[test]
