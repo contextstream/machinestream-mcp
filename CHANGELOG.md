@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- A check asks no tool for its version where a file of the checkout could start something by that. The files of more version managers are known now: the variables and options that `rbenv`, `pyenv`, `nodenv`, `jenv` and their sisters give to a program, the hooks of Volta, and those of RVM, Rye, aqua and vfox. Update if you use one of them. On a machine without one, nothing could be started.
+
 ## 0.5.0
 
 - **`proof` says which checks passed on exactly the files of a commit,** as a tool for your agent and as `machinestream-mcp proof`, with a few lines of Markdown for the pull request. A check that passed before you committed counts, when the commit holds the same files. When it does not, the answer names what is different, such as a new file that was never added. What failed is told as well, and what a command says of your machine or your accounts is left out of the Markdown. It runs nothing and is free.
