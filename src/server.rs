@@ -2,10 +2,10 @@
 //!
 //! `check` and `check_parallel` run commands remotely, `status` says whether that is ready
 //! and what it costs, `setup` does the next missing step, and `run_output` reads a saved
-//! run. `last_green` compares the files with the last state that passed, and
-//! `restore_last_green` goes back to it. Tools the account's catalog defines beyond these are
-//! listed as the API describes them. Results are short, lead with the answer and say the next
-//! step.
+//! run. `last_green` compares the files with the last state that passed, `restore_last_green`
+//! goes back to it, and `proof` says what passed on exactly a commit. Tools the account's
+//! catalog defines beyond these are listed as the API describes them. Results are short, lead
+//! with the answer and say the next step.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -54,7 +54,8 @@ MachineStream runs builds, tests, lints and type checks remotely, on the exact s
 
 /// Said too where states that passed are kept.
 const LAST_GREEN_INSTRUCTIONS: &str = "
-- When a command fails that passed before, the result names the files changed since. `last_green` shows those changes, and `restore_last_green` puts the files back: ask the user first.";
+- When a command fails that passed before, the result names the files changed since. `last_green` shows them, `restore_last_green` puts the files back: ask the user first.
+- `proof` says what passed on a commit, for its pull request.";
 
 /// Said too where the client sends the checks it types by itself.
 const ROUTING_INSTRUCTIONS: &str = "
@@ -330,8 +331,33 @@ fn restore_last_green_tool_definition() -> Tool {
     .with_raw_output_schema(object(green::restored_schema()))
 }
 
+fn proof_tool_definition() -> Tool {
+    Tool::new(
+        PROOF,
+        "Say which checks passed on exactly the files of a commit, with Markdown for a pull request's description. Use it when you open a pull request, or before you tell the user that a commit is tested. When no check passed on exactly the commit, it names the files that make the difference, such as a new file that was never added. It runs nothing: to check, use `check`. Checks that this server or your shell sent count, on this machine only. Read-only, local and free.",
+        object(json!({
+            "type": "object",
+            "properties": {
+                "commit": {"type": "string", "maxLength": 250, "description": "The commit: an id, a branch or a tag. Default: the one that is checked out."}
+            },
+            "additionalProperties": false
+        })),
+    )
+    .with_title("Say what passed on a commit")
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(true)
+            .idempotent(true)
+            .open_world(false),
+    )
+    .with_raw_output_schema(object(green::proof_schema()))
+}
+
 const LAST_GREEN: &str = "last_green";
 const RESTORE_LAST_GREEN: &str = "restore_last_green";
+const PROOF: &str = "proof";
+/// The tools that live on the kept states, and are not offered where none are kept.
+const OF_KEPT_STATES: [&str; 3] = [LAST_GREEN, RESTORE_LAST_GREEN, PROOF];
 
 /// This server's own tools, in the order they are listed.
 pub fn builtin_tools() -> Vec<Tool> {
@@ -343,6 +369,7 @@ pub fn builtin_tools() -> Vec<Tool> {
         run_output_tool_definition(),
         last_green_tool_definition(),
         restore_last_green_tool_definition(),
+        proof_tool_definition(),
     ]
 }
 
@@ -526,22 +553,22 @@ pub fn parse_output_arguments(args: &JsonObject) -> Result<(Option<String>, Outp
     ))
 }
 
+/// Read a string of at most `max` characters; an empty one is none.
+fn arg_text(args: &JsonObject, name: &str, max: usize) -> Result<Option<String>, String> {
+    let value = arg_string(args, name)?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match value {
+        Some(value) if value.len() > max => Err(format!("{name} is longer than {max} characters")),
+        value => Ok(value),
+    }
+}
+
 /// Which kept state `state` or `command` names; neither is the last that passed.
 fn parse_ask(args: &JsonObject) -> Result<Ask, String> {
-    let text = |name: &str, max: usize| -> Result<Option<String>, String> {
-        let value = arg_string(args, name)?
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        match value {
-            Some(value) if value.len() > max => {
-                Err(format!("{name} is longer than {max} characters"))
-            }
-            value => Ok(value),
-        }
-    };
     let ask = Ask {
-        state: text("state", 64)?,
-        command: text("command", 2000)?,
+        state: arg_text(args, "state", 64)?,
+        command: arg_text(args, "command", 2000)?,
     };
     if ask.state.is_some() && ask.command.is_some() {
         return Err("give state or command, not both".to_string());
@@ -571,6 +598,12 @@ pub fn parse_restore_arguments(args: &JsonObject) -> Result<Option<Ask>, String>
         Some(true) => Ok(None),
         _ => Ok(Some(ask)),
     }
+}
+
+/// The argument of `proof`: which commit, when it is not the one that is checked out.
+pub fn parse_proof_arguments(args: &JsonObject) -> Result<Option<String>, String> {
+    known_arguments(args, &["commit"])?;
+    arg_text(args, "commit", 250)
 }
 
 /// Turn what running checks say into progress notifications: the newest output lines, at
@@ -1426,6 +1459,24 @@ impl MachineStream {
         }
     }
 
+    async fn tool_proof(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
+        let commit = match parse_proof_arguments(&args) {
+            Ok(commit) => commit,
+            Err(error) => return tool_error(format!("proof looked at nothing: {error}.")),
+        };
+        let Some(store) = &scope.green else {
+            return tool_error(green_is_off(scope));
+        };
+        let took = |seen: &green::Seen| scope.store.seconds_of(&seen.run_id);
+        match store.proof(&scope.root, commit.as_deref()).await {
+            Ok(proof) => structured_result(
+                green::proof_text(&proof, &took, Reader::Agent, chrono::Utc::now()),
+                green::proof_structured(&proof, &took),
+            ),
+            Err(error) => tool_error(format!("proof has no answer: {error}.")),
+        }
+    }
+
     async fn tool_restore_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
         let ask = match parse_restore_arguments(&args) {
             Ok(ask) => ask,
@@ -1544,7 +1595,7 @@ impl ServerHandler for MachineStream {
         let scope = self.scope(&context.extensions, &context.peer).await?;
         let mut tools = builtin_tools();
         if scope.green.is_none() {
-            tools.retain(|tool| tool.name != LAST_GREEN && tool.name != RESTORE_LAST_GREEN);
+            tools.retain(|tool| !OF_KEPT_STATES.contains(&tool.name.as_ref()));
         }
         let mut listed = Value::Array(Vec::new()).to_string();
         if let Some(engine) = &scope.engine {
@@ -1586,6 +1637,7 @@ impl ServerHandler for MachineStream {
             "run_output" => self.tool_run_output(&scope.store, args),
             LAST_GREEN => self.tool_last_green(&scope, args).await,
             RESTORE_LAST_GREEN => self.tool_restore_last_green(&scope, args).await,
+            PROOF => self.tool_proof(&scope, args).await,
             other => self.tool_catalog(scope, other, args, &context).await?,
         };
         tracing::debug!(
@@ -1796,7 +1848,7 @@ mod tests {
             .filter(|tool| tool.annotations.as_ref().unwrap().read_only_hint == Some(true))
             .map(|tool| tool.name.as_ref())
             .collect();
-        assert_eq!(read_only, ["status", "run_output", "last_green"]);
+        assert_eq!(read_only, ["status", "run_output", "last_green", "proof"]);
         for name in [
             "check",
             "check_parallel",
@@ -1804,6 +1856,7 @@ mod tests {
             "run_output",
             "last_green",
             "restore_last_green",
+            "proof",
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert!(tool.output_schema.is_some(), "{name}: an output schema");

@@ -263,7 +263,7 @@ fn is_for_everybody(command: &str, folder: &Path) -> bool {
 
 /// Whether a word is about a place that not everybody has: an address, a person's mailbox, a
 /// folder of this machine.
-fn is_somebodys_own(word: &str) -> bool {
+pub fn is_somebodys_own(word: &str) -> bool {
     let word = word.trim_matches(['\'', '"']);
     let value = word.split_once('=').map_or(word, |(_, value)| value);
     let value = value.trim_matches(['\'', '"']);

@@ -171,6 +171,7 @@ async fn switched_off_it_keeps_nothing_and_offers_nothing() {
     let list = client.request("tools/list", json!({})).await;
     let listed = list["result"]["tools"].to_string();
     assert!(!listed.contains("last_green"), "{listed}");
+    assert!(!listed.contains("\"proof\""), "{listed}");
     make_good(&sandbox);
     gate(&mut client).await;
     make_bad(&sandbox);
@@ -345,4 +346,65 @@ async fn outside_a_repository_it_says_so() {
         String::from_utf8_lossy(&output.stderr),
         "this folder is not inside a git repository.\n"
     );
+}
+
+#[tokio::test]
+async fn an_agent_and_a_person_read_what_passed_on_a_commit() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let mut client = McpClient::start(sandbox.command(&fake, Some(KEY))).await;
+    assert!(client.instructions.contains("`proof`"));
+
+    // The checks pass with a new file, and the commit goes without it.
+    make_good(&sandbox);
+    write(&sandbox, "src/new.rs", "pub fn two() -> u8 { 2 }\n");
+    gate(&mut client).await;
+    support::git(&sandbox.project, &["add", "src/lib.rs"]);
+    support::git(&sandbox.project, &["commit", "-q", "-m", "Half of it"]);
+    let half = client.call("proof", json!({})).await;
+    assert_eq!(half["structuredContent"]["proven"], false, "{half}");
+    assert_eq!(half["structuredContent"]["markdown"], Value::Null);
+    let text = text_of(&half);
+    assert!(text.contains("\n  missing  src/new.rs\n"), "{text}");
+    let none = cli(&sandbox, &fake, None, &["proof", "--markdown"]).await;
+    assert_eq!((none.code, none.out.as_str()), (1, ""));
+    assert!(none.err.contains("missing  src/new.rs"), "{}", none.err);
+
+    // With the file in it, what passed counts, and nothing has run again.
+    support::git(&sandbox.project, &["add", "-A"]);
+    support::git(&sandbox.project, &["commit", "-q", "-m", "The rest"]);
+    let calls = fake.calls().len();
+    let whole = client.call("proof", json!({"commit": "HEAD"})).await;
+    let structured = &whole["structuredContent"];
+    assert_eq!(structured["proven"], true, "{whole}");
+    assert_eq!(structured["passed"][0]["command"], "fixture gate");
+    assert!(structured["passed"][0]["seconds"].is_number(), "{whole}");
+    let markdown = structured["markdown"].as_str().unwrap();
+    assert!(
+        markdown.contains("\n- `fixture gate` passed in "),
+        "{markdown}"
+    );
+    assert_eq!(fake.calls().len(), calls);
+    let said = cli(&sandbox, &fake, None, &["proof", "--markdown"]).await;
+    assert_eq!((said.code, said.out.trim_end()), (0, markdown));
+    let said = cli(&sandbox, &fake, None, &["proof", "HEAD~1", "--json"]).await;
+    let half: Value = serde_json::from_str(&said.out).unwrap();
+    assert_eq!((said.code, &half["proven"]), (1, &json!(false)));
+    assert_eq!(half["subject"], "Half of it");
+
+    for (arguments, why) in [
+        (
+            json!({"commit": "nowhere"}),
+            "proof has no answer: no commit is called nowhere.",
+        ),
+        (
+            json!({"commit": 5}),
+            "proof looked at nothing: commit must be a string.",
+        ),
+    ] {
+        let refused = client.call("proof", arguments).await;
+        assert_eq!(refused["isError"], true);
+        assert_eq!(text_of(&refused), why);
+    }
+    client.stop().await;
 }

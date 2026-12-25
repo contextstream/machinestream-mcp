@@ -1,8 +1,12 @@
 # Changelog
 
-## 0.5.0
+## 0.6.0
 
 - **Codex sends its checks by itself, on macOS and Linux.** It goes on typing `npm test`. Its sandbox has no network, so a hook runs the check on MachineStream before the line does, and the line then shows the output and ends with the exit status. Setup offers it, and Codex asks you once whether to trust the hook. With MachineStream installed: `machinestream-mcp routing on`. What a line does stays the same, and what MachineStream does not run stays on it as typed. `routing on|off codex` and `routing on|off claude-code` are about one of them alone.
+
+## 0.5.0
+
+- **`proof` says which checks passed on exactly the files of a commit,** as a tool for your agent and as `machinestream-mcp proof`, with a few lines of Markdown for the pull request. A check that passed before you committed counts, when the commit holds everything it saw. When it does not, the answer names what is different, such as a new file that was never added. It runs nothing and is free.
 
 ## 0.4.0
 

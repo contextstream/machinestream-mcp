@@ -1,5 +1,5 @@
-//! The commands people and CI run: `login`, `logout`, `status`, `run`, `last-green`, `doctor`,
-//! `install`.
+//! The commands people and CI run: `login`, `logout`, `status`, `run`, `last-green`, `proof`,
+//! `doctor`, `install`.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -352,14 +352,63 @@ pub enum GreenAction {
     List,
 }
 
-/// `last-green`: the last state that passed, what changed since, and the way back to it.
-/// Local: no account and no network.
-pub async fn last_green(root: &Path, action: GreenAction, json: bool) -> i32 {
-    let Some(store) = GreenStore::enabled() else {
+/// Where the states that passed are kept, or a word that they are not.
+fn kept_states() -> Option<GreenStore> {
+    let store = GreenStore::enabled();
+    if store.is_none() {
         eprintln!(
             "States that passed are not kept here: {}=off.",
             config::ENV_LAST_GREEN
         );
+    }
+    store
+}
+
+/// How `proof` is to be printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofForm {
+    Text,
+    /// What a pull request's description can say, and nothing else.
+    Markdown,
+    Json,
+}
+
+/// `proof`: which checks passed on exactly the files of a commit. Ends with 0 when one did.
+/// Local: no account and no network.
+pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
+    let Some(store) = kept_states() else {
+        return 1;
+    };
+    let proof = match store.proof(root, commit).await {
+        Ok(proof) => proof,
+        Err(error) => {
+            eprintln!("{error}.");
+            return 1;
+        }
+    };
+    let runs = RunStore::default();
+    let took = |seen: &green::Seen| runs.seconds_of(&seen.run_id);
+    let text = || green::proof_text(&proof, &took, Reader::Person, chrono::Utc::now());
+    match form {
+        ProofForm::Text => println!("{}", text()),
+        ProofForm::Markdown => match green::proof_markdown(&proof, &took) {
+            Some(markdown) => println!("{markdown}"),
+            // Whoever puts it into a description gets nothing, and reads why.
+            None => eprintln!("{}", text()),
+        },
+        ProofForm::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&green::proof_structured(&proof, &took))
+                .unwrap_or_default()
+        ),
+    }
+    i32::from(proof.passed.is_empty())
+}
+
+/// `last-green`: the last state that passed, what changed since, and the way back to it.
+/// Local: no account and no network.
+pub async fn last_green(root: &Path, action: GreenAction, json: bool) -> i32 {
+    let Some(store) = kept_states() else {
         return 1;
     };
     match last_green_in(&store, root, action, json).await {

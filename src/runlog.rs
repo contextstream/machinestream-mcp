@@ -201,6 +201,12 @@ impl RunStore {
         serde_json::from_slice(&std::fs::read(self.record_path(id)).ok()?).ok()
     }
 
+    /// How many seconds the command of run `id` took. An answer from an earlier run took none
+    /// of its own.
+    pub fn seconds_of(&self, id: &str) -> Option<f64> {
+        self.get(id).filter(|run| !run.cached)?.seconds
+    }
+
     /// The newest run that has saved output.
     pub fn latest_with_output(&self) -> Option<RunRecord> {
         self.list()

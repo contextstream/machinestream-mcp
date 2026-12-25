@@ -4,7 +4,7 @@
 
 `machinestream-mcp` is a small MCP server and CLI whose job is remote checks: run a build, test, lint or type-check command on MachineStream against the exact state of a checkout, and give back the command's own exit code and output. It also keeps the last states that passed, on the user's machine, so that a failure can be traced to what changed and undone.
 
-It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `check`, `routing`, `push-checks`, `last-green`, `doctor`, `install`) are the same code paths for people and CI.
+It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `check`, `routing`, `push-checks`, `last-green`, `proof`, `doctor`, `install`) are the same code paths for people and CI.
 
 ## Why the engine is shared
 
@@ -33,6 +33,7 @@ src/
   format.rs      result text and structured content; output bounding; run_output selection
   runlog.rs      saved runs (output and record), pruning
   green.rs       the states that passed: keeping them, comparing with them, going back to one
+  green/proof.rs what passed on exactly the files of a commit
     index.rs       which states are kept, how commands came out on them, which one is meant
     shelf.rs       a checkout's states on disk
     compare.rs     what is different, and what may be done about each file
@@ -65,7 +66,7 @@ src/
   push_checks.rs the file for push checks, from the checks that pass here
   credentials.rs the saved login (shared with the ContextStream MCP)
   install.rs     per-client MCP configuration writers
-  cli.rs         login, logout, status, run, last-green, doctor, install
+  cli.rs         login, logout, status, run, last-green, proof, doctor, install
   http.rs        the Streamable HTTP transport and its folder allowlist
   peer.rs        glue between the engine's progress channel and the MCP SDK
 ```
@@ -88,6 +89,8 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 7. When a run was a verdict, remember how the command came out on this tree, and keep the tree's files if it passed (`green.rs`). A failed one gets the last state it passed on and the files that differ. Nothing that goes wrong here changes the result of the check.
 
 `check_parallel` does steps 3, 5 and 6 for all commands at the same time, against the one snapshot.
+
+The tree of step 7 is what git would call a commit of exactly these files, changed and new ones included. That is what `proof` rests on: it takes the tree of a commit and looks up the results on it. A check that passed before the commit was made counts for it, and one that saw any other file does not. For the commit that is checked out, it also compares the files of the last day's passes with the commit's, and names what is different.
 
 Cancelling the MCP request drops the run's future, which closes its stream.
 

@@ -49,7 +49,7 @@ The installer puts one binary on your machine, connects the MCP clients you pick
 
 ## What it does
 
-[MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools, and two more to go back to the last state that passed.
+[MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools, and three more about what passed: two to go back to the last state that did, and one that says what passed on a commit.
 
 ```text
 > check {"command": "cargo check"}
@@ -73,6 +73,7 @@ That is a real result: an uncommitted edit, checked remotely, with the compiler 
 - **Honest.** When the service cannot run a command faithfully it says so, and the command runs on your machine as it always did.
 - **Free to repeat.** The same command on unchanged files comes back from the cache at no cost.
 - **A way back.** The files of each passing check are kept on your machine, uncommitted work included. When something fails that passed before, the result names the files changed since, and [one step puts them back](#last_green).
+- **Proof for the pull request.** What passed on exactly the files of a commit, in a few lines for its description. When a new file never made it into the commit, [it says that instead](#proof).
 
 ## Install
 
@@ -263,6 +264,51 @@ You can do the same yourself with `machinestream-mcp last-green`. Only checks th
 
 <sub>Arguments: `state` and `command`, as above, and `undo`.</sub>
 
+### `proof`
+
+What passed on exactly this commit?
+
+```json
+{}
+```
+
+```text
+Passed on exactly the files of commit ba5378d45d (Add taxes):
+  `cargo test`, 0.4 s, 20 s ago
+  `cargo clippy`, 0.4 s, 21 s ago
+
+For the pull request's description:
+
+**Checked on exactly this commit** (ba5378d45d):
+
+- `cargo test` passed in 0.4 s
+- `cargo clippy` passed in 0.4 s
+
+Run remotely with [MachineStream](https://machinestream.io).
+```
+
+A check runs on the files as they are, committed or not, and its result is kept with exactly those files. So a check that passed before you committed counts for the commit, when the commit holds everything the check saw. When it does not, the answer says what is different. Here the new file was never added:
+
+```text
+No check passed on exactly the files of commit 64c05e29ed (Add taxes).
+Passed 0 s ago, on other files: `cargo test`, `cargo clippy`. Different in the commit:
+  missing  src/tax.rs
+Next: The checkout still holds exactly the files that passed. Commit the rest of them, and those checks count without another run. When one of them belongs in no commit, have git ignore it and check again.
+```
+
+- **It runs nothing.** It reads what is kept on your machine, so it answers at once and is free. Over HTTP it is not offered.
+- **Failures are not left out.** A command that failed on the same files stands in the Markdown too.
+- **What is yours stays with you.** A command with an address, a folder of your machine or a secret in it is not in the Markdown, and the answer says so.
+- **It is your word.** The record is on your machine. Whoever reads the pull request trusts it as they trust the rest of the description.
+
+From a script, with nothing in the description when nothing passed:
+
+```sh
+gh pr create --title "Add taxes" --body "$(machinestream-mcp proof --markdown)"
+```
+
+<sub>Arguments: `commit` (an id, a branch or a tag; by default the commit that is checked out).</sub>
+
 ### On every push
 
 What your agent checks, every push can check too. MachineStream runs the checks that a repository names in `.machinestream.yml` on each push to GitHub, and the result stands on the commit. This writes the file from the checks that pass in your checkout, after a yes:
@@ -290,7 +336,7 @@ They use the same account and the same service. Pick by how much you want.
 | Checks an agent types go there by themselves | In Claude Code and Codex, when you say so | In Claude Code |
 | Names what changed since a check last passed, and goes back to it | Yes | No |
 | Finds the right files and recalls saved decisions | No | Yes |
-| Tools your agent sees | Seven | The full ContextStream set |
+| Tools your agent sees | Eight | The full ContextStream set |
 | Account | Your ContextStream account | The same account |
 | Install | The two commands at the top of this page | See [its README](https://github.com/contextstream/mcp-server#readme) |
 | Choose it when | You want your agent's checks off your machine, and only that | You also want your agent to know your code and the decisions behind it |
@@ -388,6 +434,7 @@ machinestream-mcp last-green           # the last state that passed, and the fil
 machinestream-mcp last-green diff      # the changes themselves, as a patch
 machinestream-mcp last-green restore   # go back to it (it asks first; undo brings your files back)
 machinestream-mcp last-green list      # every state that is kept
+machinestream-mcp proof [COMMIT]       # what passed on exactly a commit (--markdown for a pull request, --json)
 machinestream-mcp push-checks          # write .machinestream.yml from the checks that pass here
 machinestream-mcp doctor [--explain-upload]
 machinestream-mcp install <client> [--print] [--global]
@@ -409,7 +456,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | `MACHINESTREAM` | `off` keeps the checks Claude Code and Codex type on this machine, `on` sends them however quick they were here. In front of one command, or in the environment, where `off` also keeps the machine from getting ready before a check. Your agent can still call `check`. |
 | `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
-| `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green` and `restore_last_green`. |
+| `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green`, `restore_last_green` and `proof`. |
 | `MACHINESTREAM_PREPARE` | `off` never has the machine get ready before a check. |
 | `MACHINESTREAM_UPDATE_CHECK` | `off` never asks whether a newer version is out. |
 | `MACHINESTREAM_USAGE_LOG` | A file that gets one JSON line per check, for per-use billing (see [docs/marketplaces.md](docs/marketplaces.md)). |
