@@ -186,6 +186,10 @@ impl Route {
         }
     }
 
+    fn goes(&self) -> bool {
+        self.side == Side::There
+    }
+
     /// The reason in words, after "because".
     pub fn because(&self) -> String {
         let took = |seconds: f64| format!("{seconds:.1} s");
@@ -331,6 +335,8 @@ pub enum Stays {
     Rule,
     /// A settings file that may hold rules cannot be read.
     Unreadable(PathBuf),
+    /// Another hook changes commands too, and would lose its change of the rest of the line.
+    AnotherHook(String),
     /// Commands run in a sandbox without a network.
     Sandboxed,
     Paused(String),
@@ -412,6 +418,7 @@ impl Machine {
             switch == Some(Switch::On),
             SystemTime::now(),
         );
+        let newest_build = self.memory.newest_build(&checkout);
         let known = Known {
             purpose: purpose::of(command, Some(folder)),
             kept_here: self
@@ -420,9 +427,23 @@ impl Machine {
                 .or_else(|| self.memory.kept_here(&checkout, &key_of_program(command)))
                 .is_some(),
             builds: purpose::builds(command),
-            newest_build: self.memory.newest_build(&checkout),
+            // Where it was built last is nothing to a linter.
+            newest_build: newest_build.filter(|_| purpose::reads_builds(command, Some(folder))),
         };
-        decide(&evidence, known)
+        let route = decide(&evidence, known);
+        let settled = known.purpose.is_some()
+            || known.kept_here
+            || known.builds
+            || evidence.forced
+            || evidence.refused_lately
+            || evidence.here.is_some()
+            || evidence.there.is_some();
+        // Nothing is known of several checks as one: they go when one of them would.
+        let parts = line::in_a_row(bare(command)).filter(|_| !settled);
+        let mut routes = parts.iter().flatten();
+        routes
+            .find_map(|part| Some(self.route(part, folder, switch)).filter(|one| one.goes()))
+            .unwrap_or(route)
     }
 
     /// What becomes of `line`, typed in `cwd`: the same line with its checks handed to
@@ -452,8 +473,8 @@ impl Machine {
                 Some(Here::CountsOnIt) => Route::here(Why::OnlyHere),
                 None => self.route(&check.command, &folder(check), switch),
             };
-            let goes = route.side == Side::There;
-            let route = if goes && session == Session::Asks && check.told == Told::Never {
+            let unheard = session == Session::Asks && check.told == Told::Never;
+            let route = if route.goes() && unheard {
                 Route::here(Why::Unheard)
             } else {
                 route
@@ -464,14 +485,16 @@ impl Machine {
             return Err(Stays::NotInACheckout);
         };
         let checkout = check_routing::checkout_key(&folder(first));
-        keep_together(&mut routed);
+        let reads_builds =
+            |check: &Check| purpose::reads_builds(&check.command, Some(&folder(check)));
+        keep_together(&mut routed, &reads_builds);
         let named: Vec<(String, Route)> = routed
             .iter()
             .map(|(check, route)| (check.command.clone(), *route))
             .collect();
         let going: Vec<Check> = routed
             .iter()
-            .filter(|(_, route)| route.side == Side::There)
+            .filter(|(_, route)| route.goes())
             .map(|(check, _)| (*check).clone())
             .collect();
         if going.is_empty() {
@@ -486,6 +509,13 @@ impl Machine {
         }
         if rules.may_mean(line) {
             return Err(Stays::Rule);
+        }
+        if let Some(hook) = rules
+            .another_changes
+            .as_ref()
+            .filter(|_| checks[0].has_company)
+        {
+            return Err(Stays::AnotherHook(hook.clone()));
         }
         if rules.keeps_inside(PROGRAM) {
             return Err(Stays::Sandboxed);
@@ -507,19 +537,20 @@ impl Machine {
 /// What stands on a line for `check`, which was `typed` there.
 fn carried(program: &str, check: &Check, typed: &str, session: Session) -> String {
     let command = command_hints::shell_quote(&check.command);
-    let quiet = if check.quiet { "--quiet " } else { "" };
+    let key = cli::new_key();
     match session {
-        // The first command says how it went, or that it did not run, which ends the pipeline
-        // before it begins. The second has the output, for the filter behind it.
-        Session::Asks if check.told == Told::Before => {
-            let key = cli::new_key();
-            format!(
-                "{program} check --hold --taken {key} {command} && {program} check --status {key}"
-            )
+        // The first command says how it went, or that it did not run. The second has the
+        // output, for the pipe or the file behind it.
+        Session::Asks if matches!(check.told, Told::Before | Told::BeforeAndInTheFile) => {
+            let either = match check.told {
+                Told::BeforeAndInTheFile => "--either-way ",
+                _ => "",
+            };
+            format!("{program} check --hold {either}--taken {key} {command} && {program} check --status {key}")
         }
-        Session::Asks => format!("{program} check {quiet}{command}"),
+        Session::Asks => format!("{program} check {command}"),
         Session::RunsAll => {
-            let key = cli::new_key();
+            let quiet = if check.quiet { "--quiet " } else { "" };
             format!("if {program} check {quiet}--taken {key} {command}; then {program} check --status {key}; else {typed}; fi")
         }
     }
@@ -527,7 +558,7 @@ fn carried(program: &str, check: &Check, typed: &str, session: Session) -> Strin
 
 /// A build and the checks after it belong on one side: the build's files are there. When one
 /// of them has to stay here, they all do; else the checks after the build go where it goes.
-fn keep_together(routed: &mut [(&Check, Route)]) {
+fn keep_together(routed: &mut [(&Check, Route)], reads_builds: &dyn Fn(&Check) -> bool) {
     let Some(build) = routed
         .iter()
         .position(|(check, _)| purpose::builds(&check.command))
@@ -548,11 +579,17 @@ fn keep_together(routed: &mut [(&Check, Route)]) {
                 | Why::Unheard
         )
     };
-    let stays = routed[build..].iter().any(|(_, route)| has_to_stay(route));
-    for (_, route) in &mut routed[build..] {
-        if stays && route.side == Side::There {
+    let mut together: Vec<&mut (&Check, Route)> = routed[build..]
+        .iter_mut()
+        .enumerate()
+        .filter(|(at, (check, _))| *at == 0 || reads_builds(check))
+        .map(|(_, one)| one)
+        .collect();
+    let stays = together.iter().any(|(_, route)| has_to_stay(route));
+    for (_, route) in &mut together {
+        if stays && route.goes() {
             *route = Route::here(Why::BuiltHere);
-        } else if !stays && route.side == Side::Here && route.why != Why::Formatter {
+        } else if !stays && !route.goes() && route.why != Why::Formatter {
             *route = Route::there(Why::BuiltThere);
         }
     }
@@ -745,7 +782,7 @@ pub fn ran_here(machine: &Machine, line: &str, cwd: &Path, took: Duration, passe
     let Some(checks) = machine.checks(line, cwd) else {
         return;
     };
-    let on_purpose = passed && Switch::on_line(line) == Some(Switch::Off);
+    let switched = passed && Switch::on_line(line) == Some(Switch::Off);
     for check in &checks {
         // A command that holds a secret is not written down.
         if purpose::secret_in(&check.command).is_some() {
@@ -756,7 +793,10 @@ pub fn ran_here(machine: &Machine, line: &str, cwd: &Path, took: Duration, passe
             check_routing::remember(&folder, bare(&check.command), Outcome::RanHere(took));
         }
         let checkout = check_routing::checkout_key(&folder);
-        let built = passed && purpose::builds(&check.command);
+        let builds = purpose::builds(&check.command);
+        let built = passed && builds;
+        // Somebody who builds here wants the files now, and not every later build.
+        let on_purpose = switched && !builds;
         if built || on_purpose {
             Memory::change(|memory| {
                 if built {

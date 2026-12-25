@@ -35,6 +35,10 @@ fn a_plain_check_is_only_a_check() {
         "UPDATE_SNAPSHOTS=0 npm test",
         "npx jest -t '/api/users' tests/api",
         "npx vitest run git",
+        "npx vitest run src/generateToken.test.ts",
+        "cargo test -p codegen",
+        "npx mocha --ui tdd",
+        "npx svelte-check --output human",
     ] {
         assert_eq!(typed(command), None, "{command}");
     }
@@ -181,6 +185,18 @@ fn a_secret_is_told_from_a_word_that_stands_for_one() {
             "DATABASE_URL",
         ),
         ("env API_KEY=0123456789 npm test", "API_KEY"),
+        ("DB_PASS=Hunter2 npm test", "DB_PASS"),
+        ("DB_PASSWORD=hunter2 npm test", "DB_PASSWORD"),
+        ("STRIPE=sk_live_4242424242 npm test", "STRIPE"),
+        (
+            "SLACK_WEBHOOK=https://hooks.example.com/T0/B1/x npm test",
+            "SLACK_WEBHOOK",
+        ),
+        (
+            "SENTRY_DSN=https://4242abcd4242@s.example.com/1 npm test",
+            "SENTRY_DSN",
+        ),
+        ("MY_PAT=4242-abcd-4242 npm test", "MY_PAT"),
     ] {
         assert_eq!(secret_in(command).as_deref(), Some(name), "{command}");
         assert_eq!(typed(command), Some(Why::Secret), "{command}");
@@ -189,6 +205,18 @@ fn a_secret_is_told_from_a_word_that_stands_for_one() {
             "{command}"
         );
     }
+    for (command, hidden) in [
+        ("npm test -- --token=Abc123456", "npm test -- --token=…"),
+        (
+            "npm test -- --api-key Abc123456 --ci",
+            "npm test -- --api-key … --ci",
+        ),
+        ("npm test -- ghp_4242Abcd4242", "npm test -- …"),
+        ("A=1 npm test -- 'sk_test_4242Abcd'", "A=1 npm test -- …"),
+    ] {
+        assert_eq!(typed(command), Some(Why::Secret), "{command}");
+        assert_eq!(masked(command), hidden);
+    }
     for command in [
         "API_KEY=dummy npm test",
         "SECRET_KEY=test-key-for-tests npm test",
@@ -196,6 +224,11 @@ fn a_secret_is_told_from_a_word_that_stands_for_one() {
         "NODE_ENV=production npm test",
         "BASE_URL=https://example.com/a@b npm test",
         "npm test -- API_KEY=0123456789",
+        "PYTHONPATH=src/App1 pytest",
+        "DB_PASSWORD=postgres npm test",
+        "npx playwright test --grep 'session token 42'",
+        "npm test -- --fix-dry-run src/A1.ts",
+        "npx jest sk-button",
     ] {
         assert_eq!(secret_in(command), None, "{command}");
         assert_eq!(masked(command), command);
@@ -262,6 +295,61 @@ fn a_build_is_told_from_a_check_that_has_such_a_word_in_it() {
     let folder = Some(package.path());
     assert!(makes_files("npm run ci", folder));
     assert!(!makes_files("npm run lint", folder));
+}
+
+#[test]
+fn a_linter_does_not_care_where_it_was_built() {
+    let package = package(serde_json::json!({
+        "lint": "eslint . && prettier --check .",
+        "types": "tsc --noEmit",
+        "test": "vitest run",
+        "all": "npm run lint && npm run test",
+    }));
+    let folder = Some(package.path());
+    for command in [
+        "npx eslint .",
+        "npm run lint",
+        "npm run types",
+        "npx tsc --noEmit 2>&1 | tail -5",
+        "cargo test",
+        "go test ./...",
+        "uv run ruff check . && uv run mypy .",
+    ] {
+        assert!(!reads_builds(command, folder), "{command}");
+    }
+    for command in ["npm test", "npm run all", "npx vitest run", "npm run other"] {
+        assert!(reads_builds(command, folder), "{command}");
+    }
+    // Packages that depend on one another read each other's types.
+    std::fs::write(package.path().join("pnpm-workspace.yaml"), "").unwrap();
+    assert!(reads_builds("npm run types", folder));
+    assert!(!reads_builds("npm run lint", folder));
+}
+
+#[test]
+fn what_stands_before_a_build_shows_whether_its_files_are_wanted() {
+    let prepares = |text: &str| prepares_files(&text.split(' ').collect::<Vec<_>>());
+    for text in [
+        "rm -rf dist",
+        "npx rimraf dist",
+        "npm run clean",
+        "cp a b",
+        "find . -delete",
+    ] {
+        assert!(prepares(text), "{text}");
+    }
+    for text in [
+        "ls -la",
+        "node -v",
+        "npm --version",
+        "git pull",
+        "npm ci",
+        "which node",
+    ] {
+        assert!(!prepares(text), "{text}");
+    }
+    assert!(is_an_output_folder("web/dist/") && is_an_output_folder("'.next'"));
+    assert!(!is_an_output_folder("web") && !is_an_output_folder("../api"));
 }
 
 #[test]
@@ -332,6 +420,10 @@ fn a_script_is_read_for_what_it_runs() {
         "types": "tsc --noEmit",
         "types:api": "openapi-typescript api.yaml -o src/api.ts",
         "schema": "node tools/schema.js --out schema.json",
+        "client": "prisma generate && echo done",
+        "site": "prisma generate && next build",
+        "svelte": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+        "pretypes": "openapi-typescript api.yaml -o src/api.ts",
         "report": "vitest run --reporter=junit --outputFile=junit.xml",
         "bundle": "esbuild src/a.ts --outfile=dist/a.js",
         "touched": "eslint $(git diff --name-only main)",
@@ -364,6 +456,13 @@ fn a_script_is_read_for_what_it_runs() {
     assert_eq!(said("npm run missing"), None);
     assert_eq!(said("npm run types:api"), Some(Why::ChangesFiles));
     assert_eq!(said("npm run schema"), Some(Why::WritesAFile));
+    assert_eq!(said("npm run client"), Some(Why::ChangesFiles));
+    // What is made on the way is used on the way.
+    assert_eq!(said("npm run site"), None);
+    assert_eq!(said("npm run svelte"), None);
+    let generates_here = |text: &str| generates_in(text, Some(&inside));
+    assert!(generates_here("npm run client") && generates_here("npm run schema"));
+    assert!(!generates_here("npm run lint") && !generates_here("npm run report"));
     assert_eq!(said("npm run report"), None, "a report beside the check");
     assert_eq!(
         said("npm run bundle"),
@@ -443,14 +542,20 @@ fn installing_and_generating_are_told_from_checking() {
         "make gen",
         "go generate ./...",
     ] {
-        assert!(generates(&words(text)), "{text}");
+        assert!(generates(&words(text), None), "{text}");
     }
     for text in [
         "npm run build",
         "npm test -- --generateCoverage",
         "node gen.js",
+        // A word in a name says nothing.
+        "npx vitest run src/generateToken.test.ts",
+        "npx jest generateToken",
+        "cargo test -p codegen",
+        "git add src/generateToken.ts",
+        "go test ./codegen/...",
     ] {
-        assert!(!generates(&words(text)), "{text}");
+        assert!(!generates(&words(text), None), "{text}");
     }
     assert!(leaves_a_report("npm test -- --coverage"));
     assert!(!leaves_a_report("npm test -- --coverage=false"));

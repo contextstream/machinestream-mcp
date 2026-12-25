@@ -28,14 +28,16 @@ pub struct CheckArgs {
     pub taken: Option<String>,
     /// Keep the output there as well, instead of printing it.
     pub hold: bool,
+    /// End with 0 also when the service did not run it. [`status`] says so then.
+    pub either_way: bool,
 }
 
 /// How a command that was handed to `check` came out.
 enum Came {
     /// It ran, or it was stopped while it did: the status to end with.
     To(i32),
-    /// The service did not run it.
-    NotRun,
+    /// The service did not run it, and what there is to say about that.
+    NotRun(String),
 }
 
 /// `check <command>`: run it remotely, in the folder this process was started in, with its
@@ -64,7 +66,16 @@ pub async fn check(args: CheckArgs) -> i32 {
             Ok(()) => 0,
             Err(_) => EXIT_NOT_RUN,
         },
-        (Came::NotRun, slip) => {
+        (Came::NotRun(said), Some(slip)) if args.either_way => {
+            let kept = std::fs::write(slip.output(), format!("machinestream: {said}\n"))
+                .and_then(|()| slip.write(EXIT_NOT_RUN));
+            if kept.is_ok() {
+                0
+            } else {
+                EXIT_NOT_RUN
+            }
+        }
+        (Came::NotRun(_), slip) => {
             // Nobody asks for this one.
             if let Some(slip) = slip {
                 slip.forget();
@@ -281,11 +292,12 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
 /// here, by the shell it is typed in. A line that holds the command itself runs it now.
 fn not_run(args: &CheckArgs, voice: Voice, why: &str, next: Option<&str>) -> Came {
     if args.taken.is_some() && !args.hold {
+        let why = why.strip_prefix("nothing ran: ").unwrap_or(why);
+        let said = format!("running it here ({})", why.trim_end_matches('.'));
         if voice != Voice::Pipe {
-            let why = why.strip_prefix("nothing ran: ").unwrap_or(why);
-            say(&format!("running it here ({})", why.trim_end_matches('.')));
+            say(&said);
         }
-        return Came::NotRun;
+        return Came::NotRun(said);
     }
     let next = next.map(|next| format!(" {}.", next.trim_end_matches('.')));
     let said = format!(
@@ -300,7 +312,7 @@ fn not_run(args: &CheckArgs, voice: Voice, why: &str, next: Option<&str>) -> Cam
     } else {
         say(&said);
     }
-    Came::NotRun
+    Came::NotRun(said)
 }
 
 /// How long a command that was not run there stays here, and what stays with it.
@@ -478,6 +490,12 @@ pub fn turn_on(file: &SettingsFile) -> Result<Vec<String>, String> {
     if file.contextstream_does_it() {
         lines.push("The ContextStream MCP's hook hands checks over here as well. Either of them may take a check.".into());
     }
+    let others = file.other_hooks();
+    if !others.is_empty() {
+        lines.push("Other hooks in that file are called before shell commands too:".to_string());
+        lines.extend(others.iter().map(|hook| format!("  {hook}")));
+        lines.push("If one of them changes commands, and does not only refuse them, Claude Code takes the change of whichever hook ends last.".into());
+    }
     Ok(lines)
 }
 
@@ -636,6 +654,7 @@ fn explained(file: &SettingsFile, root: &Path, line: &str) -> Vec<String> {
                     "{} cannot be read, and it may hold rules of yours.",
                     file.display()
                 ),
+                Stays::AnotherHook(hook) => format!("another hook of yours changes commands too ({hook}), and Claude Code takes the change of only one of them. There is more than checks on this line."),
                 Stays::Sandboxed => sandbox_advice(),
                 Stays::Paused(why) => sentence(&why),
                 Stays::BetterHere(_) => String::new(),

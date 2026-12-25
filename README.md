@@ -138,7 +138,7 @@ machinestream: Passed (exit 0) in 0.5 s, ran remotely. (run 20261225-022027-6ea2
 - **No permission question.** The hook makes `machinestream-mcp check 'npm test'` of a check, and that command runs it on MachineStream or not at all, never on your machine. Your own deny and ask rules still count, also those Claude Code was started with: a line one of them may mean stays as typed.
 - **What belongs here stays here.** That is a command that changes files (`eslint --fix`, `jest -u`), watches them, writes a report you asked for, names a file outside the checkout, or needs something only your machine has, such as a script that starts a container. So does a build whose files the rest of the line uses. A script in `package.json` is read for what it really runs.
 - **Small checks stay too.** A check goes there the first time. After that it runs where it was quicker.
-- **It never gets in the way.** When the service does not run a command, the answer says so, and the same command typed again runs on your machine. In front of a filter that would swallow the answer (`npx tsc 2>&1 | grep error`) it is said first, and where it could pass for a failed check (`npm test || git checkout .`) the line stays as typed. In a session that skips permission prompts nothing has to be typed again: the line carries your command too, and the shell runs it right then.
+- **It never gets in the way.** When the service does not run a command, the answer says so, and the same command typed again runs on your machine. In front of a pipe or a file (`npx tsc 2>&1 | grep error`, `npm test > test.log 2>&1`) it is said first, so neither gets a word that is not the check's own. Where it could pass for a failed check (`npm test || git checkout .`) the line stays as typed. In a session that skips permission prompts nothing has to be typed again: the line carries your command too, and the shell runs it right then.
 
 ```sh
 machinestream-mcp routing                    # on or off, and what keeps checks here right now
@@ -148,7 +148,7 @@ machinestream-mcp routing off                # take it out again
 MACHINESTREAM=off npm test                   # keep one command here
 ```
 
-It adds three hooks and one permission to `~/.claude/settings.json` and changes nothing else in that file, comments included. A check it sends costs what any check costs. If you use the ContextStream MCP, its own hook already does this, and `setup` leaves it to that one.
+It adds three hooks and one permission to `~/.claude/settings.json` and changes nothing else in that file. A check it sends costs what any check costs. If you use the ContextStream MCP, its own hook already does this, and `setup` leaves it to that one.
 
 ## The tools
 

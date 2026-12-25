@@ -229,10 +229,14 @@ async fn a_typed_check_runs_there_and_the_rest_of_the_line_here() {
     let mixed = desk.types(line).await;
     assert_eq!(desk.there(), 2, "{}", mixed.line);
     assert!(desk.sandbox.project.join("made-here").is_file());
-    assert!(mixed
-        .line
-        .contains("check 'fixture echo a b' 2>&1 | tail -1"));
-    assert!(mixed.out.ends_with("exit: 0\n"), "{}", mixed.out);
+    assert!(
+        mixed.line.contains("'fixture echo a b' && "),
+        "{}",
+        mixed.line
+    );
+    assert!(mixed.line.ends_with(" 2>&1 | tail -1; echo \"exit: $?\""));
+    assert!(mixed.out.contains("Passed (exit 0)"), "{}", mixed.out);
+    assert!(mixed.out.ends_with("\na b\nexit: 0\n"), "{}", mixed.out);
 
     let failed = desk.types("fixture fail").await;
     assert_eq!(failed.code, 101);
@@ -400,6 +404,73 @@ async fn a_check_behind_a_filter_speaks_before_it() {
     let kept = desk.sandbox.cache().join("taken");
     let left = std::fs::read_dir(kept).unwrap().count();
     assert_eq!(left, 0, "neither a status nor output is left behind");
+}
+
+#[tokio::test]
+async fn a_file_gets_the_output_and_not_a_word_more() {
+    let mut desk = Desk::routed().await;
+    let file = desk.sandbox.project.join("out.txt");
+    for mode in ["default", "bypassPermissions"] {
+        desk.mode = mode;
+        let ran = desk
+            .types("fixture echo a b > out.txt 2>&1; wc -l < out.txt")
+            .await;
+        assert!(ran.line.contains(" check "), "{}", ran.line);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a b\n", "{mode}");
+        assert!(ran.out.trim_end().ends_with('1'), "{}", ran.out);
+        assert_eq!(ran.out.contains("Passed (exit 0)"), mode == "default");
+    }
+    // One that did not run leaves nothing old there for the next command to read.
+    desk.mode = "default";
+    std::fs::write(&file, "0 errors in an older run\n").unwrap();
+    let away = desk
+        .types("fixture refuse x > out.txt 2>&1; grep -c errors out.txt")
+        .await;
+    assert!(
+        away.out.starts_with("machinestream: nothing ran: "),
+        "{}",
+        away.out
+    );
+    assert!(away.out.ends_with("\n0\n"), "{}", away.out);
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.starts_with("machinestream: nothing ran: "), "{kept}");
+    let status = desk
+        .types("fixture refuse y > out.txt 2>&1 || exit 3")
+        .await;
+    assert_eq!(status.code, 3, "{}", status.out);
+    let left = std::fs::read_dir(desk.sandbox.cache().join("taken"));
+    assert_eq!(left.unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn another_hook_that_changes_commands_keeps_its_change() {
+    let desk = Desk::new().await;
+    let guard = desk.sandbox.home.join("safe-rm.sh");
+    std::fs::write(
+        &guard,
+        "echo '{\"hookSpecificOutput\": {\"updatedInput\": {}}}'\n",
+    )
+    .unwrap();
+    let hook = format!("bash {}", guard.display());
+    let own = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": hook}]}]}});
+    std::fs::write(desk.settings_path(), own.to_string()).unwrap();
+    let on = desk.cli(&["routing", "on"]).await;
+    assert!(on.out.contains(&hook), "{}", on.out);
+    assert!(on.out.contains("whichever hook ends last"), "{}", on.out);
+    let why = desk
+        .cli(&["routing", "why", "rm -r old && fixture gate"])
+        .await;
+    assert!(
+        why.out
+            .contains("another hook of yours changes commands too"),
+        "{}",
+        why.out
+    );
+    // With nothing else on the line there is nothing to lose.
+    let why = desk
+        .cli(&["routing", "why", "cd src && fixture gate"])
+        .await;
+    assert!(why.out.contains("goes to MachineStream"), "{}", why.out);
 }
 
 #[tokio::test]
@@ -675,7 +746,7 @@ async fn the_switch_keeps_a_command_here_and_says_so() {
     assert!(why.out.contains("on purpose"), "{}", why.out);
     let shown = desk.cli(&["routing"]).await;
     assert!(
-        shown.out.contains("fixture echo x (for 7 days: "),
+        shown.out.contains("fixture echo x (for 24 hours: "),
         "{}",
         shown.out
     );

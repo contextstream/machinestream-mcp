@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::PROGRAM;
 use crate::own_programs;
 
 /// What the settings files say that a handed-over command must respect.
@@ -24,6 +25,8 @@ pub struct Rules {
     outside: Vec<String>,
     /// A file that is there and could not be read as settings.
     pub unreadable: Option<PathBuf>,
+    /// A hook that changes shell commands as well.
+    pub another_changes: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +82,10 @@ impl Rules {
             == Some(true);
         self.outside
             .extend(strings("/sandbox/excludedCommands").map(str::to_string));
+        let mut others = hooks_before_commands(settings);
+        if let Some(hook) = others.find(|command| changes_commands(command)) {
+            self.another_changes = Some(hook.to_string());
+        }
     }
 
     /// Whether a deny or ask rule may mean something on `line`.
@@ -144,6 +151,50 @@ impl Pattern {
                 })
             })
     }
+}
+
+/// The commands of the hooks that are called before a shell command, ours and the
+/// ContextStream MCP's left out.
+pub fn hooks_before_commands(settings: &Value) -> impl Iterator<Item = &str> {
+    let groups = settings.pointer("/hooks/PreToolUse");
+    let for_commands = |group: &&Value| {
+        let matcher = group["matcher"].as_str().unwrap_or("");
+        matches!(matcher, "" | "*" | ".*") || matcher.contains("Bash")
+    };
+    groups
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(for_commands)
+        .filter_map(|group| group["hooks"].as_array())
+        .flatten()
+        .filter_map(|hook| hook["command"].as_str())
+        .filter(|command| !command.contains(PROGRAM) && !command.contains("contextstream-mcp"))
+}
+
+/// Whether a hook changes the commands it is asked about, as far as that can be read from it
+/// or from the script it runs: a change is answered as `updatedInput`.
+fn changes_commands(command: &str) -> bool {
+    const SIGN: &str = "updatedInput";
+    const MOST_BYTES: u64 = 1024 * 1024;
+    let home = dirs::home_dir().unwrap_or_default();
+    let project = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
+    let is_a_changer = |word: &str| {
+        let word = word.replace(['"', '\''], "");
+        let word = ["$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}"]
+            .iter()
+            .fold(word, |word, name| word.replace(name, &project));
+        let path = match word.strip_prefix("~/").or(word.strip_prefix("$HOME/")) {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(word),
+        };
+        let small =
+            std::fs::metadata(&path).is_ok_and(|file| file.is_file() && file.len() <= MOST_BYTES);
+        small
+            && std::fs::read(&path)
+                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(SIGN))
+    };
+    command.contains(SIGN) || command.split_whitespace().any(is_a_changer)
 }
 
 /// The text of a file without the mark some editors put at its start.
@@ -285,6 +336,35 @@ mod tests {
         assert!(rules(json!({"sandbox": {"enabled": true}})).keeps_inside(program));
         let outside = json!({"sandbox": {"enabled": true, "excludedCommands": ["/opt/bin/machinestream-mcp check *"]}});
         assert!(!rules(outside).keeps_inside(program));
+    }
+
+    #[test]
+    fn a_hook_that_changes_commands_too_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.display().to_string()
+        };
+        let changes = script("safe-rm.sh", "echo '{\"updatedInput\": {}}'\n");
+        let refuses = script("guard.sh", "exit 2\n");
+        let another = |matcher: Option<&str>, command: &str| {
+            let mut group = json!({"hooks": [{"type": "command", "command": command}]});
+            if let Some(matcher) = matcher {
+                group["matcher"] = json!(matcher);
+            }
+            rules(json!({"hooks": {"PreToolUse": [group]}})).another_changes
+        };
+        assert_eq!(another(Some("Bash"), &changes), Some(changes.clone()));
+        let quoted = format!("bash \"{changes}\" --fast");
+        assert_eq!(another(None, &quoted), Some(quoted.clone()));
+        assert!(another(Some("Edit|Bash"), "jq '{updatedInput: .}'").is_some());
+        assert_eq!(another(Some("Edit"), &changes), None);
+        assert_eq!(another(Some("Bash"), &refuses), None);
+        for ours in ["machinestream-mcp", "contextstream-mcp"] {
+            let command = format!("/opt/{ours} hook updatedInput");
+            assert_eq!(another(Some("Bash"), &command), None);
+        }
     }
 
     #[test]

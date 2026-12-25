@@ -22,7 +22,7 @@ pub const MOMENT: Duration = Duration::from_secs(60);
 /// How long what is settled for an account or a command is taken for settled.
 pub const A_DAY: Duration = Duration::from_secs(24 * 3600);
 /// How long a command stays here after it was run here on purpose.
-pub const ON_PURPOSE: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const ON_PURPOSE: Duration = A_DAY;
 /// How long it matters where a project was built last.
 const BUILD_MATTERS: Duration = Duration::from_secs(7 * 24 * 3600);
 

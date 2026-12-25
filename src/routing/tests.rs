@@ -350,6 +350,12 @@ fn where_somebody_may_be_asked_a_check_goes_only_when_it_is_heard() {
     assert_eq!(place.hand_over(line), Err(stays));
     assert!(place.hand_over_in(Session::RunsAll, line).is_ok());
     // Where a filter would drop its words it speaks first, and the filter gets the output.
+    let line = "cd web && pytest > log 2>&1; grep -c passed log";
+    assert_eq!(
+        without_keys(&place.becomes(line)),
+        "cd web && /opt/bin/machinestream-mcp check --hold --either-way --taken KEY 'pytest' \
+         && /opt/bin/machinestream-mcp check --status KEY > log 2>&1; grep -c passed log"
+    );
     assert_eq!(
         without_keys(&place.becomes("cd web && pytest 2>&1 | grep -c passed; ls")),
         "cd web && /opt/bin/machinestream-mcp check --hold --taken KEY 'pytest' \

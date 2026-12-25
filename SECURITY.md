@@ -17,6 +17,8 @@ We will acknowledge the report, confirm its scope, coordinate a fix and its disc
 
   The hook gives no permission of its own, and leaves a line alone that one of your deny or ask rules may mean, or when a settings file with rules cannot be read. It knows the rules in your user settings, in those of the checkout (in a linked worktree also the main one's), in the managed settings files, and in the options `--disallowedTools` and `--settings` of the Claude Code that called it. It does not know rules that only a device management profile holds.
 
+  Claude Code runs all hooks at once, and when several change a command it takes the change of the one that ends last. If another hook of yours changes commands (one that makes `rm` a move to the trash, for example), keep that in mind. When the change can be read from the hook's script, a line with more than checks on it stays as typed, and `routing on` names the other hooks it finds.
+
   In a session that skips permission prompts, the line it makes holds your command as well, for the shell to run when the service does not: `if machinestream-mcp check ... 'npm test'; then ...; else npm test; fi`. Claude Code sees both on the line, so its own rules are held against your command there too.
 
   What the permission does allow, without a question, is what a remote check is: a snapshot of the checkout goes to the service, and one of the commands the service takes runs on it there, with [no external network](https://machinestream.io/security#network) while it runs. `routing off` takes all of it out again.

@@ -6,6 +6,7 @@
 //! read from the words of a command and, when it names a script of a package, from that
 //! script. It is a guess in one direction only: at worst a check runs here, as it was typed.
 
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 use mcp_client::frames::env_name_forwardable;
@@ -21,7 +22,6 @@ const KEEPS_RUNNING: &[&str] = &[
     "--watchAll",
     "--watch-all",
     "--looponfail",
-    "--ui",
     "--headed",
     "--inspect",
     "--inspect-brk",
@@ -187,6 +187,94 @@ const USES_THIS_MACHINE: &[&str] = &[
     "flyctl",
 ];
 
+/// Programs that write code for others to be built from.
+const MAKES_CODE: &[&str] = &[
+    "buf",
+    "openapi-generator",
+    "openapi-typescript",
+    "orval",
+    "protoc",
+    "quicktype",
+    "sqlc",
+];
+
+/// Programs that look at sources and at nothing a build made, or that build what they need by
+/// themselves.
+const LOOKS_AT_SOURCES: &[&str] = &[
+    "actionlint",
+    "biome",
+    "black",
+    "cargo",
+    "cd",
+    "cspell",
+    "echo",
+    "eslint",
+    "flake8",
+    "go",
+    "gofmt",
+    "golangci-lint",
+    "isort",
+    "markdownlint",
+    "mypy",
+    "oxlint",
+    "prettier",
+    "pylint",
+    "pyright",
+    "ruff",
+    "shellcheck",
+    "staticcheck",
+    "stylelint",
+];
+
+/// Folders a build writes to, by their name.
+const OUTPUT_FOLDERS: &[&str] = &[
+    ".next",
+    ".output",
+    ".svelte-kit",
+    "_site",
+    "bin",
+    "build",
+    "coverage",
+    "dist",
+    "out",
+    "output",
+    "release",
+    "target",
+];
+
+/// How keys of well-known services begin.
+const KEYS_BEGIN: &[&str] = &[
+    "-----BEGIN",
+    "AIza",
+    "AKIA",
+    "ASIA",
+    "SG.",
+    "dop_v1_",
+    "eyJ",
+    "ghp_",
+    "gho_",
+    "ghr_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "hf_",
+    "npm_",
+    "pypi-",
+    "rk_live_",
+    "rk_test_",
+    "shpat_",
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "whsec_",
+    "xapp-",
+    "xoxa-",
+    "xoxb-",
+    "xoxp-",
+    "ya29.",
+];
+
 /// Names of this machine, in an address.
 const THIS_MACHINE: &[&str] = &["localhost", "127.0.0.1", "0.0.0.0", "[::1]"];
 
@@ -210,6 +298,23 @@ const ONLY_CHECKS: &[&str] = &[
     "pyright",
 ];
 
+/// Programs that run scripts of a package, by their names.
+const RUNS_SCRIPTS: &[&str] = &[
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "npm-run-all",
+    "npm-run-all2",
+    "run-s",
+    "run-p",
+    "concurrently",
+    "lerna",
+    "nx",
+    "turbo",
+    "wsrun",
+];
+
 /// Parts of a script's name that say the same, for a script that cannot be read.
 const TELLING_NAMES: &[&str] = &[
     "watch", "fix", "write", "update", "open", "headed", "debug", "dev", "deploy", "publish",
@@ -221,6 +326,9 @@ const BUILDS: &[&str] = &["build", "bundle", "compile", "package", "assemble"];
 
 /// Why `text`, typed in `folder`, belongs on this machine although the service takes it.
 pub fn of(text: &str, folder: Option<&Path>) -> Option<Why> {
+    if !secrets(text).is_empty() {
+        return Some(Why::Secret);
+    }
     let mut folder = folder.map(Path::to_path_buf);
     for words in line::commands(text) {
         if let ["cd", to] = words[..] {
@@ -229,6 +337,7 @@ pub fn of(text: &str, folder: Option<&Path>) -> Option<Why> {
         }
         let why = of_variables(&words)
             .or_else(|| of_options(&words))
+            .or_else(|| makes_code(&words).then_some(Why::ChangesFiles))
             .or_else(|| of_files(&words))
             .or_else(|| of_places(&words, folder.as_deref()))
             .or_else(|| of_script(&words, folder.as_deref()));
@@ -239,19 +348,42 @@ pub fn of(text: &str, folder: Option<&Path>) -> Option<Why> {
     None
 }
 
-/// Whether a command writes code that others are built from. What it writes is often ignored
-/// by git, and then only this machine has it.
-pub fn generates(words: &[&str]) -> bool {
-    words.iter().any(|word| {
-        !word.starts_with('-')
-            && (word.contains("generate")
-                || word.contains("codegen")
-                || word.contains("typegen")
-                || matches!(
-                    *word,
-                    "gen" | "protoc" | "sqlc" | "openapi-typescript" | "orval" | "quicktype"
-                ))
-    }) || words.windows(2).any(|pair| pair == ["svelte-kit", "sync"])
+/// Whether a command, or a script it runs, writes code that others are built from. What it
+/// writes is often ignored by git, and then only this machine has it.
+pub fn generates(words: &[&str], folder: Option<&Path>) -> bool {
+    runs_one(words, folder, &mut Vec::new(), &|words| {
+        makes_code(words) || (of_files(words).is_some() && !is_check_or_build(words))
+    })
+}
+
+/// [`generates`] for a text with several commands.
+pub fn generates_in(text: &str, folder: Option<&Path>) -> bool {
+    let commands = line::commands(text);
+    commands.iter().any(|words| generates(words, folder))
+}
+
+/// Whether a command says that it writes code, by its tool, its first word or its script.
+fn makes_code(words: &[&str]) -> bool {
+    let says_so = |name: &str| {
+        let part = |part: &str| part == "gen";
+        !name.contains(['/', '.', '='])
+            && (["generate", "codegen", "typegen"]
+                .iter()
+                .any(|word| name.contains(word))
+                || name.split(|c: char| !c.is_ascii_alphanumeric()).any(part))
+    };
+    if let Some(script) = Script::read(words) {
+        return says_so(script.name);
+    }
+    let tool = tool_words(words);
+    let Some((name, rest)) = tool.split_first() else {
+        return false;
+    };
+    let first = rest.iter().find(|word| !word.starts_with(['-', '+']));
+    MAKES_CODE.contains(name)
+        || says_so(name)
+        || (*name == "svelte-kit" && first == Some(&"sync"))
+        || (!ONLY_CHECKS.contains(name) && first.is_some_and(|word| says_so(word)))
 }
 
 /// Whether a command puts a project's packages in place, which the service does by itself.
@@ -271,6 +403,30 @@ pub fn installs(words: &[&str]) -> bool {
     }
 }
 
+/// Whether a command clears the way for a build's files (`rm -rf dist`), or puts files
+/// somewhere itself. One that only looks at things does not.
+pub fn prepares_files(words: &[&str]) -> bool {
+    const LOOKS: &[&str] = &[
+        "basename", "clear", "command", "date", "df", "diff", "dirname", "du", "env", "file",
+        "find", "git", "hostname", "id", "jq", "ls", "nproc", "printenv", "ps", "readlink",
+        "realpath", "seq", "sleep", "stat", "tree", "type", "uname", "uptime", "which", "whoami",
+    ];
+    let Some(name) = words.first() else {
+        return false;
+    };
+    let asks_version = words.len() == 2 && matches!(words[1], "--version" | "-v" | "-V");
+    let changes = words
+        .iter()
+        .any(|word| matches!(*word, "-delete" | "-exec" | "-execdir"));
+    changes || !(LOOKS.contains(&base(name)) || asks_version || installs(words))
+}
+
+/// Whether a folder is one that builds write to, by its name.
+pub fn is_an_output_folder(path: &str) -> bool {
+    let path = unquoted(path).trim_end_matches('/');
+    OUTPUT_FOLDERS.contains(&base(path))
+}
+
 /// Whether a command is a build: it is there to make files.
 pub fn builds(text: &str) -> bool {
     line::commands(text).iter().any(|words| is_build(words))
@@ -279,9 +435,61 @@ pub fn builds(text: &str) -> bool {
 /// Whether a command may leave files that another one reads: a build, a compiler that writes
 /// what it made, a report.
 pub fn makes_files(text: &str, folder: Option<&Path>) -> bool {
-    line::commands(text)
-        .iter()
-        .any(|words| leaves_files(words, folder, &mut Vec::new()))
+    line::commands(text).iter().any(|words| {
+        runs_one(words, folder, &mut Vec::new(), &|words| {
+            let tool = tool_words(words);
+            let emits = matches!(
+                tool.first(),
+                Some(&("tsc" | "vue-tsc" | "tsgo" | "babel" | "swc"))
+            ) && !has_option(&tool, &["--noEmit"]);
+            let results =
+                matches!(tool[..], ["playwright", "test", ..]) || has_option(&tool, &["--cov"]);
+            emits || results || reports(words) || is_build(words)
+        })
+    })
+}
+
+/// Whether a check may read files that a build made before it, so that it matters where the
+/// last build ran.
+pub fn reads_builds(text: &str, folder: Option<&Path>) -> bool {
+    let many = folder.is_some_and(is_a_workspace);
+    line::commands(text).iter().any(|words| {
+        runs_one(words, folder, &mut Vec::new(), &|words| {
+            // What a script runs is asked for itself.
+            if words.is_empty()
+                || Script::read(words).is_some_and(|script| !script.is_unknown(folder))
+            {
+                return false;
+            }
+            let tool = tool_words(words);
+            let checks_types = matches!(
+                tool.first(),
+                Some(&("tsc" | "vue-tsc" | "tsgo" | "svelte-check"))
+            );
+            let looks = tool
+                .first()
+                .is_some_and(|tool| LOOKS_AT_SOURCES.contains(tool) || line::is_filter(tool));
+            // The packages of a workspace read each other's built types.
+            !(looks || (checks_types && !many))
+        })
+    })
+}
+
+/// Whether a folder is in a checkout of several packages that depend on one another.
+fn is_a_workspace(folder: &Path) -> bool {
+    let holds = |folder: &Path, file: &str, sign: &str| {
+        std::fs::read_to_string(folder.join(file)).is_ok_and(|text| text.contains(sign))
+    };
+    let top = own_programs::checkout_of(folder).unwrap_or(folder);
+    folder
+        .ancestors()
+        .take_while(|one| one.starts_with(top))
+        .any(|one| {
+            one.join("pnpm-workspace.yaml").exists()
+                || one.join("lerna.json").exists()
+                || holds(one, "package.json", "\"workspaces\"")
+                || holds(one, "tsconfig.json", "\"references\"")
+        })
 }
 
 /// Whether a check leaves a report somebody may look for.
@@ -293,53 +501,128 @@ fn reports(words: &[&str]) -> bool {
     has_option(words, &["--coverage"])
 }
 
+/// Whether `is_so` holds for a command, or for one that the script it names runs in turn.
+fn runs_one(
+    words: &[&str],
+    folder: Option<&Path>,
+    seen: &mut Vec<String>,
+    is_so: &dyn Fn(&[&str]) -> bool,
+) -> bool {
+    const MOST: usize = 24;
+    if is_so(words) {
+        return true;
+    }
+    let Some(script) = Script::read(words) else {
+        return false;
+    };
+    if seen.len() >= MOST || seen.iter().any(|one| one == script.name) {
+        return false;
+    }
+    seen.push(script.name.to_string());
+    let scripts = script.neighbours(folder).unwrap_or_default();
+    let text = scripts.get(script.name).and_then(Value::as_str);
+    let mut commands = line::commands(text.unwrap_or("")).into_iter();
+    commands.any(|words| runs_one(&words, folder, seen, is_so))
+}
+
 /// The program a command runs, without what only starts it.
 pub fn program(text: &str) -> String {
     let words = line::commands(text).into_iter().next().unwrap_or_default();
     tool_words(&words).first().unwrap_or(&"").to_string()
 }
 
-/// The variable of a command that holds what looks like a secret. Such a command is not sent.
+/// What on a command looks like a secret, in words. Such a command is not sent.
 pub fn secret_in(text: &str) -> Option<String> {
-    let holds_one = |word: &&&str| {
-        word.split_once('=')
-            .is_some_and(|(name, value)| is_secret(name, unquoted(value)))
-    };
-    line::commands(text).iter().find_map(|words| {
-        let word = variables(words).find(holds_one)?;
-        Some(word.split('=').next()?.to_string())
-    })
+    secrets(text).into_iter().next().map(|(_, what)| what)
 }
 
 /// A command as it may be written down: what looks like a secret in it is left out.
 pub fn masked(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    for word in line::variables(text) {
-        let (name, value) = text[word.clone()].split_once('=').unwrap_or_default();
-        if is_secret(name, unquoted(value)) {
-            out.push_str(&text[at..word.start]);
-            out.push_str(&format!("{name}=…"));
-            at = word.end;
-        }
+    for (value, _) in secrets(text) {
+        out.push_str(&text[at..value.start]);
+        out.push('…');
+        at = value.end;
     }
     out.push_str(&text[at..]);
     out
 }
 
-/// Whether a value is a secret, going by its variable's name and by how it looks. A word in
-/// small letters (`test`, `dummy-key`) is what people write when none is needed.
-fn is_secret(name: &str, value: &str) -> bool {
-    let a_word = value
+/// Where secrets stand in `text`, each with what it is: the value of a variable or an option
+/// with a telling name, or a word that begins as such keys do.
+fn secrets(text: &str) -> Vec<(Range<usize>, String)> {
+    let variables = line::variables(text);
+    let mut found = Vec::new();
+    for words in line::words_in(text) {
+        for (at, word) in words.iter().enumerate() {
+            let whole = &text[word.clone()];
+            let (name, value) = match whole.split_once('=') {
+                Some((name, value)) => (name, word.end - value.len()..word.end),
+                // `--token x`
+                None if at > 0 && text[words[at - 1].clone()].starts_with("--") => {
+                    (&text[words[at - 1].clone()], word.clone())
+                }
+                None => ("", word.clone()),
+            };
+            let telling = variables.contains(word) || name.starts_with("--");
+            let secret = unquoted(&text[value.clone()]);
+            if is_a_key(secret) || (telling && is_secret(name, secret)) {
+                let what = if name.is_empty() {
+                    "a word of it"
+                } else {
+                    name
+                };
+                found.push((value, what.to_string()));
+            }
+        }
+    }
+    found
+}
+
+/// Whether a word is a key, by how it begins.
+fn is_a_key(word: &str) -> bool {
+    KEYS_BEGIN.iter().any(|start| {
+        word.strip_prefix(start)
+            .is_some_and(|rest| rest.len() >= 8 && !is_a_word(rest))
+    })
+}
+
+/// What people write where a secret stands when none is needed: `test`, `dummy-key`.
+fn is_a_word(value: &str) -> bool {
+    value
         .chars()
-        .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_'));
-    let has_login = value.split("://").skip(1).any(|rest| {
+        .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_'))
+}
+
+/// Whether a value is a secret, going by the name of its variable or option and by how it
+/// looks.
+fn is_secret(name: &str, value: &str) -> bool {
+    let logs_in = value.split("://").skip(1).any(|rest| {
         let place = rest.split(['/', '?', '#']).next().unwrap_or("");
         place
             .split_once('@')
-            .is_some_and(|(login, _)| login.contains(':'))
+            .is_some_and(|(login, _)| login.contains(':') || login.len() >= 8)
     });
-    has_login || (!env_name_forwardable(name) && value.len() >= 8 && !a_word)
+    if logs_in {
+        return true;
+    }
+    if value.starts_with('$') || is_a_word(value) {
+        return false;
+    }
+    let name = name
+        .trim_start_matches('-')
+        .replace('-', "_")
+        .to_ascii_uppercase();
+    let parts: Vec<&str> = name.split('_').collect();
+    let has = |words: &[&str]| parts.iter().any(|part| words.contains(part));
+    let password = name.contains("PASSWORD")
+        || name.contains("PASSWD")
+        || has(&["PASS"])
+        || (parts.len() > 1 && has(&["PWD"]));
+    let telling =
+        !env_name_forwardable(&name) || has(&["PAT", "DSN", "WEBHOOK", "CREDS", "BEARER", "JWT"]);
+    password || (telling && value.len() >= 8)
 }
 
 /// The variables set in front of a command.
@@ -453,31 +736,10 @@ fn is_build(words: &[&str]) -> bool {
     }
 }
 
-/// [`makes_files`] for one command, and for the script it runs.
-fn leaves_files(words: &[&str], folder: Option<&Path>, seen: &mut Vec<String>) -> bool {
-    const MOST: usize = 24;
+/// Whether a command only checks, or builds: a file it writes is a thing beside it.
+fn is_check_or_build(words: &[&str]) -> bool {
     let tool = tool_words(words);
-    let emits = matches!(
-        tool.first(),
-        Some(&("tsc" | "vue-tsc" | "tsgo" | "babel" | "swc"))
-    ) && !has_option(&tool, &["--noEmit"]);
-    let results = matches!(tool[..], ["playwright", "test", ..])
-        || has_option(&tool, &["--cov"])
-        || reports(words);
-    if emits || results || is_build(words) {
-        return true;
-    }
-    let Some(script) = Script::read(words) else {
-        return false;
-    };
-    if seen.len() >= MOST || seen.iter().any(|one| one == script.name) {
-        return false;
-    }
-    seen.push(script.name.to_string());
-    let scripts = script.neighbours(folder).unwrap_or_default();
-    let text = scripts.get(script.name).and_then(Value::as_str);
-    let mut commands = line::commands(text.unwrap_or("")).into_iter();
-    commands.any(|words| leaves_files(&words, folder, seen))
+    tool.first().is_some_and(|tool| ONLY_CHECKS.contains(tool)) || is_build(words)
 }
 
 /// What the variables in front of it say.
@@ -485,9 +747,6 @@ fn of_variables(words: &[&str]) -> Option<Why> {
     variables(words).find_map(|word| {
         let (name, value) = word.split_once('=')?;
         let value = unquoted(value);
-        if is_secret(name, value) {
-            return Some(Why::Secret);
-        }
         if value.contains('$') || THIS_MACHINE.iter().any(|host| value.contains(host)) {
             return Some(Why::OnlyHere);
         }
@@ -508,7 +767,10 @@ fn of_options(words: &[&str]) -> Option<Why> {
     let has = |word: &str| words.contains(&word);
     let is = |names: &[&str]| words.iter().any(|word| names.contains(&base(word)));
     let tool = tool_words(words);
-    let watches = has_option(words, KEEPS_RUNNING)
+    // For mocha it is the kind of its tests (`--ui tdd`).
+    let ui = tool.first() != Some(&"mocha") && has_option(words, &["--ui"]);
+    let watches = ui
+        || has_option(words, KEEPS_RUNNING)
         || (has("-w") && is(WATCHES_WITH_W))
         || (is(&["playwright"]) && has_option(words, &["--debug"]))
         || (tool.first() == Some(&"go") && has_option(words, &["-fuzz", "--fuzz"]));
@@ -524,7 +786,6 @@ fn of_options(words: &[&str]) -> Option<Why> {
         || has_option(words, CHANGES_FILES)
         || records("--inline-snapshot")
         || records("--record-mode")
-        || generates(words)
     {
         return Some(Why::ChangesFiles);
     }
@@ -560,8 +821,10 @@ fn of_files(words: &[&str]) -> Option<Why> {
     let has = |word: &str| words.contains(&word);
     let nowhere = |value: &str| value == "/dev/null";
     let names_a_file = WRITES_A_FILE.iter().any(|option| {
-        // For pytest it sets an option.
-        let other = *option == "-o" && words.iter().any(|word| word.ends_with("pytest"));
+        // For pytest it sets an option, for svelte-check it is how the output looks.
+        let runs = |name: &str| words.iter().any(|word| base(word) == name);
+        let other =
+            (*option == "-o" && runs("pytest")) || (*option == "--output" && runs("svelte-check"));
         !other && value_of(words, &[option]).is_some_and(|value| !nowhere(value))
     });
     let report = words.iter().enumerate().any(|(at, word)| {
@@ -696,6 +959,12 @@ impl<'a> Script<'a> {
         (!script.name.is_empty()).then_some(script)
     }
 
+    /// Whether nothing can be read of what it runs.
+    fn is_unknown(&self, folder: Option<&Path>) -> bool {
+        self.neighbours(folder)
+            .is_none_or(|scripts| !scripts.contains_key(self.name))
+    }
+
     /// The scripts of its package: of the nearest `package.json`, as the package manager
     /// finds it.
     fn neighbours(&self, folder: Option<&Path>) -> Option<Map<String, Value>> {
@@ -745,9 +1014,14 @@ fn of_scripts(
             continue;
         };
         let commands = line::commands(text);
-        let last = commands.len();
+        let count = commands.len();
+        // What is made on the way serves what comes after it in the same script. What is made
+        // last is what the script is for.
+        let talks = |words: &Vec<&str>| matches!(words.first(), Some(&("echo" | "printf")));
+        let last = commands.iter().rposition(|words| !talks(words));
+        let its_purpose = |index: usize| part != format!("pre{name}") && last == Some(index);
         for (index, mut words) in commands.into_iter().enumerate() {
-            if part == name && index + 1 == last {
+            if part == name && index + 1 == count {
                 words.extend(more);
             }
             if let Some(why) = of_variables(&words).or_else(|| of_options(&words)) {
@@ -760,16 +1034,20 @@ fn of_scripts(
             {
                 return Some(Why::OnlyHere);
             }
-            // A script that is no check, and no build, is there for the file it writes.
-            let tool = tool_words(&words);
-            let is_beside_it = tool.first().is_some_and(|tool| ONLY_CHECKS.contains(tool))
-                || names_a_build(name)
-                || is_build(&words);
-            if let Some(why) = of_files(&words).filter(|_| !is_beside_it) {
-                return Some(why);
+            if its_purpose(index) {
+                if makes_code(&words) {
+                    return Some(Why::ChangesFiles);
+                }
+                let beside_it = is_check_or_build(&words) || names_a_build(name);
+                if let Some(why) = of_files(&words).filter(|_| !beside_it) {
+                    return Some(why);
+                }
             }
-            for word in words {
-                let word = word.trim_start_matches("npm:");
+            let runs_scripts = tool_words(&words)
+                .first()
+                .is_some_and(|tool| RUNS_SCRIPTS.contains(tool));
+            for word in words.iter().filter(|_| runs_scripts) {
+                let word = unquoted(word).trim_start_matches("npm:");
                 let named: Vec<&String> = match word.strip_suffix('*') {
                     Some(start) => scripts
                         .keys()

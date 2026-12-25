@@ -222,11 +222,14 @@ fn a_line_that_counts_on_this_shell_or_this_machine_stays_as_typed() {
         "docker compose up -d && fixture pass",
         "npx prisma generate && fixture pass",
         "npm run codegen; fixture pass 2>&1 | tail -5",
+        "npm run generate:types && fixture pass",
         // A build whose files the rest of the line wants, and what follows it.
         "fixture build && node dist/main.js",
         "rm -rf dist && fixture build",
         "fixture build && cp -r dist /srv && fixture test",
         "fixture build && cat dist/index.html",
+        "fixture build && cd dist && ls",
+        "npm run clean && fixture build",
         "fixture build 2>&1 | tail -3; test -f dist/index.html && echo built",
         "fixture build; git diff --exit-code dist && echo 'up to date'",
         "fixture build && echo \"$(wc -c < dist/x)\"",
@@ -324,6 +327,9 @@ fn a_build_that_nothing_else_wants_is_handed_over() {
             "fixture build; [ $? -eq 0 ] && echo ok",
             "[fixture build]; [ $? -eq 0 ] && echo ok",
         ),
+        ("ls && fixture build", "ls && [fixture build]"),
+        ("node -v; fixture build", "node -v; [fixture build]"),
+        ("fixture build && cd ../api", "[fixture build] && cd ../api"),
         // The log is written here, by the line itself.
         (
             "fixture build > build.log 2>&1; tail -5 build.log",
@@ -363,9 +369,8 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a || true",
         "fixture a || echo failed; ls",
         "fixture a 2>/dev/null",
-        "fixture a 2>/dev/null | head -5",
-        "fixture a 2>&1 | sort | uniq -d; ls",
-        "fixture a > out.log 2>&1; tail -5 out.log",
+        "fixture a 2>&1",
+        "fixture a; [ $? -eq 0 ] && echo PASS || echo FAIL",
         // Its words do not take the way through the filter.
         "fixture a | grep error",
         "(cd web && fixture a) 2>&1 | tail -3",
@@ -380,7 +385,10 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         assert!(told(line).iter().all(|told| *told == Told::There), "{line}");
     }
     for line in [
-        // A filter would drop the words, or somebody threw them away.
+        // Its words would go into a pipe, or nowhere.
+        "fixture a 2>&1 | tail -5; ls",
+        "fixture a 2>/dev/null | head -5",
+        "fixture a 2>&1 | sort | uniq -d; ls",
         "fixture a 2>&1 | grep error",
         "cd web && fixture a 2>&1 | grep -c error; ls",
         "fixture a 2>/dev/null | wc -l",
@@ -391,6 +399,15 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "if [ -d web ]; then fixture a 2>&1 | grep error; fi",
     ] {
         assert_eq!(told(line), [Told::Before], "{line}");
+    }
+    for line in [
+        // The next command may read what an older run left in the file.
+        "fixture a > out.log 2>&1; grep -c error out.log",
+        "fixture a &> out.log && echo PASS || echo FAIL",
+        "fixture a 2>&1 | tee out.log | tail -3; ls",
+        "fixture a 2>&1 | sort -o out.log",
+    ] {
+        assert_eq!(told(line), [Told::BeforeAndInTheFile], "{line}");
     }
     for line in [
         // Taken for a check that failed.
@@ -430,6 +447,10 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a && echo ok > state; ls",
         "fixture a 2>&1 | grep error || git stash",
         "if fixture a 2>&1 | grep -q error; then ls; fi",
+        "fixture a && sed -i s/a/b/ x; git commit -qam x",
+        "fixture a; if [ $? -ne 0 ]; then git stash; fi",
+        "fixture a; code=$?; ls; exit $code",
+        "fixture a 2>&1 | tail -3; [ ${PIPESTATUS[0]} -eq 0 ] || git stash",
         // Taken for one that has nothing to say, with no place before the filter.
         "{ fixture a; } 2>&1 | grep error",
         "{ fixture a 2>&1 | grep x; } 2>&1 | grep error",
@@ -458,21 +479,34 @@ fn nothing_is_said_where_a_word_would_count() {
     };
     for line in [
         "fixture a",
-        "fixture a 2>&1 | tail -5; ls",
-        "fixture a 2>&1 | tee log | head -5",
+        "fixture a 2>&1",
+        "fixture a 2>&1 | tail -5",
         "fixture a | wc -l",
-        "(fixture a; ls) 2>&1 | cat",
+        "(fixture a; ls)",
     ] {
         assert_eq!(quiet(line), [false], "{line}");
     }
     for line in [
+        "fixture a 2>&1 | tail -5; ls",
         "fixture a 2>&1 | wc -l",
-        "fixture a 2>&1 | grep -v x | tail -5",
         "fixture a 2>&1 | sort",
-        "(fixture a; ls) 2>&1 | wc -l",
+        "fixture a > out.log 2>&1",
+        "(fixture a; ls) 2>&1 | cat",
     ] {
         assert_eq!(quiet(line), [true], "{line}");
     }
+}
+
+#[test]
+fn checks_in_a_row_are_told_apart() {
+    let parts = |text: &'static str| in_a_row(text);
+    assert_eq!(
+        parts("npm run lint && CI=1 npm test -- 'a && b'"),
+        Some(vec!["npm run lint", "CI=1 npm test -- 'a && b'"])
+    );
+    assert_eq!(parts("npm test"), None);
+    assert_eq!(parts("npm run lint; npm test"), None);
+    assert_eq!(parts("npm run lint && ! npm test"), None);
 }
 
 #[test]
@@ -718,7 +752,7 @@ mod random {
             let service = |streams: &str| {
                 format!(
                     r#"#!/bin/bash
-unset X; [ "$1" = check ] && shift; [ "$1" = --quiet ] && shift; [ "$1" = --hold ] && hold=1 && shift
+unset X; [ "$1" = check ] && shift; [ "$1" = --quiet ] && shift; [ "$1" = --hold ] && hold=1 && shift; [ "$1" = --either-way ] && shift
 case $1 in
     --taken) key=$2; shift 2 ;;
     --status)
@@ -740,7 +774,7 @@ echo $status > "$ROOM/$key"
             // there any more.
             script(
                 "refuses",
-                "#!/bin/bash\n[ -f /dev/stderr ] || touch \"$ROOM/refused\"\nif [ /dev/stderr -ef /dev/null ]; then echo NOT-RUN; else echo NOT-RUN >&2; fi\nexit 75\n",
+                "#!/bin/bash\n[ \"$2\" = --status ] && echo in-its-place && exit 75\ntouch \"$ROOM/refused\"\nif [ /dev/stderr -ef /dev/null ]; then echo NOT-RUN; else echo NOT-RUN >&2; fi\n[ \"$3\" = --either-way ] || exit 75\n",
             );
             script("passes", "#!/bin/bash\nexit 0\n");
             script("gone", "#!/bin/bash\nexit 127\n");
@@ -920,11 +954,10 @@ echo $status > "$ROOM/$key"
             let mark = room.dir.path().join("kept/refused");
             let _ = std::fs::remove_file(&mark);
             let (_, said, files) = room.run(&format!("{seed}-refused"), &refused, "");
-            // It may stand where the line did not come by, and a file that was given its words
-            // may have been written over since, as with any other output.
+            // It may stand where the line did not come by.
             if mark.exists() {
-                let told = |lines: &[String]| lines.iter().any(|line| line.contains("NOT-RUN"));
-                assert!(told(&said) || told(&files), "{said:#?} {files:#?} {hint}");
+                let told = said.iter().any(|line| line.contains("NOT-RUN"));
+                assert!(told, "{said:#?} {files:#?} {hint}");
             }
             let (_, _, passed) = room.run(&format!("{seed}-passed"), &with("passes"), "");
             let without_words = |files: &[String]| -> Vec<String> {

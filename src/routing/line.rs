@@ -28,11 +28,14 @@ pub struct Check {
     pub folder: Option<PathBuf>,
     /// Nothing else on the line takes time or changes anything, so the line's time is the check's.
     pub alone: bool,
+    /// There are commands on the line that do something and are no check.
+    pub has_company: bool,
     /// What on the line keeps it here.
     pub here: Option<Here>,
     /// How whoever typed the line hears of it when it does not run after all.
     pub told: Told,
-    /// What reads its output would count or sort a word more, so nothing is said beside it.
+    /// Its output, with its errors, goes into a pipe or a file: a word more would be read, or
+    /// counted, as the check's own.
     pub quiet: bool,
 }
 
@@ -50,8 +53,12 @@ pub enum Here {
 pub enum Told {
     /// From the check itself: nothing on the line is in the way of its words.
     There,
-    /// From a step of its own before it, because a filter would drop its words.
+    /// From a step of its own before it, because its words would go into a pipe, or nowhere.
+    /// When it does not run, that step ends the pipeline before it begins.
     Before,
+    /// The same, but its output goes into a file that is read later. So the pipeline runs all
+    /// the same, and the words stand in the file too, instead of what an older run left there.
+    BeforeAndInTheFile,
     /// Not at all: the line would take it for a check that failed.
     Never,
 }
@@ -105,10 +112,14 @@ impl Reader {
             let folder = folders.now();
             if let Some(piece) = self.piece(line, at, folder.as_deref(), takes, together) {
                 at = piece.last + 1;
+                // One that belongs here, and writes what the next one is built from.
+                let generates = takes(&piece.command, folder.as_deref()) == Takes::InPieces
+                    && purpose::generates_in(&piece.command, folder.as_deref());
                 found.push((piece, folder, own_state));
+                own_state |= generates;
                 continue;
             }
-            own_state |= changes_the_shell(pipeline.commands.first()?, line);
+            own_state |= changes_the_shell(pipeline.commands.first()?, line, folder.as_deref());
             folders.follow(pipeline, line);
             let harmless = |command: &Command| is_harmless(command, line);
             others += usize::from(!pipeline.commands.iter().all(harmless));
@@ -135,6 +146,7 @@ impl Reader {
                     command: piece.command.clone(),
                     folder: folder.clone(),
                     alone,
+                    has_company: others > 0,
                     here: if build.is_some_and(|build| index >= build) {
                         Some(Here::FilesWanted)
                     } else {
@@ -271,18 +283,28 @@ impl Reader {
         if !self.pipelines[failure.instead].iter().all(may_run) {
             return Told::Never;
         }
+        // Nothing may take its status for a check's later on (`if [ $? -ne 0 ]`).
+        let after = &self.pipelines[piece.last + 1..];
+        if let Some(at) = after.iter().position(|one| one.reads_a_status(line)) {
+            if after[at..].iter().any(misses) {
+                return Told::Never;
+            }
+        }
         let passes = |pipeline: &Pipeline| pipeline.filters(line, &lets_words_through);
         let mut groups = self.pipelines.iter().filter(|one| one.reads_group);
         if !groups.all(passes) {
             return Told::Never;
         }
-        if piece.whole || self.words_come_out(line, piece) {
+        if piece.whole || !self.is_kept_from_us(line, piece) {
             return Told::There;
         }
         // `a && b | filter` stands for a pipeline of its own wherever one may stand, but not
         // where only its first command would be meant.
-        if self.pipelines[piece.first].led || self.pipelines[piece.first].instead {
+        let first = &self.pipelines[piece.first];
+        if first.led || first.instead {
             Told::Never
+        } else if first.writes_a_file(line) {
+            Told::BeforeAndInTheFile
         } else {
             Told::Before
         }
@@ -356,29 +378,22 @@ impl Reader {
         }
     }
 
-    /// Whether the words a piece says beside its output reach whoever typed the line. With
-    /// its errors thrown away it says them where its output goes.
-    fn words_come_out(&self, line: &str, piece: &Piece) -> bool {
+    /// Whether what a piece says beside its output goes into a pipe or a file, or nowhere. With
+    /// its errors thrown away it says it where its output goes.
+    fn is_kept_from_us(&self, line: &str, piece: &Piece) -> bool {
         let pipeline = &self.pipelines[piece.first];
         match pipeline.commands[0].output(line) {
-            Some((Goes::Nowhere, Goes::Nowhere)) | None => false,
-            Some((Goes::Out, Goes::Out | Goes::Nowhere)) => {
-                pipeline.filters(line, &lets_words_through)
-            }
-            Some(_) => true,
+            Some((_, Goes::Err)) => false,
+            Some((Goes::Out, _)) => pipeline.commands.len() > 1,
+            _ => true,
         }
     }
 
-    /// Whether something reads the output of `piece`, with its errors, that is not made for a
-    /// person: a word more would be counted, or land in the middle.
+    /// Whether the output of `piece` goes, with its errors, into a pipe or a file, its own or
+    /// that of a group around it.
     fn is_quiet_after(&self, line: &str, piece: &Piece) -> bool {
-        let shows = |pipeline: &Pipeline| pipeline.filters(line, &only_shows);
-        let first = &self.pipelines[piece.first];
-        let merged = || matches!(first.commands[0].output(line), Some((Goes::Out, Goes::Out)));
-        self.pipelines
-            .iter()
-            .any(|one| one.reads_group && !shows(one))
-            || (!piece.whole && !shows(first) && merged())
+        self.pipelines.iter().any(|one| one.reads_group)
+            || (!piece.whole && self.is_kept_from_us(line, piece))
     }
 
     /// Whether something on the line may want the files that `build` makes. `in_a_piece` says
@@ -391,17 +406,18 @@ impl Reader {
             .filter(|(at, _)| !in_a_piece(*at));
         let written = self.files_written(line);
         others.into_iter().any(|(at, pipeline)| {
+            if at < build.first {
+                // It clears the way for the files (`rm -rf dist`), or makes some itself.
+                return pipeline.commands.iter().any(|command| {
+                    !is_harmless(command, line)
+                        && purpose::prepares_files(&command.plain_words(line))
+                });
+            }
             let command = &pipeline.commands[0];
-            let words = command.plain_words(line);
-            if purpose::installs(&words) {
+            if purpose::installs(&command.plain_words(line)) {
                 return false;
             }
             let is_git = command.name(line) == "git";
-            if at < build.first {
-                // It clears the way for the files (`rm -rf dist`), or makes some itself.
-                let harmless = |command: &Command| is_harmless(command, line);
-                return !is_git && !pipeline.commands.iter().all(harmless);
-            }
             // A build that is turned away for changing the repository's files ends the line
             // before the next command.
             let after_it_passed = (build.last..at).all(|at| self.pipelines[at].then == Then::And);
@@ -481,16 +497,40 @@ pub fn variables(text: &str) -> Vec<Range<usize>> {
 /// The commands of `text`, each as its words. Text this reader does not follow is cut at its
 /// blanks and taken for one command.
 pub fn commands(text: &str) -> Vec<Vec<&str>> {
+    let words = |command: Vec<Range<usize>>| command.into_iter().map(|word| &text[word]).collect();
+    words_in(text).into_iter().map(words).collect()
+}
+
+/// [`commands`], with where each word stands.
+pub fn words_in(text: &str) -> Vec<Vec<Range<usize>>> {
     match Reader::read(text) {
         Some(read) => read
             .pipelines
-            .iter()
-            .flat_map(|pipeline| &pipeline.commands)
-            .map(|command| command.words_of(text))
+            .into_iter()
+            .flat_map(|pipeline| pipeline.commands)
+            .map(|command| command.words)
             .filter(|words| !words.is_empty())
             .collect(),
-        None => vec![text.split_whitespace().collect()],
+        None => {
+            let start = |word: &str| word.as_ptr() as usize - text.as_ptr() as usize;
+            let words = text.split_whitespace();
+            vec![words
+                .map(|word| start(word)..start(word) + word.len())
+                .collect()]
+        }
     }
+}
+
+/// The commands of a text that follow one another with `&&`, each as text. `None`: it is not
+/// made of such commands alone.
+pub fn in_a_row(text: &str) -> Option<Vec<&str>> {
+    let read = Reader::read(text)?;
+    let count = read.pipelines.len();
+    let joined = |at: usize| at + 1 == count || read.next_follows_at_once(text, at);
+    (count > 1 && (0..count).all(joined)).then(|| {
+        let whole = |one: &Pipeline| &text[one.start..one.end];
+        read.pipelines.iter().map(whole).collect()
+    })
 }
 
 /// `line` with each check replaced by what `hand_over` makes of it.
@@ -554,7 +594,7 @@ fn runs_another(command: &Command, line: &str) -> bool {
 
 /// Commands that read text and write text: they make of a check's output what they made of it
 /// before, also when its errors come with it.
-fn is_filter(name: &str) -> bool {
+pub fn is_filter(name: &str) -> bool {
     const FILTERS: &[&str] = &[
         "tail", "head", "grep", "egrep", "fgrep", "rg", "cat", "tee", "less", "more", "sed", "awk",
         "sort", "uniq", "cut", "tr", "wc", "fold", "nl", "column",
@@ -587,9 +627,9 @@ fn only_shows(command: &Command, line: &str) -> bool {
 /// Whether a command does something that a check after it may count on and that only this
 /// shell, or this machine, knows: a variable it exports, a script it reads, a service it
 /// starts, code it generates.
-fn changes_the_shell(command: &Command, line: &str) -> bool {
+fn changes_the_shell(command: &Command, line: &str, folder: Option<&Path>) -> bool {
     match command.name(line) {
-        _ if purpose::generates(&command.plain_words(line)) => true,
+        _ if purpose::generates(&command.plain_words(line), folder) => true,
         "source" | "." | "eval" | "exec" | "unset" | "declare" | "typeset" | "readonly"
         | "alias" | "unalias" | "shopt" | "ulimit" | "umask" => true,
         "docker" | "docker-compose" | "podman" | "systemctl" | "service" | "brew" | "supabase"
@@ -759,9 +799,25 @@ impl Command {
         !self.words.is_empty() && self.redirects.iter().all(|(span, _)| span.start >= end)
     }
 
-    /// Whether it writes a file: `tee`, or a redirection of its output.
+    /// Whether it writes a file: `tee`, `sed -i`, or a redirection of its output.
     fn writes_a_file(&self, line: &str) -> bool {
-        self.name(line) == "tee"
+        let words = self.words_of(line);
+        let given = |option: &dyn Fn(&str) -> bool| words.iter().skip(1).any(|word| option(word));
+        let by_itself = match self.name(line) {
+            "tee" => true,
+            // Alone, or behind other letters: `-i.bak`, `-ni`, `-Ei`.
+            "sed" => given(&|word| {
+                word.starts_with("--in-place")
+                    || word.strip_prefix('-').is_some_and(|letters| {
+                        letters
+                            .trim_start_matches(['n', 'E', 'r', 's', 'u', 'z'])
+                            .starts_with('i')
+                    })
+            }),
+            "sort" => given(&|word| word.starts_with("-o") || word.starts_with("--output")),
+            _ => false,
+        };
+        by_itself
             || self.redirects.iter().any(|(_, redirect)| match redirect {
                 Redirect::Out { fd: 1, target } | Redirect::Both { target } => {
                     &line[target.clone()] != "/dev/null"
@@ -855,6 +911,27 @@ impl Pipeline {
         self.commands.len() == 1 && self.commands[0].redirects.is_empty() && !self.reads_group
     }
 
+    /// Whether its output gets into a file.
+    fn writes_a_file(&self, line: &str) -> bool {
+        self.commands
+            .iter()
+            .any(|command| command.writes_a_file(line))
+    }
+
+    /// Whether it does something with how the command before it ended, other than to say it
+    /// or to end with it.
+    fn reads_a_status(&self, line: &str) -> bool {
+        self.commands.iter().any(|command| {
+            let name = command.name(line);
+            !matches!(name, "echo" | "printf" | "exit" | "return")
+                && command.words_of(line).iter().any(|word| {
+                    ["$?", "PIPESTATUS", "pipestatus", "$status"]
+                        .iter()
+                        .any(|status| word.contains(status))
+                })
+        })
+    }
+
     /// Whether it may leave the shell in another folder.
     fn moves(&self, line: &str) -> bool {
         self.commands
@@ -898,6 +975,10 @@ impl Pipeline {
     fn may_read_files(&self, line: &str, written: &[&str]) -> bool {
         let command = &self.commands[0];
         let reads = match command.name(line) {
+            "cd" => command
+                .words_of(line)
+                .iter()
+                .any(|word| purpose::is_an_output_folder(word)),
             name if only_says(name) => false,
             "test" | "[" | "[[" => command.words_of(line).iter().any(|word| {
                 // `-f`, `-d`, `-e` and the like, and not `-eq` and the like.

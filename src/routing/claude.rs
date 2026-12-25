@@ -106,6 +106,15 @@ impl SettingsFile {
             })
     }
 
+    /// Other hooks here that are called before a shell command, each cut to a line's length.
+    pub fn other_hooks(&self) -> Vec<String> {
+        let text = self.text().ok().flatten().unwrap_or_default();
+        let settings: Value = serde_json::from_str(rules::without_mark(&text)).unwrap_or_default();
+        rules::hooks_before_commands(&settings)
+            .map(|command| command.chars().take(100).collect())
+            .collect()
+    }
+
     /// Hand checks over from now on, through `program`.
     pub fn turn_on(&self, program: &Path) -> Result<Done, String> {
         let text = self.text().map_err(|error| error.to_string())?;
