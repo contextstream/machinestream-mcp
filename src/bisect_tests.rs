@@ -657,7 +657,7 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
     };
     let said = report.text(Reader::Person, now);
     for part in [
-        "bbbbbbbbbb (Add taxes) is the first commit on which `cargo test` in api fails like this.\n",
+        "bbbbbbbbbb (Add taxes) is the first commit on which it fails like this.\n",
         "\nOn the one before it, aaaaaaaaaa (Start), it fails in another way: error[E0432]: unresolved import `shop::tax`. Run again on the first, it failed again.\n",
         "\nIt had passed until aaaaaaaaaa (Start), and failed in another way from there on: error[E0432]",
         "\nIt could not run on these, so what broke it may be in one of them: eeeeeeeeee (Move).\n",

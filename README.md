@@ -334,7 +334,7 @@ It checks one commit after another until the first one that fails is known. This
   passes  dbbb8181cd (Offer gift wrap), 0.4 s  [3 left]
   fails   1de27cd0ce (Keep the deposit out of the total), 0.4 s  [1 left]
 
-1de27cd0ce (Keep the deposit out of the total) is the first commit on which `cargo test --test total` fails.
+1de27cd0ce (Keep the deposit out of the total) is the first commit on which it fails.
   Jane Doe, 20 d ago
   src/cart.rs
 It passes on dbbb8181cd (Offer gift wrap). Run again on both, it came out the same.

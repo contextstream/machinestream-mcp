@@ -46,6 +46,8 @@ const BEYOND: usize = 2;
 const MOST_UNKNOWN: usize = 8;
 /// Lines shown of how it fails on the commit that was found.
 const OUTPUT_LINES: usize = 20;
+/// Characters of how it fails on a commit, or of what is not there.
+const WHY_CHARS: usize = 200;
 /// Commits named that may be the first as well.
 const OTHERS_NAMED: usize = 10;
 
@@ -112,11 +114,11 @@ impl Looked {
     /// One line of it, as the search goes on.
     pub fn line(&self) -> String {
         let commit = self.commit.text();
-        let seconds = self.result.as_ref().map(|result| result.seconds);
-        let took = match seconds {
+        let took = match self.result.as_ref().map(|one| (one.cached, one.seconds)) {
             None => "known".to_string(),
-            Some(None) => "ran".to_string(),
-            Some(Some(seconds)) => seconds_text(seconds),
+            Some((true, _)) => "from cache".to_string(),
+            Some((false, None)) => "ran".to_string(),
+            Some((false, Some(seconds))) => seconds_text(seconds),
         };
         let why = self.why.as_deref().unwrap_or("nobody knows why");
         match self.verdict {
@@ -607,6 +609,9 @@ impl There<'_> {
             }
             None => (Verdict::Unknown, result.reason.clone()),
         };
+        // The output names files by where the checkout is, and everybody here knows that.
+        let root = format!("{}/", self.repo.root.to_string_lossy());
+        let why = why.map(|why| one_line(&why.replace(&root, ""), WHY_CHARS));
         Looked {
             commit: commit.clone(),
             verdict,
@@ -898,6 +903,11 @@ impl Report {
                 let before = just_before(first, &self.looked);
                 let before = before.filter(|one| one.verdict != Verdict::Passes);
                 let so = if before.is_some() { " like this" } else { "" };
+                // Somebody at a terminal has just typed it.
+                let what = match reader {
+                    Reader::Agent => what.as_str(),
+                    Reader::Person => "it",
+                };
                 lines.push(format!(
                     "{} is the first commit on which {what} fails{so}.",
                     first.text()

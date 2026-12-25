@@ -357,7 +357,7 @@ async fn a_person_finds_the_commit_that_broke_it() {
     for part in [
         "Looking for the commit that broke `fixture gate`. Your checkout stays as it is.\n",
         &format!("\n  fails   {} (Step 9), 0.2 s\n", &commits[9][..10]),
-        &format!("\n\n{named} is the first commit on which `fixture gate` fails.\n  Fixture, "),
+        &format!("\n\n{named} is the first commit on which it fails.\n  Fixture, "),
         &format!(
             "\nIt passes on {} (Step 3). Run again on both, it came out the same.\n",
             &commits[3][..10]
@@ -411,6 +411,22 @@ async fn a_person_finds_the_commit_that_broke_it() {
         declined.err
     );
     assert_eq!(checkout(&sandbox), before);
+}
+
+/// Once the API has vouched for the first runs of a search, the others go straight to the service.
+#[tokio::test]
+async fn a_search_does_not_ask_the_api_for_each_commit() {
+    let fake = Fake::start().await;
+    fake.sessions(support::Sessions::On);
+    let sandbox = Sandbox::new();
+    broken_at(&sandbox, &fake, 4);
+    let found = cli(&sandbox, &fake, &["bisect", "--json", "fixture", "gate"]).await;
+    let found: Value = serde_json::from_str(&found.out).unwrap();
+    assert_eq!(found["outcome"], "found");
+    // The first ones, and the two last ones, which ask for more than what is saved.
+    let runs = found["runs"].as_u64().unwrap();
+    let straight = fake.session_calls();
+    assert!(runs == 9 && straight >= runs - 5, "{straight} of {runs}");
 }
 
 /// The check came later than the oldest commits, and the test is new.

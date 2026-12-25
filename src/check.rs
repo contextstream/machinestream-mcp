@@ -614,6 +614,10 @@ fn turned(turned: TurnedAway) -> Option<Outcome> {
     })
 }
 
+fn ms_since(at: Instant) -> u64 {
+    at.elapsed().as_millis() as u64
+}
+
 /// Why `spec` has nothing to do on the files of `at`: they lack its folder, or a file it names.
 async fn why_not_there(root: &Path, at: &At, spec: &CheckSpec) -> Option<TurnedAway> {
     let folder = resolve_cwd(&on_commit::folder_of(root), spec.cwd.as_deref()).ok()?;
@@ -761,10 +765,12 @@ async fn remote_attempt(
                 None => None,
             };
             let on_session = held.is_some();
+            let asked_at = Instant::now();
             let answer = match held {
                 Some(data) => Ok(data),
                 None => ask(engine, tool, &arguments, identity, grant.as_ref(), least_s).await,
             };
+            tracing::debug!(on_session, ms = ms_since(asked_at), "the call may be made");
             (
                 index,
                 folder,
@@ -789,6 +795,7 @@ async fn remote_attempt(
     if issued.is_empty() {
         return;
     }
+    let waited_at = Instant::now();
     let mut snapshot = match pending.finish(&tool.name).await {
         Ok(snapshot) => snapshot,
         Err(refusal) => {
@@ -810,6 +817,7 @@ async fn remote_attempt(
             return all(outcomes, TurnedAway::new("no_snapshot", why));
         }
     }
+    tracing::debug!(ms = ms_since(waited_at), "the files are known");
     // The checkout as git sees it, which is what is kept when a check passes.
     let as_git_sees_it = (snapshot.target_tree.clone(), snapshot.overlay.len());
     *as_committed = snapshot.target_tree == snapshot.base_tree && snapshot.withheld.is_empty();
@@ -891,9 +899,11 @@ async fn remote_attempt(
             }
         }
     });
+    let sent_at = Instant::now();
     for (index, outcome) in join_all(runs).await {
         outcomes[index] = Some(outcome);
     }
+    tracing::debug!(ms = ms_since(sent_at), "the runs came to an end");
     if options.short_lived {
         Sessions::global().end_all().await;
     }
