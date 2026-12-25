@@ -610,7 +610,7 @@ fn of_places(words: &[&str], folder: Option<&Path>) -> Option<Why> {
         return Some(Why::OnlyHere);
     }
     let tool = tool_words(words);
-    let named = |tool: &str| folder.is_some_and(|folder| own_programs::named_for(tool, folder));
+    let named = |tool: &str| folder.is_some_and(|folder| own_programs::names_one(tool, folder));
     (tool.first().is_some_and(|tool| named(tool))).then_some(Why::OnlyHere)
 }
 

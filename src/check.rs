@@ -438,7 +438,7 @@ fn not_taken(text: Option<String>) -> TurnedAway {
 }
 
 /// `data`, the API's answer to a call, with only the tools in it that can be asked for their
-/// version: one that the checkout names a program for is left out ([`own_programs`]).
+/// version: one is left out when that may start something of the checkout ([`own_programs`]).
 fn asking_this_machine(data: &Value, root: &Path) -> Value {
     let mut data = data.clone();
     let folder = data
@@ -451,7 +451,7 @@ fn asking_this_machine(data: &Value, root: &Path) -> Value {
     {
         tools.retain(|tool| {
             tool.as_str()
-                .is_some_and(|tool| !own_programs::named_for(tool, &folder))
+                .is_some_and(|tool| !own_programs::may_answer(tool, &folder))
         });
     }
     data
