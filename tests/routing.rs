@@ -825,7 +825,7 @@ async fn the_status_of_a_check_waits_for_its_line() {
     assert_eq!(taken.code, 0, "{}", taken.out);
     assert_eq!(desk.cli(&["check", "--status", "k1aa"]).await.code, 101);
     let gone = desk.cli(&["check", "--status", "k1aa"]).await;
-    assert_eq!(gone.code, 1);
+    assert_eq!(gone.code, 75);
     assert!(gone.out.contains("not known any more"), "{}", gone.out);
     // A key is no path.
     let odd = desk

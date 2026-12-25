@@ -199,7 +199,7 @@ pub fn hooks_before_commands(settings: &Value) -> impl Iterator<Item = &str> {
 
 /// Whether a hook changes the commands it is asked about, as far as that can be read from it
 /// or from the script it runs: a change is answered as `updatedInput`.
-fn changes_commands(command: &str) -> bool {
+pub fn changes_commands(command: &str) -> bool {
     const SIGN: &str = "updatedInput";
     const MOST_BYTES: u64 = 1024 * 1024;
     let home = dirs::home_dir().unwrap_or_default();

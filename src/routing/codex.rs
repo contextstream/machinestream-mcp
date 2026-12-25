@@ -15,7 +15,9 @@
 //! - A tool that is asked for its version is one that the person's own shell finds, outside the
 //!   checkout and the folders for temporary files, and nothing that the line sets can make it
 //!   load a file.
-//! - Rules of the person that forbid a command, or ask first, keep it on the line.
+//! - Rules of the person that forbid a command, or ask first, keep it on the line. So does
+//!   another hook that changes commands: Codex takes one change, and the run for the other
+//!   would be for nothing.
 //!
 //! A person approves a hook in Codex once, by its very text, so the text stays as it is.
 
@@ -26,7 +28,7 @@ use serde_json::{json, Value};
 use super::ahead::{self, Ran, Shell, Step, Variables};
 use super::line;
 use super::settings::{Entries, Entry, SettingsFile, State};
-use super::{Machine, Memory, Stays, Switch};
+use super::{rules, Machine, Memory, Stays, Switch};
 use crate::config::Settings;
 use crate::own_programs::{self, checkout_of};
 use crate::{ready, routing::purpose};
@@ -107,28 +109,21 @@ pub fn answer(call: &str) -> Option<String> {
     }
     // Codex starts a hook in the session's folder, wherever the command runs.
     let session = std::env::current_dir().ok()?;
-    let may_go =
-        |folder: &Path| is_in_the_same_checkout(folder, &session) && git_starts_nothing(&session);
     let machine = Machine::read(&Settings::resolve())?;
-    let forbidden = || a_rule_means(line, &session);
-    let mut steps = match machine.ahead(line, &cwd) {
-        Ok(steps) if !forbidden() => steps,
-        Ok(_) => return None,
+    let mut steps = match steps(&machine, line, &cwd, &session) {
+        Ok(steps) => steps,
+        Err(Stays::Rule | Stays::AnotherHook(_)) => return None,
         Err(stays) => {
             super::runs_here(&machine, line, &cwd);
             // A check may come soon, and this line does not wake the machine for it.
             let may_wake = !matches!(stays, Stays::SwitchedOff | Stays::HandedOver);
-            let may_go = || may_go(&cwd);
+            let may_go = || is_in_the_same_checkout(&cwd, &session) && git_starts_nothing(&session);
             if may_wake && ready::take_turn(&machine.times, &machine.memory, &cwd, may_go) {
                 super::in_the_background("ready", Some(&cwd));
             }
             return None;
         }
     };
-    let last = steps
-        .iter()
-        .position(|step| !may_go(&step.folder) || loads_a_file(step));
-    steps.truncate(last.unwrap_or(steps.len()));
     for step in &mut steps {
         // Before what the line sets, which comes after it.
         let all = FOR_EVERY_COMMAND.map(|(name, value)| (name.to_string(), value.to_string()));
@@ -148,6 +143,143 @@ pub fn answer(call: &str) -> Option<String> {
         None => login_shell(&session).map_or(Shell::Own, Shell::Login),
     };
     said(&ahead::run(line, steps, &program, &shell))
+}
+
+/// The checks of `line`, typed in `cwd`, that run before it does for a session in `session`: one
+/// of them at least goes. Or why the line stays as typed.
+pub fn steps(
+    machine: &Machine,
+    line: &str,
+    cwd: &Path,
+    session: &Path,
+) -> Result<Vec<Step>, Stays> {
+    let mut steps = machine.ahead(line, cwd)?;
+    if a_rule_means(line, session) {
+        return Err(Stays::Rule);
+    }
+    if let Some(hook) = another_changes(session) {
+        return Err(Stays::AnotherHook(hook));
+    }
+    if !git_starts_nothing(session) {
+        return Err(Stays::GitSettings);
+    }
+    let last = steps
+        .iter()
+        .position(|step| !is_in_the_same_checkout(&step.folder, session) || loads_a_file(step));
+    steps.truncate(last.unwrap_or(steps.len()));
+    match steps.iter().any(|step| step.route.goes()) {
+        true => Ok(steps),
+        false => Err(Stays::InFront),
+    }
+}
+
+/// Another hook that changes commands, of the person or of the project that `session` is in, as
+/// far as that can be read from it.
+pub fn another_changes(session: &Path) -> Option<String> {
+    let project = checkout_of(session).unwrap_or(session).join(".codex");
+    let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+    let folders = home().into_iter().chain([project]);
+    let settings = folders.flat_map(|folder| {
+        let json = read(folder.join("hooks.json"));
+        let json = json.and_then(|text| serde_json::from_str(rules::without_mark(&text)).ok());
+        let toml = read(folder.join("config.toml")).and_then(|text| hooks_of_toml(&text));
+        json.into_iter().chain(toml)
+    });
+    settings.into_iter().find_map(|settings: Value| {
+        rules::hooks_before_commands(&settings)
+            .find(|command| rules::changes_commands(command))
+            .map(|command| command.chars().take(100).collect())
+    })
+}
+
+/// The hooks before a command that a `config.toml` holds, in the form of a `hooks.json`.
+fn hooks_of_toml(text: &str) -> Option<Value> {
+    let settings: toml_edit::DocumentMut = text.parse().ok()?;
+    let groups = settings.get("hooks")?.get("PreToolUse")?;
+    let tables = |item: &toml_edit::Item| -> Vec<toml_edit::Table> {
+        match item {
+            toml_edit::Item::ArrayOfTables(all) => all.iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    };
+    let text = |table: &toml_edit::Table, name: &str| -> Value {
+        json!(table.get(name).and_then(toml_edit::Item::as_str))
+    };
+    let groups: Vec<Value> = tables(groups)
+        .iter()
+        .map(|group| {
+            let hooks = group.get("hooks").map(tables).unwrap_or_default();
+            let hooks = hooks
+                .iter()
+                .map(|hook| json!({"command": text(hook, "command")}));
+            json!({"matcher": text(group, "matcher"), "hooks": hooks.collect::<Vec<_>>()})
+        })
+        .collect();
+    Some(json!({"hooks": {"PreToolUse": groups}}))
+}
+
+/// Why no check of Codex goes from `root` now, though it is on: by its own settings, and by
+/// those of the repository.
+pub fn in_its_way(root: &Path) -> Option<String> {
+    if waits_for_approval() {
+        return Some("Codex has not been told to trust the hook yet. Start it and choose to trust this one, or type /hooks in it.".into());
+    }
+    if let Some(hook) = another_changes(root) {
+        return Some(another_hook(&hook));
+    }
+    (checkout_of(root).is_some() && !git_starts_nothing(root)).then(|| GIT_SETTINGS.to_string())
+}
+
+/// Said where another hook changes commands.
+pub fn another_hook(hook: &str) -> String {
+    format!("another hook of Codex changes commands too ({hook}), and Codex takes the change of only one of them.")
+}
+
+/// Said where a repository's own git settings keep its checks here.
+pub const GIT_SETTINGS: &str = "the git settings of this repository name a program, or another file with settings. Git could start that program outside Codex's sandbox while a check is sent.";
+
+/// The first version of Codex that lets a hook change a command.
+const CHANGES_COMMANDS: (u32, u32) = (0, 131);
+
+/// The version of the Codex on this machine, when it is too old for this: it would call the hook,
+/// and then run the check once more.
+pub fn too_old() -> Option<String> {
+    let here = std::env::current_dir().unwrap_or_default();
+    let project = checkout_of(&here).unwrap_or(&here);
+    let path = std::env::var_os("PATH")?;
+    let program = std::env::split_paths(&path)
+        .filter(|folder| folder.is_absolute() && !folder.starts_with(project))
+        .map(|folder| folder.join("codex"))
+        .find(|program| program.is_file())?;
+    let said = first_words_of(&program, "--version")?;
+    let version = said.split_whitespace().last()?.to_string();
+    let mut numbers = version.split('.').map(|part| part.parse::<u32>().ok());
+    let (major, minor) = (numbers.next()??, numbers.next()??);
+    ((major, minor) < CHANGES_COMMANDS).then_some(version)
+}
+
+/// What a program says when it is asked with one word, if it answers in a few seconds.
+fn first_words_of(program: &Path, word: &str) -> Option<String> {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut child = std::process::Command::new(program)
+        .arg(word)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if started.elapsed() > LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut said).ok()?;
+    Some(said)
 }
 
 /// What Codex sets for every command it runs, of what a check wants to know.

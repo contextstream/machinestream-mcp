@@ -179,9 +179,12 @@ pub fn usage_log_path() -> Option<PathBuf> {
 
 /// `~/.cache/machinestream` (or [`ENV_CACHE_DIR`]).
 pub fn cache_dir() -> PathBuf {
-    if let Some(dir) = env_value(ENV_CACHE_DIR) {
-        return PathBuf::from(dir);
-    }
+    env_value(ENV_CACHE_DIR).map_or_else(usual_cache_dir, PathBuf::from)
+}
+
+/// `~/.cache/machinestream`, whatever [`ENV_CACHE_DIR`] says: for what one process leaves there
+/// for another that may have other variables.
+pub fn usual_cache_dir() -> PathBuf {
     #[cfg(windows)]
     let base = dirs::cache_dir();
     #[cfg(not(windows))]

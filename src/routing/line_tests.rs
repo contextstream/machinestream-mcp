@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::*;
 
-/// What the service of these tests takes: `fixture` with plain words, after a `cd` into a
+/// What the service of these tests takes: `fixture` or `eslint` with plain words, after a `cd` into a
 /// relative folder, several of them after one another, and with a `tail` at the end. One that
 /// fixes files belongs on this machine.
 fn takes(command: &str, _folder: Option<&Path>) -> Takes {
@@ -10,7 +10,7 @@ fn takes(command: &str, _folder: Option<&Path>) -> Takes {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
     let taken = PATTERN
         .get_or_init(|| {
-            let one = "([A-Z]+=[a-z0-9]+ )*(timeout [0-9]+ )?fixture( [A-Za-z0-9:._=-]+| '[a-z ]+')*";
+            let one = "([A-Z]+=[a-z0-9]+ )*(timeout [0-9]+ )?(fixture|eslint)( [A-Za-z0-9:._=-]+| '[a-z ]+')*";
             regex::Regex::new(&format!(
                 r"^(cd [a-z][a-z/]* && )?{one}( && {one})*( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"
             ))
@@ -704,8 +704,38 @@ fn a_check_knows_its_folder_when_the_line_says_it_plainly() {
     );
     assert_eq!(
         folders("cd a; cd ../b; ls; fixture a"),
-        [some("/work/project/a/../b")]
+        [some("/work/project/b")]
     );
+}
+
+/// A shell comes back from a link to where it was, and not to the folder around the place that
+/// the link names.
+#[cfg(unix)]
+#[test]
+fn a_shell_goes_by_the_names_of_folders() {
+    let place = tempfile::tempdir().unwrap();
+    let top = place.path().canonicalize().unwrap();
+    std::fs::create_dir_all(top.join("real/inner")).unwrap();
+    std::fs::create_dir_all(top.join("web")).unwrap();
+    std::os::unix::fs::symlink("real/inner", top.join("link")).unwrap();
+    for steps in [
+        "cd link && cd ..",
+        "cd link/..",
+        "cd link && cd ../web",
+        "cd ./web/../link",
+    ] {
+        let found = checks(&format!("{steps} && fixture a"), &top, &takes).unwrap();
+        let said = std::process::Command::new("bash")
+            .args(["-c", &format!("{steps} && pwd")])
+            .current_dir(&top)
+            .env("PWD", &top)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&said.stdout).trim().to_string();
+        let folder = found[0].folder.clone().unwrap();
+        assert_eq!(folder.to_string_lossy(), said, "{steps}");
+        assert_ne!(found[0].lead, Lead::Matters, "{steps}");
+    }
 }
 
 #[test]
@@ -729,13 +759,21 @@ fn a_check_is_alone_when_nothing_else_takes_time() {
 fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
     // Of each check: whether it can (`-` when not), and what is set for it. A `?` in front:
     // when the one before it passed.
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(folder.path().join("web")).unwrap();
+    std::fs::create_dir_all(folder.path().join("src")).unwrap();
+    for file in ["package.json", "src/a.ts"] {
+        std::fs::write(folder.path().join(file), "a\n").unwrap();
+    }
     let leads = |line: &str| -> Vec<String> {
-        checks(line, Path::new(HERE), &takes)
+        checks(line, folder.path(), &takes)
             .unwrap()
             .into_iter()
             .map(|check| match check.lead {
                 Lead::Matters => "-".to_string(),
-                Lead::Clear { set, after_a_pass } => {
+                Lead::Clear {
+                    set, after_a_pass, ..
+                } => {
                     let set: Vec<String> = set
                         .iter()
                         .map(|(name, value)| format!("{name}={value}"))
@@ -757,6 +795,12 @@ fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
         "set -e; pwd && fixture a",
         "sed -n 1,20p src/a.ts && fixture a",
         "find . -name '*.ts' | wc -l; fixture a || echo failed",
+        // In a pipe it is the last command that decides.
+        "grep -n x src/a.ts | head -3 && fixture a",
+        "ls nothing; cat nothing | tail -3; which x; fixture a",
+        "node -v && npm -v && fixture a",
+        "set -e; cat package.json; fixture a",
+        "set -u; pwd; fixture a",
     ] {
         assert_eq!(leads(line), [""], "{line}");
     }
@@ -778,7 +822,22 @@ fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
         "python3 gen.py; fixture a",
         "echo $(touch made.txt); fixture a",
         "cat <<'EOF' > made.txt\nx\nEOF\nfixture a",
+        "sort -uo src/a.ts src/a.ts && fixture a",
+        "ls 2> made.txt; fixture a",
+        "cat <(touch made.txt); fixture a",
+        "./gen.sh -v; fixture a",
         // The line may not come to it.
+        "cat package.json | grep x && fixture a",
+        "ls nothing && fixture a",
+        "cat nothing && fixture a",
+        "which x && fixture a",
+        "git diff --quiet && fixture a",
+        "set -e\ngrep -q x src/a.ts\nfixture a",
+        "set -euo pipefail; test -d x; fixture a",
+        "set -o pipefail; cat package.json | head -1 && fixture a",
+        "set -u; echo $UNSET; fixture a",
+        "echo ${X:?none}; fixture a",
+        "cd nothing; fixture a",
         "test -f made.txt && fixture a",
         "grep -q x src/a.ts && fixture a",
         "false || fixture a",
@@ -801,7 +860,7 @@ fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
         ("fixture a; fixture b", ["", ""]),
         ("fixture a | tail -2; echo; fixture b | tail -2", ["", ""]),
         ("fixture a | tail -2 && fixture b", ["", ""]),
-        ("fixture a > /tmp/a.log 2>&1; fixture b", ["", ""]),
+        ("fixture a > /elsewhere/a.log 2>&1; fixture b", ["", ""]),
         ("fixture a 2>&1 && fixture b", ["", "?"]),
         ("fixture a 2>&1 && echo ok && fixture b", ["", "?"]),
         ("fixture a 2>&1 && echo ok; fixture b", ["", ""]),
@@ -811,6 +870,21 @@ fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
             ["", "?"],
         ),
         ("fixture a | grep x && fixture b", ["", "-"]),
+        ("fixture a | grep x; fixture b", ["", ""]),
+        (
+            "fixture a 2>&1 | tee /elsewhere/a.log | tail -3 && fixture b",
+            ["", ""],
+        ),
+        (
+            r"fixture a | sed 's/\x1b\[[0-9;]*m//g' | tail -3; fixture b",
+            ["", ""],
+        ),
+        ("fixture a 2>&1 | tee a.log; fixture b", ["", "-"]),
+        ("fixture a 2>&1 | sort -o a.log; fixture b", ["", "-"]),
+        (
+            "fixture a 2>&1 | awk '{ print > \"a.log\" }'; fixture b",
+            ["", "-"],
+        ),
         ("fixture a || fixture b", ["", "-"]),
         ("fixture a > a.log 2>&1; fixture b", ["", "-"]),
         ("fixture a; touch made; fixture b", ["", "-"]),
@@ -863,7 +937,8 @@ mod random {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::routing::{carried, Session};
+    use crate::routing::ahead::{run_with, steps_of};
+    use crate::routing::{carried, purpose, Route, Session, Why};
 
     /// A small generator of its own: the same seed gives the same lines everywhere.
     struct Dice(u64);
@@ -892,6 +967,8 @@ mod random {
         "fixture pa\\\nss",
         "timeout 5 fixture pass",
         "fixture build",
+        "eslint --fix .",
+        "eslint .",
     ];
     const OTHERS: &[&str] = &[
         "echo one",
@@ -1024,7 +1101,12 @@ mod random {
             // Says what it was given and where, on both streams, and ends as it is told.
             script(
                 "fixture",
-                "#!/bin/bash\necho \"fixture $* in $(basename \"$PWD\") X=$X CI=$CI\"\necho \"errors of $1\" >&2\n[ \"$1\" = build ] && echo built > built.txt\n[ \"$1\" != fail ]\n",
+                "#!/bin/bash\necho \"fixture $* in $(basename \"$PWD\") X=$X CI=$CI $(cat fixed.txt | wc -l)\"\necho \"errors of $1\" >&2\n[ \"$1\" = build ] && echo built > built.txt\n[ \"$1\" != fail ]\n",
+            );
+            // Fails for as long as nobody has let it change the file.
+            script(
+                "eslint",
+                "#!/bin/bash\n[ \"$1\" = --fix ] && echo tidy >> fixed.txt\necho \"eslint $*\"\ngrep -q tidy fixed.txt\n",
             );
             // Runs what it is handed as `check` does, without what only the shell of the line
             // knows. The second sends output and errors as one stream, as the service does, and
@@ -1036,6 +1118,7 @@ unset X; [ "$1" = check ] && shift; [ "$1" = --quiet ] && shift; [ "$1" = --hold
 case $1 in
     --taken) key=$2; shift 2 ;;
     --status)
+        touch "$ROOM/$2.asked"
         [ -f "$ROOM/$2.out" ] && cat "$ROOM/$2.out" && cat "$ROOM/$2.err" >&2
         status=$(cat "$ROOM/$2") || exit 98; exit "$status" ;;
 esac
@@ -1093,56 +1176,53 @@ echo $status > "$ROOM/$key"
         }
 
         /// Run what can be run of `line` before it is, as a hook does outside the sandbox of
-        /// its client, and make the line that shows it.
-        fn ahead(&self, name: &str, line: &str, one_stream: bool) -> Option<String> {
+        /// its client, and make the line that shows it. With the keys of the results. Some
+        /// checks are better run here, by `dice`.
+        fn ahead(
+            &self,
+            name: &str,
+            line: &str,
+            one_stream: bool,
+            dice: &mut Dice,
+        ) -> Option<(String, Vec<String>)> {
             let (_, project) = self.place(name);
-            let mut taken: Vec<(Check, String)> = Vec::new();
-            let mut passed = None;
-            for (at, check) in checks(line, Path::new(HERE), &takes)?
-                .into_iter()
-                .enumerate()
-            {
-                let Lead::Clear { set, after_a_pass } = &check.lead else {
-                    break;
-                };
-                if *after_a_pass && passed != Some(true) {
-                    break;
-                }
-                let inside = check.folder.as_ref()?.strip_prefix(HERE).ok()?;
-                let folder = project.join(inside);
-                if !folder.is_dir() {
-                    break;
-                }
+            let routed = checks(line, &project, &takes)?.into_iter().map(|check| {
                 let not_by_this_stand_in = line.contains("pipefail") && check.command.contains('|');
-                if check.here.is_some() || not_by_this_stand_in {
-                    // It runs in its place on the line.
-                    passed = None;
-                    continue;
-                }
-                let key = format!("{name}-{at}");
+                let stays = check.here.is_some()
+                    || purpose::of(&check.command, None).is_some()
+                    || not_by_this_stand_in
+                    || dice.roll(5) == 0;
+                let route = match stays {
+                    true => Route::here(Why::Small),
+                    false => Route::there(Why::FirstTime),
+                };
+                (check, route)
+            });
+            let steps = steps_of(routed.collect());
+            let kept = self.dir.path().join("kept");
+            let mut keys = Vec::new();
+            let ran = run_with(line, steps, "PROGRAM", &mut |step, key| {
                 let program = self
                     .dir
                     .path()
                     .join("bin")
-                    .join(stand_in(&check, one_stream));
+                    .join(stand_in(&step.check, one_stream));
                 let status = self
-                    .command(program.to_str().unwrap(), &folder)
-                    .args(["check", "--hold", "--taken", &key, &check.command])
-                    .envs(set.iter().map(|(name, value)| (name, value)))
+                    .command(program.to_str().unwrap(), &step.folder)
+                    .args(["check", "--hold", "--taken", key, &step.check.command])
+                    .envs(step.set.iter().map(|(name, value)| (name, value)))
                     .status();
                 assert!(status.unwrap().success());
-                let status = std::fs::read_to_string(self.dir.path().join("kept").join(&key));
-                passed = Some(status.unwrap().trim() == "0");
-                taken.push((check, key));
+                keys.push((key.to_string(), stand_in(&step.check, one_stream)));
+                let status = std::fs::read_to_string(kept.join(key)).unwrap();
+                Ok(status.trim().parse().unwrap())
+            });
+            let mut shown = ran.line?;
+            for (key, program) in &keys {
+                let named = format!("PROGRAM check --status {key}");
+                shown = shown.replace(&named, &format!("{program} check --status {key}"));
             }
-            let all: Vec<Check> = taken.iter().map(|(check, _)| check.clone()).collect();
-            (!all.is_empty()).then(|| {
-                replaced(line, &all, &|check| {
-                    let key = taken.iter().find(|(one, _)| one.span == check.span);
-                    let program = stand_in(check, one_stream);
-                    format!("{program} check --status {}", key.unwrap().1)
-                })
-            })
+            Some((shown, keys.into_iter().map(|(key, _)| key).collect()))
         }
 
         /// Run `line` in a fresh folder, as a client does: its exit status, its output and
@@ -1291,13 +1371,20 @@ echo $status > "$ROOM/$key"
                 continue;
             }
             let name = format!("{seed}-ahead");
-            let Some(shown) = room.ahead(&name, &line, one_stream) else {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let Some((shown, keys)) = room.ahead(&name, &line, one_stream, &mut dice) else {
                 continue;
             };
             changed += 1;
             let before = room.run(&format!("{seed}-typed"), &line, "");
             let after = room.run(&name, &shown, "");
-            assert_eq!(after, before, "{}", again(seed, &line, &shown));
+            let hint = again(seed, &line, &shown);
+            assert_eq!(after, before, "{hint}");
+            // Each one is paid for, so each one has to be seen.
+            for key in keys {
+                let asked = room.dir.path().join("kept").join(format!("{key}.asked"));
+                assert!(asked.exists(), "nobody asked for {key}, {hint}");
+            }
         }
         let rounds = number("ROUTING_ROUNDS", 250);
         assert!(

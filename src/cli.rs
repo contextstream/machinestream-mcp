@@ -17,7 +17,7 @@ use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
 use crate::newer;
 use crate::ready;
-use crate::routing;
+use crate::routing::{self, cli::Typing};
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
@@ -221,6 +221,8 @@ pub(crate) enum Ended {
         result: Box<CheckResult>,
         /// Some output of it was printed.
         printed: bool,
+        /// Its output was to be held, and not all of it could be.
+        lost: bool,
     },
     /// A signal asked this process to end, so the run was stopped. The status to end with.
     Stopped(i32),
@@ -250,6 +252,7 @@ pub(crate) async fn run_there(
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
         let mut last = None;
+        let mut lost = false;
         while let Some(event) = inbox.recv().await {
             match event {
                 CheckEvent::Output { bytes, .. } => {
@@ -257,8 +260,7 @@ pub(crate) async fn run_there(
                         say("running remotely on MachineStream (output as it prints)");
                     }
                     if let Some(file) = &mut held {
-                        // What cannot be held is missed when it is asked for.
-                        let _ = file.write_all(&bytes);
+                        lost |= file.write_all(&bytes).is_err();
                         continue;
                     }
                     last = bytes.last().copied().or(last);
@@ -278,7 +280,7 @@ pub(crate) async fn run_there(
         if last.is_some_and(|byte| byte != b'\n') {
             let _ = writeln!(std::io::stderr().lock());
         }
-        last.is_some()
+        (last.is_some(), lost)
     });
     let store = RunStore::default();
     let specs = [spec];
@@ -295,9 +297,11 @@ pub(crate) async fn run_there(
             return Ended::Stopped(status);
         }
     };
+    let (printed, lost) = printer.await.unwrap_or((false, true));
     Ended::Done {
-        printed: printer.await.unwrap_or(false),
         result: Box::new(results.remove(0)),
+        printed,
+        lost,
     }
 }
 
@@ -731,7 +735,7 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         (None, Some(true)) => println!("       Claude Code: sends the checks it types by itself"),
         (None, Some(false)) => println!(
             "       Claude Code: runs the checks it types here (have them sent with: {})",
-            routing::cli::turn_on_command()
+            routing::cli::turn_on_command(Typing::ClaudeCode)
         ),
         (None, None) => {}
     }
@@ -739,10 +743,16 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         Some(true) if routing::codex::waits_for_approval() => println!(
             "       Codex: sends the checks it types by itself once you trust the hook (type /hooks in it)"
         ),
-        Some(true) => println!("       Codex: sends the checks it types by itself"),
+        Some(true) => match routing::cli::in_the_way(root).or_else(|| routing::codex::in_its_way(root)) {
+            Some(problem) => line(
+                false,
+                format!("Codex: sends its checks by itself, but none goes from here now: {problem}"),
+            ),
+            None => println!("       Codex: sends the checks it types by itself"),
+        },
         Some(false) => println!(
             "       Codex: runs the checks it types here (have them sent with: {})",
-            routing::cli::turn_on_command()
+            routing::cli::turn_on_command(Typing::Codex)
         ),
         None => {}
     }

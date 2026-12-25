@@ -1,7 +1,7 @@
 //! The commands behind handing checks over: `check`, which a changed line runs, and
 //! `routing`, which turns it on and off and says what would become of a command.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -109,22 +109,37 @@ fn said(line: &str) -> String {
     format!("{PROGRAM_SAYS} {line}")
 }
 
-/// `check --status <key>`: the status of the command that was taken under this key, after its
-/// output when that was held.
-pub fn status(key: &str) -> i32 {
+/// `check --status <key> [<command>]`: the status of the command that was taken under this key,
+/// after its output when that was held. A line that is typed again as it was shown asks for a
+/// second time, and is told what to type.
+pub fn status(key: &str, command: &str) -> i32 {
     let status = Slip::at(key).and_then(|slip| {
         slip.show();
         slip.take()
     });
     status.unwrap_or_else(|_| {
-        say("the status of this check is not known any more");
-        1
+        say(&match command {
+            "" => "the status of this check is not known any more".to_string(),
+            _ => format!(
+                "this result was shown before and is gone. To run the check again, type it: {command}"
+            ),
+        });
+        EXIT_NOT_RUN
     })
 }
 
 /// A key for [`CheckArgs::taken`] that no other line has.
 pub fn new_key() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+/// What a key starts with when a hook writes under it and a shell asks for it. The two need not
+/// have the same variables, so it is kept where no variable has a say. No other key has it.
+const FROM_A_HOOK: char = 'h';
+
+/// A key for a check that a hook runs ahead of its line.
+pub(super) fn new_key_of_a_hook() -> String {
+    format!("{FROM_A_HOOK}{}", new_key())
 }
 
 /// Where the status of a command waits for the next command of its line, and what came of it.
@@ -136,7 +151,11 @@ impl Slip {
         if !plain {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        Ok(Self(crate::config::cache_dir().join("taken").join(key)))
+        let folder = match key.starts_with(FROM_A_HOOK) {
+            true => crate::config::usual_cache_dir(),
+            false => crate::config::cache_dir(),
+        };
+        Ok(Self(folder.join("taken").join(key)))
     }
 
     /// One that can be written, which is tried now.
@@ -190,13 +209,19 @@ impl Slip {
 
     /// Print the held output, as far as somebody reads it, and what was said beside it.
     fn show(&self) {
+        let mut last = [b'\n'];
         if let Ok(mut held) = std::fs::File::open(self.output()) {
             // A filter that has seen enough (`head`) goes away, which is no failure.
             let mut stdout = std::io::stdout().lock();
             let _ = std::io::copy(&mut held, &mut stdout).and_then(|_| stdout.flush());
+            if held.seek(SeekFrom::End(-1)).is_ok() {
+                let _ = held.read_exact(&mut last);
+            }
         }
         if let Some(words) = self.words() {
-            eprintln!("{words}");
+            // They start on a line of their own.
+            let start = if last == [b'\n'] { "" } else { "\n" };
+            eprintln!("{start}{words}");
         }
     }
 
@@ -251,7 +276,16 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>, words: &mut Ve
         sessions: true,
     };
     let (result, printed) = match run_there(&engine, spec, &options, voice, held).await {
-        Ended::Done { result, printed } => (result, printed),
+        // A part of the output would be taken for all of it.
+        Ended::Done { lost: true, .. } => {
+            let why = "that run does not count: its output could not be kept on this machine";
+            return not_run(args, why, None, words);
+        }
+        Ended::Done {
+            result, printed, ..
+        } => (result, printed),
+        // Whoever waits for it before its line is gone, or has to run it there.
+        Ended::Stopped(_) if args.ahead => return Came::NotRun,
         Ended::Stopped(status) => return Came::To(status),
     };
     if !result.ran {
@@ -445,6 +479,36 @@ pub enum Typing {
     Codex,
 }
 
+impl Typing {
+    /// As it is typed behind `routing on`.
+    fn word(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+        }
+    }
+
+    fn of(file: &SettingsFile) -> Self {
+        match file.entries == &codex::ENTRIES {
+            true => Self::Codex,
+            false => Self::ClaudeCode,
+        }
+    }
+
+    /// Whether this client is on this machine.
+    pub fn is_here(self) -> bool {
+        files_of(None).iter().any(|file| Self::of(file) == self)
+    }
+}
+
+/// `routing <what>`, with the name of the client where there is another one here.
+fn routing_command(what: &str, client: Typing) -> String {
+    match files_of(None).len() {
+        0 | 1 => format!("routing {what}"),
+        _ => format!("routing {what} {}", client.word()),
+    }
+}
+
 /// What `routing` is to do. Without a client it is about each one that is here.
 pub enum Action {
     Show,
@@ -472,7 +536,7 @@ pub async fn routing(root: &Path, action: Action) -> i32 {
     };
     let files = files_of(client);
     if files.is_empty() {
-        eprintln!("There is no Claude Code and no Codex on this machine.");
+        eprintln!("{}", not_here(client));
         return 1;
     }
     // Which one is meant, where there are two.
@@ -529,6 +593,19 @@ pub async fn routing(root: &Path, action: Action) -> i32 {
     code
 }
 
+/// Said where the client that is meant is not on this machine.
+fn not_here(client: Option<Typing>) -> String {
+    let folder = codex::home().map(|home| format!(" ({} is not there)", home.display()));
+    match client {
+        Some(Typing::Codex) => format!(
+            "There is no Codex on this machine{}.",
+            folder.unwrap_or_default()
+        ),
+        Some(Typing::ClaudeCode) => "There is no home folder to look for its settings in.".into(),
+        None => "There is no Claude Code and no Codex on this machine.".into(),
+    }
+}
+
 /// Whether handing checks over can be turned on here, and why not.
 pub fn possible() -> Result<PathBuf, String> {
     if cfg!(windows) {
@@ -541,13 +618,14 @@ pub fn possible() -> Result<PathBuf, String> {
         .map_err(|error| format!("This program's own path could not be read ({error})."))
 }
 
-/// What a person types to turn it on: with this program's path when its name is not enough.
-pub fn turn_on_command() -> String {
+/// What a person types to turn it on for `client`: with this program's path when its name is not
+/// enough.
+pub fn turn_on_command(client: Typing) -> String {
     let program = std::env::current_exe()
         .ok()
         .filter(|_| !install::on_path(PROGRAM))
         .map_or_else(|| PROGRAM.to_string(), |path| super::shell_word(&path));
-    format!("{program} routing on")
+    format!("{program} {}", routing_command("on", client))
 }
 
 /// The settings file of a client that is on this machine.
@@ -562,10 +640,8 @@ pub fn file_of(client: Typing) -> Option<SettingsFile> {
 /// when there is nothing to decide. What to tell them, and whether it is on now.
 pub fn offer(client: Typing, asked_for: bool, agree: impl FnOnce() -> bool) -> (bool, String) {
     let Some(file) = file_of(client) else {
-        return (
-            false,
-            "There is no home folder to look for its settings in".into(),
-        );
+        let why = not_here(Some(client));
+        return (false, why.trim_end_matches('.').to_string());
     };
     let name = file.entries.client;
     let was_on = matches!(file.state(), State::On(_));
@@ -580,7 +656,7 @@ pub fn offer(client: Typing, asked_for: bool, agree: impl FnOnce() -> bool) -> (
         return (was_on, reason);
     }
     if !was_on && !asked_for && !agree() {
-        return (false, format!("{name}: runs its checks here. Have them sent by themselves any time with: {PROGRAM} routing on"));
+        return (false, format!("{name}: runs its checks here. Have them sent by themselves any time with: {PROGRAM} {}", routing_command("on", client)));
     }
     match turn_on(&file) {
         Ok(_) => {
@@ -590,7 +666,7 @@ pub fn offer(client: Typing, asked_for: bool, agree: impl FnOnce() -> bool) -> (
                 }
                 _ => "",
             };
-            (true, format!("{name}: sends the checks it types to MachineStream by itself (stop it with: {PROGRAM} routing off){trust}"))
+            (true, format!("{name}: sends the checks it types to MachineStream by itself (stop it with: {PROGRAM} {}){trust}", routing_command("off", client)))
         }
         Err(reason) => (false, format!("{name}: {reason}")),
     }
@@ -599,6 +675,10 @@ pub fn offer(client: Typing, asked_for: bool, agree: impl FnOnce() -> bool) -> (
 /// Turn it on in the settings of a client. What to tell the person; nothing, when it was on.
 pub fn turn_on(file: &SettingsFile) -> Result<Option<Vec<String>>, String> {
     let program = possible()?;
+    let client = Typing::of(file);
+    if let Some(version) = (client == Typing::Codex).then(codex::too_old).flatten() {
+        return Err(format!("Codex {version} cannot do this yet: it lets no hook change a command. Update it to 0.131 or newer first."));
+    }
     let done = file
         .turn_on(&program)
         .map_err(|reason| format!("{} was left as it is: {reason}.", file.path.display()))?;
@@ -613,26 +693,38 @@ pub fn turn_on(file: &SettingsFile) -> Result<Option<Vec<String>>, String> {
         ),
         format!("Added to {}:", file.path.display()),
     ];
-    let stop = format!("Stop it with `{PROGRAM} routing off`. Keep one command here with {ENV_SWITCH}=off in front of it.");
-    if file.entries == &codex::ENTRIES {
-        lines.push("  a hook that runs a typed check there before its line does. Codex's sandbox has no network, and hooks run outside it".into());
-        lines.push(APPROVE.to_string());
-        lines.push(stop);
-        return Ok(Some(lines));
+    let stop = format!(
+        "Stop it with `{PROGRAM} {}`. Keep one command here with {ENV_SWITCH}=off in front of it.",
+        routing_command("off", client)
+    );
+    match client {
+        Typing::Codex => lines.extend([
+            "  a hook that runs a typed check there before its line does. Codex's sandbox has no network, and hooks run outside it".into(),
+            "When Codex asks you about a line, its check has run already, and is paid for.".into(),
+            APPROVE.to_string(),
+            stop,
+        ]),
+        Typing::ClaudeCode => lines.extend([
+            "  a hook that hands a typed check over, and two that note how long one took here".into(),
+            format!("  a permission for `{PROGRAM} check`, which runs nothing on this machine"),
+            stop,
+        ]),
     }
-    lines.extend([
-        "  a hook that hands a typed check over, and two that note how long one took here".into(),
-        format!("  a permission for `{PROGRAM} check`, which runs nothing on this machine"),
-        stop,
-    ]);
     if file.contextstream_does_it() {
         lines.push("The ContextStream MCP's hook hands checks over here as well. Either of them may take a check.".into());
     }
     let others = file.other_hooks();
-    if !others.is_empty() {
+    let here = std::env::current_dir().unwrap_or_default();
+    let codex_has_another = || codex::another_changes(&here);
+    if let Some(hook) = (client == Typing::Codex).then(codex_has_another).flatten() {
+        lines.push(format!(
+            "Every check stays here for now: {}",
+            codex::another_hook(&hook)
+        ));
+    } else if !others.is_empty() {
         lines.push("Other hooks in that file are called before shell commands too:".to_string());
         lines.extend(others.iter().map(|hook| format!("  {hook}")));
-        lines.push("If one of them changes commands, and does not only refuse them, Claude Code takes the change of whichever hook ends last.".into());
+        lines.push(format!("If one of them changes commands, and does not only refuse them, {} takes the change of whichever hook ends last.", file.entries.client));
     }
     Ok(Some(lines))
 }
@@ -644,8 +736,11 @@ const APPROVE: &str = "Codex asks about a hook it does not know. Start it and ch
 fn overview(files: &[SettingsFile], root: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     let mut is_on = false;
+    // What is about all of them stands under none.
+    let under = if files.len() > 1 { "" } else { "  " };
     for file in files {
         let client = file.entries.client;
+        let turn_on = format!("{PROGRAM} {}", routing_command("on", Typing::of(file)));
         match file.state() {
             State::On(program) => {
                 is_on = true;
@@ -655,21 +750,22 @@ fn overview(files: &[SettingsFile], root: &Path) -> Vec<String> {
                 lines.push(format!("  Settings: {}", file.path.display()));
                 if !program.is_file() {
                     lines.push(format!(
-                        "  Its program is gone ({}), so nothing is sent. Set it again with: {PROGRAM} routing on",
+                        "  Its program is gone ({}), so nothing is sent. Set it again with: {turn_on}",
                         program.display()
                     ));
                 }
-                let in_its_way = match file.entries == &codex::ENTRIES {
-                    true => codex::waits_for_approval().then(|| APPROVE.to_string()),
-                    false => in_claude_codes_way(root)
-                        .map(|problem| format!("Every check stays here now: {problem}")),
+                let in_its_way = match Typing::of(file) {
+                    Typing::Codex => codex::in_its_way(root),
+                    Typing::ClaudeCode => in_claude_codes_way(root),
                 };
-                lines.extend(in_its_way.map(|problem| format!("  {problem}")));
+                lines.extend(
+                    in_its_way.map(|problem| format!("  Its checks stay here now: {problem}")),
+                );
             }
             State::Off => {
                 lines.push(format!("Off: {client} runs its checks as they are typed."));
                 match possible() {
-                    Ok(_) => lines.push(format!("  Turn it on with: {PROGRAM} routing on")),
+                    Ok(_) => lines.push(format!("  Turn it on with: {turn_on}")),
                     Err(reason) => lines.push(format!("  {reason}")),
                 }
                 if file.contextstream_does_it() {
@@ -688,16 +784,16 @@ fn overview(files: &[SettingsFile], root: &Path) -> Vec<String> {
         return lines;
     }
     if let Some(problem) = in_the_way(root) {
-        lines.push(format!("  Every check stays here now: {problem}"));
+        lines.push(format!("{under}Every check stays here now: {problem}"));
     }
     let checkout = mcp_client::check_routing::checkout_key(root);
     let memory = Memory::read();
     let kept = memory.all_kept_here(&checkout);
     if !kept.is_empty() {
-        lines.push("  Kept here in this checkout:".to_string());
+        lines.push(format!("{under}Kept here in this checkout:"));
         for (command, stay) in kept {
             lines.push(format!(
-                "    {command} (for {}: {})",
+                "{under}  {command} (for {}: {})",
                 span(stay.until),
                 stay.why
             ));
@@ -763,21 +859,48 @@ fn sandbox_advice() -> String {
     format!("Claude Code runs commands in a sandbox without a network. Let this one out with \"sandbox\": {{\"excludedCommands\": [\"{program} check *\"]}} in its settings.")
 }
 
-/// What becomes of `line` when an agent types it in `root`, and why.
+/// What becomes of `line` when an agent types it in `root`, and why, for each client that is here.
 fn explained(root: &Path, line: &str) -> Vec<String> {
-    let is_off = |file: &SettingsFile| file.state() == State::Off;
-    let files = files_of(None);
-    let nobody_does = files.iter().all(is_off);
-    let in_codex = codex::sends_checks() == Some(true);
-    let settings = Settings::resolve();
-    let mut lines = Vec::new();
-    let Some(machine) = Machine::read(&settings) else {
+    let Some(machine) = Machine::read(&Settings::resolve()) else {
         return vec![format!(
             "It stays here: {}",
             in_the_way(root).unwrap_or_else(|| "the service is not known yet.".into())
         )];
     };
-    let rules = || claude::rules_for(root);
+    let files = files_of(None);
+    let all: Vec<(bool, Vec<String>)> = files
+        .iter()
+        .map(|file| said_of(Typing::of(file), &machine, line, root))
+        .collect();
+    let mut lines = Vec::new();
+    // Where they do the same, it is said once.
+    let is_one = all.windows(2).all(|two| two[0] == two[1]);
+    for (file, (_, said)) in files
+        .iter()
+        .zip(&all)
+        .take(if is_one { 1 } else { all.len() })
+    {
+        if !is_one {
+            lines.push(format!("In {}:", file.entries.client));
+        }
+        lines.extend(said.clone());
+    }
+    let is_off = |file: &SettingsFile| file.state() == State::Off && !file.contextstream_does_it();
+    for (file, (goes, _)) in files.iter().zip(&all) {
+        if *goes && is_off(file) {
+            lines.push(format!(
+                "But it is off in {}. Turn it on with: {PROGRAM} {}",
+                file.entries.client,
+                routing_command("on", Typing::of(file))
+            ));
+        }
+    }
+    lines
+}
+
+/// [`explained`] for one client: whether anything goes, and what to say.
+fn said_of(client: Typing, machine: &Machine, line: &str, root: &Path) -> (bool, Vec<String>) {
+    let mut lines = Vec::new();
     let each = |checks: &[(String, super::Route)], lines: &mut Vec<String>| {
         for (command, route) in checks {
             let place = match route.side {
@@ -789,43 +912,60 @@ fn explained(root: &Path, line: &str) -> Vec<String> {
                 lines.push("  In a session without permission prompts it goes: there the line holds the command as well, for when MachineStream does not run it.".into());
             }
         }
+        checks.iter().any(|(_, route)| route.goes())
     };
-    // The more careful of the two: a session without permission prompts sends more.
-    match machine.hand_over(line, root, PROGRAM, Session::Asks, &rules) {
-        Ok(changed) => {
-            each(&changed.checks, &mut lines);
-            if nobody_does {
-                let names: Vec<&str> = files.iter().map(|file| file.entries.client).collect();
-                lines.push(format!(
-                    "But it is off in {}. Turn it on with: {PROGRAM} routing on",
-                    names.join(" and in ")
-                ));
-            } else if in_codex && machine.ahead(line, root).is_err() {
-                lines.push("  In Codex it stays as typed: there a check runs before its line does, and something in front of it may matter to it.".into());
-            }
+    let came = match client {
+        Typing::ClaudeCode => {
+            let rules = || claude::rules_for(root);
+            // The more careful of the two: a session without permission prompts sends more.
+            let handed = machine.hand_over(line, root, PROGRAM, Session::Asks, &rules);
+            handed.map(|changed| changed.checks)
         }
+        Typing::Codex => codex::steps(machine, line, root, root).map(|steps| {
+            let named = steps
+                .into_iter()
+                .map(|step| (step.check.command, step.route));
+            let mut named: Vec<(String, super::Route)> = named.collect();
+            // Those that are left stay as typed.
+            let all = machine.checks(line, root).unwrap_or_default();
+            let more = all.into_iter().skip(named.len());
+            let stays = super::Route::here(super::Why::NotAhead);
+            named.extend(more.map(|check| (check.command, stays)));
+            named
+        }),
+    };
+    let goes = match came {
+        Ok(checks) => each(&checks, &mut lines),
         Err(Stays::BetterHere(checks)) => each(&checks, &mut lines),
-        Err(stays) => lines.push(format!(
-            "It stays here: {}",
-            match stays {
-                Stays::SwitchedOff => format!("{ENV_SWITCH}=off says so."),
-                Stays::HandedOver => "it is handed over already.".into(),
-                Stays::NoCheck => "there is no check on it that can be handed over.".into(),
-                Stays::NotInACheckout => "this folder is not in a git checkout.".into(),
-                Stays::Rule =>
-                    "a deny or ask rule in your Claude Code settings may mean it.".into(),
-                Stays::Unreadable(file) => format!(
-                    "{} cannot be read, and it may hold rules of yours.",
-                    file.display()
-                ),
-                Stays::AnotherHook(hook) => format!("another hook of yours changes commands too ({hook}), and Claude Code takes the change of only one of them. There is more than checks on this line."),
-                Stays::Sandboxed => sandbox_advice(),
-                Stays::Paused(why) => sentence(&why),
-                Stays::BetterHere(_) => String::new(),
-            }
-        )),
+        Err(stays) => {
+            lines.push(format!("It stays here: {}", because(stays, client)));
+            false
+        }
+    };
+    (goes, lines)
+}
+
+/// Why a line stays as it was typed.
+fn because(stays: Stays, client: Typing) -> String {
+    match stays {
+        Stays::SwitchedOff => format!("{ENV_SWITCH}=off says so."),
+        Stays::HandedOver => "it is handed over already.".into(),
+        Stays::NoCheck => "there is no check on it that can be handed over.".into(),
+        Stays::NotInACheckout => "this folder is not in a git checkout.".into(),
+        Stays::Rule if client == Typing::Codex => "a rule of yours in Codex may mean it.".into(),
+        Stays::Rule => "a deny or ask rule in your Claude Code settings may mean it.".into(),
+        Stays::Unreadable(file) => format!(
+            "{} cannot be read, and it may hold rules of yours.",
+            file.display()
+        ),
+        Stays::AnotherHook(hook) if client == Typing::Codex => codex::another_hook(&hook),
+        Stays::AnotherHook(hook) => format!("another hook of yours changes commands too ({hook}), and Claude Code takes the change of only one of them. There is more than checks on this line."),
+        Stays::Sandboxed => sandbox_advice(),
+        Stays::InFront => format!("{}.", super::Route::here(super::Why::NotAhead).because()),
+        Stays::GitSettings => codex::GIT_SETTINGS.into(),
+        Stays::Paused(why) => sentence(&why),
+        Stays::BetterHere(_) => String::new(),
     }
-    lines
 }
 
 fn sentence(text: &str) -> String {

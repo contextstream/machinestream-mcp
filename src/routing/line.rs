@@ -7,9 +7,11 @@
 //! nothing about, and the line stays as typed.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::purpose;
+
+mod before;
 
 /// A longer line is not read.
 const MAX_LINE: usize = 64 * 1024;
@@ -60,6 +62,8 @@ pub enum Lead {
         set: Vec<(String, String)>,
         /// The line comes to it only when the check before it passed.
         after_a_pass: bool,
+        /// Where the check before it starts on the line, when there is one.
+        behind: Option<usize>,
     },
     /// Something may change a file, keep the line from coming to it, or say something that
     /// only this shell knows.
@@ -129,6 +133,8 @@ impl Reader {
         let mut own_state = false;
         // Each piece, with its folder, and whether it counts on something before it.
         let mut found: Vec<(Piece, Option<PathBuf>, bool)> = Vec::new();
+        // The folder of each pipeline.
+        let mut places: Vec<Option<PathBuf>> = Vec::with_capacity(self.pipelines.len());
         let mut others = 0;
         let mut at = 0;
         while let Some(pipeline) = self.pipelines.get(at) {
@@ -136,6 +142,7 @@ impl Reader {
             let folder = folders.now();
             if let Some(piece) = self.piece(line, at, folder.as_deref(), takes, together) {
                 at = piece.last + 1;
+                places.resize(at, folder.clone());
                 // One that belongs here, and writes what the next one is built from.
                 let generates = takes(&piece.command, folder.as_deref()) == Takes::InPieces
                     && purpose::generates_in(&piece.command, folder.as_deref());
@@ -144,6 +151,7 @@ impl Reader {
                 continue;
             }
             own_state |= changes_the_shell(pipeline.commands.first()?, line, folder.as_deref());
+            places.push(folder);
             folders.follow(pipeline, line);
             let harmless = |command: &Command| is_harmless(command, line);
             others += usize::from(!pipeline.commands.iter().all(harmless));
@@ -161,13 +169,7 @@ impl Reader {
             .iter()
             .position(|(piece, folder, _)| purpose::makes_files(&piece.command, folder.as_deref()))
             .filter(|build| self.wants_files(line, &found[*build].0, &in_a_piece));
-        let exports: Vec<(usize, Vec<(String, String)>)> = self
-            .pipelines
-            .iter()
-            .enumerate()
-            .filter(|(_, one)| one.commands.len() == 1 && one.commands[0].name(line) == "export")
-            .filter_map(|(at, one)| Some((at, one.commands[0].only_sets(line, true)?)))
-            .collect();
+        let exports = self.exports(line);
         Some(
             found
                 .iter()
@@ -192,6 +194,7 @@ impl Reader {
                         line,
                         piece,
                         index.checked_sub(1).map(|before| &found[before].0),
+                        &places,
                         &exports,
                     ),
                 })
@@ -299,104 +302,6 @@ impl Reader {
         this.then == Then::And
             && this.block == next.block
             && line[this.end..next.start].replace("\\\n", "").trim() == "&&"
-    }
-
-    /// What stands between `piece` and the one before it, or the start of the line.
-    /// `exports` holds every pipeline that is an `export`, with what it sets.
-    fn lead(
-        &self,
-        line: &str,
-        piece: &Piece,
-        before: Option<&Piece>,
-        exports: &[(usize, Vec<(String, String)>)],
-    ) -> Lead {
-        let first = &self.pipelines[piece.first];
-        let between = &self.pipelines[before.map_or(0, |one| one.last + 1)..piece.first];
-        let comes = |one: &Pipeline| !one.led && !one.instead && !self.is_in_an_if(one.block);
-        if !comes(first) || !between.iter().all(|one| comes(one) && one.then != Then::Or) {
-            return Lead::Matters;
-        }
-        for one in between {
-            // Its status decides nothing.
-            let either_way = one.then == Then::Next && one.block == first.block;
-            let does_more = |(at, command): (usize, &Command)| {
-                command.only_sets(line, at > 0 || either_way).is_none()
-            };
-            if one.commands.iter().enumerate().any(does_more) {
-                return Lead::Matters;
-            }
-        }
-        // Also what was exported before the check before it.
-        let set: Vec<(String, String)> = exports
-            .iter()
-            .take_while(|(at, _)| *at < piece.first)
-            .filter(|(at, _)| self.share_a_shell(*at, piece.first))
-            .flat_map(|(_, set)| set.clone())
-            .collect();
-        let Some(before) = before else {
-            return Lead::Clear {
-                set,
-                after_a_pass: false,
-            };
-        };
-        // How the one before it ended may decide whether the line comes to this one. Where a
-        // group begins or ends between the two, that is not followed.
-        let last = &self.pipelines[before.last];
-        let (from, to) = (before.last, piece.first);
-        let written = self.pipelines[before.first..=from]
-            .iter()
-            .flat_map(|one| one.files_written(line));
-        // A file of the project that is written when the line runs was not there for this one.
-        if (from..to).any(|at| self.pipelines[at].block != first.block)
-            || written.into_iter().any(|file| !file.starts_with('/'))
-        {
-            return Lead::Matters;
-        }
-        let in_a_row = (from..to).all(|at| self.pipelines[at].then == Then::And);
-        let whole = before.whole || last.commands.len() == 1 || self.fails_in_pipes;
-        let after_a_pass = in_a_row || self.ends_on_failure;
-        if after_a_pass && !whole {
-            // It ends as its last filter does: `tail` is content with anything, `grep` is not.
-            let filter = last.commands.last().map_or("", |one| one.name(line));
-            if says_no(filter) {
-                return Lead::Matters;
-            }
-        }
-        Lead::Clear {
-            set,
-            after_a_pass: after_a_pass && whole,
-        }
-    }
-
-    /// Whether what the pipeline at `from` exports is there for the one at `to`: a subshell, and
-    /// a group in front of a pipe, keep it to themselves.
-    fn share_a_shell(&self, from: usize, to: usize) -> bool {
-        let has_its_own = |block: usize| {
-            self.blocks[block].kind == Kind::Subshell
-                || self.pipelines.iter().any(|one| one.reads == Some(block))
-        };
-        let mut shell = self.pipelines[from].block;
-        while shell != 0 && !has_its_own(shell) {
-            shell = self.blocks[shell].around;
-        }
-        let mut inner = self.pipelines[to].block;
-        while inner != shell && inner != 0 {
-            inner = self.blocks[inner].around;
-        }
-        inner == shell
-    }
-
-    /// Whether a block is an `if` or a part of one, or stands in such.
-    fn is_in_an_if(&self, block: usize) -> bool {
-        let mut inner = block;
-        while inner != 0 {
-            let block = &self.blocks[inner];
-            if matches!(block.kind, Kind::If | Kind::Condition | Kind::Branch) {
-                return true;
-            }
-            inner = block.around;
-        }
-        false
     }
 
     /// How a line with `piece` on it is honest about a check that did not run. It ends with a
@@ -774,14 +679,6 @@ fn only_says(name: &str) -> bool {
     )
 }
 
-/// Commands that say no by their status, which is no failure.
-fn says_no(name: &str) -> bool {
-    matches!(
-        name,
-        "test" | "[" | "[[" | "false" | "grep" | "egrep" | "fgrep" | "rg" | "diff" | "cmp"
-    )
-}
-
 /// Whether a command says something, or looks whether something is there, and nothing more: it
 /// makes no difference to what comes after it whether it ran.
 fn only_talks(command: &Command, line: &str) -> bool {
@@ -1064,45 +961,6 @@ impl Command {
             })
     }
 
-    /// The variables it exports, when it does nothing else that a check after it could notice:
-    /// it says something, looks at something, or goes to a folder. `None`: it may do more, or it
-    /// may fail, and that matters unless `either_way`.
-    fn only_sets(&self, line: &str, either_way: bool) -> Option<Vec<(String, String)>> {
-        if self.writes_a_file(line) || runs_another(self, line) || self.output(line).is_none() {
-            return None;
-        }
-        let words = self.plain_words(line);
-        let name = words.first().copied().unwrap_or("");
-        if says_no(name) && !either_way {
-            return None;
-        }
-        // Their scripts can write files, too.
-        let writes = |sign: &str| words.iter().any(|word| word.contains(sign));
-        let given = |word: &&str| {
-            let (name, value) = word.split_once('=')?;
-            purpose::is_asked_for(word).then_some(())?;
-            let value = if value.is_empty() {
-                Some(String::new())
-            } else {
-                literal(value)
-            };
-            Some((name.to_string(), value?))
-        };
-        match name {
-            "export" => words[1..].iter().map(given).collect(),
-            // The output of a group stands for nothing, and `X=1` alone may be exported already.
-            "" => self.words.is_empty().then(Vec::new),
-            "cd" | "echo" | "printf" | "true" | ":" | "pwd" | "date" | "set" => Some(Vec::new()),
-            "awk" if writes(">") || writes("system") || writes("|") => None,
-            "sed" if writes("w ") => None,
-            "tee" | "exit" | "return" => None,
-            _ if says_no(name) || is_filter(name) || purpose::only_looks(&words) => {
-                Some(Vec::new())
-            }
-            _ => None,
-        }
-    }
-
     fn words_of<'a>(&self, line: &'a str) -> Vec<&'a str> {
         self.words.iter().map(|word| &line[word.clone()]).collect()
     }
@@ -1366,10 +1224,30 @@ impl Pipeline {
             return None;
         };
         match command.words_of(line).as_slice() {
-            ["cd", folder] => Some(from.join(literal(folder)?)),
+            ["cd", folder] => gone_to(from, &literal(folder)?, &|_| true),
             _ => None,
         }
     }
+}
+
+/// The folder `to` from `from`, as a shell goes there: a `..` takes off the last name, also when
+/// that is the name of a link. `None` when `is_there` does not hold for it, or for a folder
+/// that a `..` leaves.
+fn gone_to(from: &Path, to: &str, is_there: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut at = if to.starts_with('/') {
+        PathBuf::from("/")
+    } else {
+        from.to_path_buf()
+    };
+    for part in Path::new(to).components() {
+        match part {
+            Component::ParentDir if !is_there(&at) => return None,
+            Component::ParentDir => drop(at.pop()),
+            Component::Normal(name) => at.push(name),
+            _ => {}
+        }
+    }
+    is_there(&at).then_some(at)
 }
 
 /// Whether a command is asked for output a program reads, by its words.
@@ -1415,6 +1293,8 @@ struct Reader {
     ends_on_failure: bool,
     /// Somewhere on the line a pipeline is told to fail with any of its commands.
     fails_in_pipes: bool,
+    /// Somewhere on the line the shell is told to end over a variable nobody set (`set -u`).
+    ends_on_unset: bool,
 }
 
 /// What a block of a line is.
@@ -1471,10 +1351,17 @@ impl Reader {
         })?;
         let ends = |one: &Pipeline| one.ends_on_failure(line);
         read.ends_on_failure = read.pipelines.iter().any(ends);
-        let says_so =
-            |one: &Command| one.name(line) == "set" && one.words_of(line).contains(&"pipefail");
-        let mut commands = read.pipelines.iter().flat_map(|one| &one.commands);
-        read.fails_in_pipes = commands.any(says_so);
+        let sets = |says_so: &dyn Fn(&str) -> bool| {
+            let commands = read.pipelines.iter().flat_map(|one| &one.commands);
+            let mut settings = commands.filter(|one| one.name(line) == "set");
+            settings.any(|one| one.words_of(line).iter().any(|word| says_so(word)))
+        };
+        let is_short = |word: &str| word.starts_with('-') && !word.starts_with("--");
+        let fails_in_pipes = sets(&|word| word == "pipefail");
+        let ends_on_unset =
+            sets(&|word| word == "nounset" || (is_short(word) && word.contains('u')));
+        read.fails_in_pipes = fails_in_pipes;
+        read.ends_on_unset = ends_on_unset;
         Some(read)
     }
 }
@@ -1675,6 +1562,7 @@ impl Reading {
             turned: self.turned,
             ends_on_failure: false,
             fails_in_pipes: false,
+            ends_on_unset: false,
         })
     }
 }

@@ -489,12 +489,15 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     let mut send_checks: Vec<Client> = Vec::new();
     if ready {
         routing::ready_again();
-        for (client, typing) in [
+        let able = [
             (Client::ClaudeCode, Typing::ClaudeCode),
             (Client::Codex, Typing::Codex),
-        ] {
-            let is_here = client == Client::ClaudeCode || routing::cli::file_of(typing).is_some();
-            if !(chosen.contains(&client) || (args.route_checks && is_here)) {
+        ];
+        let any_is_chosen = able.iter().any(|(client, _)| chosen.contains(client));
+        for (client, typing) in able {
+            // Asked for beside clients that cannot do it, it is about those here that can.
+            let is_meant = args.route_checks && !any_is_chosen && typing.is_here();
+            if !(chosen.contains(&client) || is_meant) {
                 continue;
             }
             let (on, said) = routing::cli::offer(typing, args.route_checks, || {
@@ -505,7 +508,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                 println!("  {name} can send the checks it types (tests, builds, lints, type checks) to MachineStream by itself.");
                 println!("       {}", match typing {
                     Typing::ClaudeCode => "They run without a permission question, because they cannot touch this machine, at the price above.",
-                    Typing::Codex => "They run there before the line does, at the price above. Codex asks you once whether to trust the hook that does it.",
+                    Typing::Codex => "Its sandbox has no network, so a hook runs a check there first, at the price above, and the line then shows the result. Codex asks you once whether to trust that hook.",
                 });
                 let question = format!("  Let {name} do that? [Y/n] ");
                 yes_or_enter(asker.as_mut().and_then(|asker| asker.ask(&question)))

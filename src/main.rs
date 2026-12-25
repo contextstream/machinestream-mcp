@@ -50,7 +50,7 @@ enum Command {
         /// Print the sign-in link without opening a browser.
         #[arg(long)]
         no_browser: bool,
-        /// Let Claude Code send the checks it types by itself, without asking (see `routing`).
+        /// Let Claude Code and Codex send the checks they type by themselves, without asking (see `routing`).
         #[arg(long)]
         route_checks: bool,
     },
@@ -90,8 +90,9 @@ enum Command {
     },
     /// Run one check remotely, or not at all: nothing runs on this machine.
     ///
-    /// Claude Code hands the checks it types to this command (see `routing`). It ends with the
-    /// check's own exit status, or with 75 when the service did not run it.
+    /// Claude Code hands the checks it types to this command, and in Codex a hook runs them with
+    /// it (see `routing`). It ends with the check's own exit status, or with 75 when the service
+    /// did not run it.
     Check {
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
@@ -418,8 +419,10 @@ fn main() -> anyhow::Result<()> {
                 .await
             }
             Some(Command::Check {
-                status: Some(key), ..
-            }) => routing::cli::status(&key),
+                status: Some(key),
+                command,
+                ..
+            }) => routing::cli::status(&key, &join_command(&command)),
             Some(Command::Check {
                 fresh,
                 quiet,

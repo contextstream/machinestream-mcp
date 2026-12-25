@@ -2,7 +2,8 @@
 
 ## 0.6.0
 
-- **Codex sends its checks by itself, on macOS and Linux.** It goes on typing `npm test`. Its sandbox has no network, so a hook runs the check on MachineStream before the line does, and the line then shows the output and ends with the exit status. Setup offers it, and Codex asks you once whether to trust the hook. With MachineStream installed: `machinestream-mcp routing on`. What a line does stays the same, and what MachineStream does not run stays on it as typed. `routing on|off codex` and `routing on|off claude-code` are about one of them alone.
+- **Codex sends its checks by itself, on macOS and Linux.** It goes on typing `npm test`. Its sandbox has no network, so a hook runs the check on MachineStream before the line does, and the line then shows the output and ends with the exit status. Setup offers it, and Codex asks you once whether to trust the hook. With MachineStream installed: `machinestream-mcp routing on`. What a line does stays the same, and what MachineStream does not run stays on it as typed. It takes Codex 0.131 or newer. `routing on|off codex` and `routing on|off claude-code` are about one of them alone.
+- `cd link && cd .. && npm test`: a check is now looked up in the folder that the shell goes to, also behind a link.
 
 ## 0.5.0
 

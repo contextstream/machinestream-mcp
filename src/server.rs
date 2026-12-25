@@ -1278,7 +1278,7 @@ impl MachineStream {
         if self.is_claude_codes_own() && routing::claude::sends_checks() == Some(false) {
             lines.push(format!(
                 "Claude Code can send the checks it types there by itself, without a permission question. Tell the user: they turn it on with `{}` in a terminal.",
-                routing::cli::turn_on_command()
+                routing::cli::turn_on_command(routing::cli::Typing::ClaudeCode)
             ));
         }
         let next = if ready {

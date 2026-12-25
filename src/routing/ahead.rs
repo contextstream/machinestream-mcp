@@ -7,16 +7,17 @@
 //! was typed.
 //!
 //! This is only right for a check that would have found the same files, and that the line
-//! comes to: [`Lead`](super::line::Lead) says so.
+//! comes to: [`Lead`](super::line::Lead) says so of what stands before it, and [`steps_of`]
+//! of the checks that do.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use mcp_client::command_hints;
 
-use super::cli::{new_key, Slip};
+use super::cli::{new_key_of_a_hook, Slip};
 use super::line::{self, Check, Lead};
-use super::{Machine, Route, Stays};
+use super::{purpose, Machine, Route, Stays};
 
 /// Variables for a check, by name.
 pub type Variables = Vec<(String, String)>;
@@ -57,35 +58,75 @@ impl Machine {
     /// The checks of `line` that can run before it does. Those that are better run here are
     /// among them, for what follows them.
     pub fn ahead(&self, line: &str, cwd: &Path) -> Result<Vec<Step>, Stays> {
-        let routed = self.routed(line, cwd, &|_| false)?;
-        let mut steps = Vec::new();
-        for (check, route) in routed {
-            let Lead::Clear { set, after_a_pass } = check.lead.clone() else {
-                break;
-            };
-            // The folder has to be there, or the line does not go to it.
-            let Some(folder) = check.folder.clone().filter(|folder| folder.is_dir()) else {
-                break;
-            };
-            steps.push(Step {
-                check,
-                folder,
-                set,
-                after_a_pass,
-                route,
-            });
-        }
+        let steps = steps_of(self.routed(line, cwd, &|_| false)?);
         if steps.iter().any(|step| step.route.goes()) {
             Ok(steps)
         } else {
-            Err(Stays::NoCheck)
+            Err(Stays::InFront)
         }
     }
+}
+
+/// The checks of a line, from the first one on, that can run before it does.
+pub(super) fn steps_of(routed: Vec<(Check, Route)>) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    for (check, route) in routed {
+        let Lead::Clear {
+            set,
+            after_a_pass,
+            behind,
+        } = check.lead.clone()
+        else {
+            break;
+        };
+        // One before it that is not among them runs in its place, whatever it does.
+        if behind != steps.last().map(|step| step.check.span.start) {
+            break;
+        }
+        // The folder has to be there, or the line does not go to it.
+        let Some(folder) = check.folder.clone().filter(|folder| folder.is_dir()) else {
+            break;
+        };
+        // One that stays runs in its place as well. What it makes of the files (`eslint --fix`,
+        // `tsc`), the next one is to find.
+        let changes_files = !route.goes() && {
+            let (command, folder) = (&check.command, Some(folder.as_path()));
+            purpose::of(command, folder).is_some()
+                || purpose::makes_files(command, folder)
+                || purpose::builds(command)
+        };
+        steps.push(Step {
+            check,
+            folder,
+            set,
+            after_a_pass,
+            route,
+        });
+        if changes_files {
+            break;
+        }
+    }
+    steps
 }
 
 /// Run what goes of `steps`, one after another as the line would, and make the line that shows
 /// it, through `program` (a word of the shell).
 pub fn run(line: &str, steps: Vec<Step>, program: &str, shell: &Shell) -> Ran {
+    run_with(line, steps, program, &mut |step, key| {
+        run_one(step, key, shell)
+    })
+}
+
+/// Runs a check and keeps its result under a key. How it ended, or why it did not run.
+type RunOne<'a> = dyn FnMut(&Step, &str) -> Result<i32, Option<String>> + 'a;
+
+/// [`run`], with `run_one` to run each check.
+pub(super) fn run_with(
+    line: &str,
+    steps: Vec<Step>,
+    program: &str,
+    run_one: &mut RunOne<'_>,
+) -> Ran {
     let mut ran: Vec<(Check, String)> = Vec::new();
     let mut sent_back = None;
     // Whether the last one passed, when that is known.
@@ -99,8 +140,8 @@ pub fn run(line: &str, steps: Vec<Step>, program: &str, shell: &Shell) -> Ran {
             passed = None;
             continue;
         }
-        let key = new_key();
-        match run_one(&step, &key, shell) {
+        let key = new_key_of_a_hook();
+        match run_one(&step, &key) {
             Ok(status) => {
                 passed = Some(status == 0);
                 ran.push((step.check, key));

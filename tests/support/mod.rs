@@ -5,6 +5,8 @@
 //! (answered by the API). What `check` does is chosen by its command:
 //!
 //! - `fixture echo <text>`: prints the text, exits 0. An exact repeat on the same tree is a cache hit.
+//! - `fixture bare <text>`: prints the text without an end of the line, exits 0.
+//! - `fixture long <lines>`: prints that many lines of a hundred characters, exits 0.
 //! - `fixture slow <ms> <label>`: prints `<label> tick N` every 50 ms for that long, exits 0.
 //! - `fixture fail`: prints a compiler-style error and exits 101, with one extracted failure.
 //! - `fixture build`: a build that passes; its files stay with the service.
@@ -634,6 +636,15 @@ where
                     json!({"ran": true, "exit": 0, "seconds": 0.01, "ran_seconds": 0.4, "cache": "hit"}),
                 )
             };
+            send_frame(&mut sink, b'J', &frame).await;
+        }
+        Some(kind @ ("bare" | "long")) => {
+            let text = match kind {
+                "bare" => words[2..].join(" "),
+                _ => format!("{}\n", "x".repeat(99)).repeat(words[2].parse().unwrap()),
+            };
+            send_frame(&mut sink, b'O', text.as_bytes()).await;
+            let frame = result(json!({"ran": true, "exit": 0, "cache": "miss"}));
             send_frame(&mut sink, b'J', &frame).await;
         }
         Some("slow") => {

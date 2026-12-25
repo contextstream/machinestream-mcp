@@ -157,6 +157,8 @@ pub enum Why {
     Secret,
     /// The rest of its line would take a check that did not run for one that failed.
     Unheard,
+    /// It would run before its line does, and what stands before it may matter to it.
+    NotAhead,
     Formatter,
     BuiltHere,
     /// Something else on its line may want the files it makes.
@@ -223,6 +225,9 @@ impl Route {
             Why::Secret => "something on it looks like a secret, and that is not sent".into(),
             Why::Unheard => {
                 "the rest of the line goes by its result, and could not tell a check that failed from one that did not run".into()
+            }
+            Why::NotAhead => {
+                "in Codex a check runs before its line does, and what stands before this one may matter to it, or keep the line from coming to it".into()
             }
             Why::Formatter => "a formatter takes a moment and is about the files here".into(),
             Why::BuiltHere => {
@@ -339,10 +344,15 @@ pub enum Stays {
     Rule,
     /// A settings file that may hold rules cannot be read.
     Unreadable(PathBuf),
-    /// Another hook changes commands too, and would lose its change of the rest of the line.
+    /// Another hook changes commands too, and one of the two changes would be lost.
     AnotherHook(String),
     /// Commands run in a sandbox without a network.
     Sandboxed,
+    /// A check would run before the line does, and something in front of it may matter to it, or
+    /// keep the line from coming to it.
+    InFront,
+    /// The repository's own git settings have git start a program, or read another file.
+    GitSettings,
     Paused(String),
     /// Every check on it is better run here.
     BetterHere(Vec<(String, Route)>),

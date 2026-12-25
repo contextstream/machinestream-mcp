@@ -42,6 +42,7 @@ src/
     say.rs         what it says, as text and as structured content
   routing.rs     checks typed in a shell that go to the service by themselves: where each one runs, and why
     line.rs        reading a shell line for its checks, and replacing them in it
+    line/before.rs what may stand in front of a check that runs before its line does
     ahead.rs       a check that runs before its line does, for a client with a sandbox
     codex.rs       Codex: its hook, and what that may do outside the sandbox
     settings.rs    our entries in the settings file of a client
@@ -115,12 +116,13 @@ Claude Code calls a hook before it runs a shell line. `machinestream-mcp hook cl
 Codex runs commands in a sandbox without a network, so `check` on the line would not get anywhere. Its hooks run outside, may take as long as they want, and may change the command. So `hook codex` runs the check itself, and the line it answers with holds `machinestream-mcp check --status <key> '<command>'` in its place, which prints the kept output, says how it went, and ends with the check's own status. When the service does not run the check, the hook changes nothing.
 
 - **The outcome is known before the line is made.** So none of the care for a check that did not run is needed here: `npm test || git checkout .` is as good as any other line, and so is a `grep -c`.
-- **A check may run before its line only when that makes no difference.** `Lead` in `line.rs` says so: everything in front of it only says something, looks at something, goes to a folder or exports a variable that a check is sent with, and the line comes to the check whatever that says. Several checks go one after another, and one behind an `&&` only when the one before it passed.
+- **A check may run before its line only when that makes no difference.** `line/before.rs` judges what stands in front of it. Any command may do anything, so it knows the few that change nothing, and of those the ones that are sure to pass: `cd` to a folder that is there, `echo`, `git status`, `cat` of a file that is there, an `export` that a check is sent with. One that may say no (`grep`, `test`) is all right where its status decides nothing: in front of a `;`, or of a `|`. Several checks go one after another, and one behind an `&&` only when the one before it passed. Behind a check that stays on the line and changes files (`eslint --fix`) nothing goes.
+- **What was sent is shown.** It is paid for by then. So a line is never changed by two hooks, and the result waits in a folder that no variable moves, because the hook and the shell need not have the same ones. When all of it cannot be kept, the line stays as typed.
 - **A child runs it.** An interrupt ends a hook without a word. The child is in a process group of its own and watches its input, which the hook holds open, so it notices, and stops the run at the service.
 - **It gets the variables that Codex gives its commands.** A hook has those Codex itself was started with, and a command those of the person's shell, of which Codex keeps a snapshot for each session. The `PATH` decides which version a tool is, so it comes from there.
 - **The text of the hook does not change.** Codex keeps a digest of it with the person's approval, and the place of the hook in its list. So ours is added at the end, and leaves an empty group behind when others have come after it.
 
-A fourth random test runs lines so and compares them with the same lines as typed.
+A fourth random test runs lines so and compares them with the same lines as typed. It also holds that every result that was made is asked for.
 
 ## Decisions
 
@@ -128,7 +130,7 @@ A fourth random test runs lines so and compares them with the same lines as type
 
 **The server does not run commands locally unless asked.** The agent that called the tool has its own permission model for running commands; quietly running them inside an MCP server would go around it. `MACHINESTREAM_LOCAL_FALLBACK=1` opts in. It is never honoured over HTTP, where the caller is not the machine's owner.
 
-**The machine gets ready before somebody waits for it.** The first check of a session would wait for the machine to wake, the checkout to arrive and its packages to be installed. The service does that when it is asked to, for nothing, and it is sent what a check is sent. So `ready.rs` asks only for a checkout whose checks went there in the last week, where a check may still go, and once at most after each of them: when a client starts this server, and when Claude Code types a command after a break. A session in which no check is typed wakes the machine once.
+**The machine gets ready before somebody waits for it.** The first check of a session would wait for the machine to wake, the checkout to arrive and its packages to be installed. The service does that when it is asked to, for nothing, and it is sent what a check is sent. So `ready.rs` asks only for a checkout whose checks went there in the last week, where a check may still go, and once at most after each of them: when a client starts this server, and when Claude Code or Codex types a command after a break. A session in which no check is typed wakes the machine once.
 
 **Setup ends with the person's own project.** `first_check.rs` finds a check the project has, a quick one that only looks and that the service takes, and `setup` offers to run it. That says more than a line that everything is ready, and leaves the machine ready for the first agent.
 

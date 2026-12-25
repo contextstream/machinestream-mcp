@@ -413,7 +413,7 @@ impl Status {
                     Reader::Agent => "The user can",
                     Reader::Person => "You can",
                 },
-                routing::cli::turn_on_command()
+                routing::cli::turn_on_command(routing::cli::Typing::ClaudeCode)
             )),
             None => {}
         }
