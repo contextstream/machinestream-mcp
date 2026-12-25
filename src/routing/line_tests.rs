@@ -215,7 +215,6 @@ fn what_only_finds_programs_changes_nothing_for_a_check() {
         "source ~/.nvm/nvm.sh",
         ". $NVM_DIR/nvm.sh",
         "source .venv/bin/activate",
-        "source ~/.zshrc",
         "eval \"$(fnm env)\"",
         "eval \"$(fnm env --use-on-cd --shell bash)\"",
         "eval \"$(/opt/homebrew/bin/brew shellenv)\"",
@@ -245,6 +244,8 @@ fn a_line_that_counts_on_this_shell_or_this_machine_stays_as_typed() {
         "fixture pass > out.txt",
         "fixture pass 2> errors.txt",
         "fixture pass 2>/dev/null | tee out.txt",
+        "fixture pass 2>&1 >&2",
+        "fixture pass 2>&1 > out.txt",
         "fixture pass | sort > out.txt",
         "fixture --reporter=json 2>&1 | tee out.json",
         "fixture --reporter=json 2>/dev/null | head -5",
@@ -253,6 +254,8 @@ fn a_line_that_counts_on_this_shell_or_this_machine_stays_as_typed() {
         // What came before it is known to this shell alone.
         "export TOKEN=x && fixture pass",
         "source .env && fixture pass",
+        "source ~/.bashrc && fixture pass",
+        ". ~/.profile; fixture pass",
         ". ./env.sh; fixture pass",
         "set -a; X=1; fixture pass",
         "docker compose up -d && fixture pass",
@@ -512,6 +515,11 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         // And so may be what a file does not hold.
         "fixture a > out.log 2>&1; grep -q error out.log || echo clean",
         "fixture a &> out.log; [ -s out.log ] && cat out.log || echo clean",
+        "fixture a > ./out.log 2>&1; grep -q error out.log || echo clean",
+        "fixture a > \"out.log\" 2>&1; cat ./out.log | grep error || echo clean",
+        "fixture a > out.log 2>&1; [ \"$(grep -c error out.log)\" = 0 ] && echo clean",
+        "fixture a > out.log 2>&1; n=$(grep -c error out.log); [ $n = 0 ] && echo clean",
+        "fixture a > out.log 2>&1; wc -l < out.log && echo few",
         "fixture a 2>&1 | tee out.log; if grep -q error out.log; then echo bad; else echo ok; fi",
         // Taken for one that has nothing to say.
         "{ fixture a; } 2>&1 | grep error",
@@ -593,6 +601,27 @@ fn a_pipe_or_a_file_gets_the_output_alone() {
             "fixture a 2>&1 | tee out && fixture b &>/dev/null",
             "<fixture a 2>&1> | tee out && <fixture b 2>&1> >/dev/null",
         ),
+        // With nothing left over of what stood between.
+        (
+            "fixture a \\\n    2>&1 | wc -l; ls",
+            "<fixture a 2>&1> | wc -l; ls",
+        ),
+        (
+            "fixture a \\\n  > out \\\n  2>&1; tail -3 out",
+            "<fixture a 2>&1>   > out; tail -3 out",
+        ),
+        (
+            "fixture a\t2>/dev/null\\\n| wc -l",
+            "<fixture a 2>/dev/null>| wc -l",
+        ),
+        (
+            "fixture a \\\n \\\n &> out; ls",
+            "<fixture a 2>&1>   > out; ls",
+        ),
+        ("fixture a \\\n  && ls", "<fixture a>   && ls"),
+        ("fixture a>out 2>&1;ls", "<fixture a 2>&1>>out;ls"),
+        ("fixture a 2>&1|wc -l", "<fixture a 2>&1>|wc -l"),
+        ("fixture a >&2", "<fixture a> >&2"),
         // One that takes its `tail` along takes all of it.
         (
             "ls; fixture a 2>&1 | tail -3",
@@ -737,6 +766,8 @@ mod random {
         "X=1 fixture show",
         "fixture  pass   'two words'",
         "fixture \\\n  fail",
+        "fixture pass\\\n  --all",
+        "fixture pa\\\nss",
         "timeout 5 fixture pass",
         "fixture build",
     ];
@@ -787,6 +818,13 @@ mod random {
         " |& cat -n",
         " | wc -c",
         " > data.json 2>&1",
+        " \\\n  2>&1 | grep -v two",
+        " \\\n  > out.txt \\\n  2>&1",
+        "\\\n&> out.txt",
+        "\\\n  2>&1\\\n| sort",
+        " 2>/dev/null \\\n >/dev/null",
+        " \\\n |& \\\n sort",
+        " >&2",
     ];
     /// Ends that show it when errors come with the output: left out where the stand-in sends
     /// both as one, which is all right for the filters and is tested above.

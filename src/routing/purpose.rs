@@ -397,12 +397,6 @@ pub fn finds_programs(words: &[&str]) -> bool {
         "/asdf.sh",
         "/bin/activate",
         "/sdkman-init.sh",
-        "~/.bashrc",
-        "~/.bash_profile",
-        "~/.profile",
-        "~/.zprofile",
-        "~/.zshenv",
-        "~/.zshrc",
     ];
     // Each with the word that makes it print such a script.
     const PRINTS_ONE: &[(&str, &str)] = &[
@@ -419,9 +413,7 @@ pub fn finds_programs(words: &[&str]) -> bool {
     ];
     match words {
         ["source" | ".", script] => {
-            let script = unquoted(script)
-                .replace("$HOME", "~")
-                .replace("${HOME}", "~");
+            let script = unquoted(script);
             SCRIPTS.iter().any(|known| script.ends_with(known))
         }
         ["eval", given] => {
@@ -458,9 +450,9 @@ pub fn installs(words: &[&str]) -> bool {
 /// Whether a command looks at what is there and changes nothing.
 pub fn only_looks(words: &[&str]) -> bool {
     const LOOKS: &[&str] = &[
-        "basename", "cat", "clear", "date", "df", "diff", "dirname", "du", "file", "hostname",
-        "id", "jq", "ls", "nproc", "printenv", "ps", "pwd", "readlink", "realpath", "seq", "sleep",
-        "stat", "tree", "type", "uname", "uptime", "which", "whoami",
+        "basename", "cat", "clear", "date", "df", "diff", "dirname", "du", "file", "id", "jq",
+        "ls", "nproc", "printenv", "ps", "pwd", "readlink", "realpath", "seq", "sleep", "stat",
+        "type", "uname", "uptime", "which", "whoami",
     ];
     const IN_GIT: &[&str] = &[
         "blame",

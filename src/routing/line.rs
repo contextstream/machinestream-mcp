@@ -22,10 +22,11 @@ const MOST_IN_A_ROW: usize = 12;
 pub struct Check {
     /// Where it stands in the line.
     pub span: Range<usize>,
-    /// What the line says behind it about its errors (`2>&1`, `2>/dev/null`, the `&` of `&>`
-    /// and of `|&`). It is taken out: what the check says of itself then goes past a pipe or a
-    /// file, and those get the output alone, in which the service sends the errors as well.
-    pub errors: Vec<Range<usize>>,
+    /// What is taken out behind it. First what the line says about its errors (`2>&1`,
+    /// `2>/dev/null`, the `&` of `&>` and of `|&`): what the check says of itself then goes
+    /// past a pipe or a file, and those get the output alone, in which the service sends the
+    /// errors as well. And the ends of lines that go on, which a client may ask about.
+    pub taken_out: Vec<Range<usize>>,
     /// It as it was typed, for this shell to run, with what the line says about its errors.
     pub typed: String,
     /// The command to hand over.
@@ -146,7 +147,7 @@ impl Reader {
                 .enumerate()
                 .map(|(index, (piece, folder, own_state))| Check {
                     span: piece.span.clone(),
-                    errors: piece.errors.clone(),
+                    taken_out: piece.taken_out.clone(),
                     typed: piece.typed.clone(),
                     command: piece.command.clone(),
                     folder: folder.clone(),
@@ -173,7 +174,7 @@ struct Piece {
     first: usize,
     last: usize,
     span: Range<usize>,
-    errors: Vec<Range<usize>>,
+    taken_out: Vec<Range<usize>>,
     typed: String,
     command: String,
     /// Nothing of a pipe is left behind it.
@@ -225,7 +226,7 @@ impl Reader {
                 return Some(Piece {
                     first,
                     last,
-                    errors: Vec::new(),
+                    taken_out: joints(line, span.end),
                     typed: line[span.clone()].to_string(),
                     span,
                     command,
@@ -242,13 +243,13 @@ impl Reader {
             && pipeline.output_can_be_one(line);
         taken.then(|| {
             let span = command.words_span();
-            let (errors, again) = pipeline.errors_apart(line);
+            let (taken_out, again) = pipeline.errors_apart(line);
             Piece {
                 first,
                 last: first,
                 typed: format!("{}{again}", &line[span.clone()]),
                 span,
-                errors,
+                taken_out,
                 command: text,
                 whole: false,
             }
@@ -350,16 +351,22 @@ impl Reader {
         if !self.pipelines[piece.first].writes_a_file(line) {
             return false;
         }
-        let written = self.files_written(line);
-        let asks = |one: &Pipeline| {
-            let command = &one.commands[0];
+        // By their plain names, however they are written elsewhere (`./out.txt`, `"out.txt"`).
+        let plain = |file: &str| {
+            let file = file.trim_matches(['"', '\'']);
+            file.strip_prefix("./").unwrap_or(file).to_string()
+        };
+        let written: Vec<String> = self.files_written(line).into_iter().map(plain).collect();
+        let names_one = |text: &str| written.iter().any(|file| text.contains(file.as_str()));
+        let looks = |command: &Command| {
             let name = command.name(line);
-            let looks = matches!(name, "test" | "[" | "[[")
-                || (is_filter(name) && !only_shows(command, line));
-            let words = command.words_of(line);
-            (one.asked || one.then != Then::Next)
-                && looks
-                && words.iter().any(|word| written.contains(word))
+            matches!(name, "test" | "[" | "[[") || (is_filter(name) && !only_shows(command, line))
+        };
+        let asks = |one: &Pipeline| {
+            let decides = one.asked || one.then != Then::Next;
+            let answers = |command: &Command| runs_another(command, line);
+            names_one(&line[one.start..one.end])
+                && ((decides && one.commands.iter().any(looks)) || one.commands.iter().any(answers))
         };
         self.pipelines[piece.last + 1..].iter().any(asks)
     }
@@ -602,7 +609,7 @@ pub fn replaced(line: &str, checks: &[Check], hand_over: &dyn Fn(&Check) -> Stri
         out.push_str(&line[at..check.span.start]);
         out.push_str(&hand_over(check));
         at = check.span.end;
-        for part in &check.errors {
+        for part in &check.taken_out {
             out.push_str(&line[at..part.start]);
             at = part.end;
         }
@@ -654,6 +661,22 @@ fn only_looks(command: &Command, line: &str) -> bool {
     purpose::only_looks(&command.plain_words(line))
         && !runs_another(command, line)
         && !command.writes_a_file(line)
+}
+
+/// The ends of lines that go on (a backslash and a newline) from `at` to the next word or sign.
+fn joints(line: &str, mut at: usize) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    loop {
+        let rest = &line[at..];
+        if rest.starts_with("\\\n") {
+            found.push(at..at + 2);
+            at += 2;
+        } else if rest.starts_with([' ', '\t']) {
+            at += 1;
+        } else {
+            return found;
+        }
+    }
 }
 
 /// Where `sign` stands in this part of the line.
@@ -948,7 +971,8 @@ impl Command {
                     err = out.clone();
                 }
                 Redirect::Copy { fd: 2, from: 1 } => err = out.clone(),
-                Redirect::Copy { fd: 1, from: 2 } => out = err.clone(),
+                // Behind a `2>&1` it would mean something else without that.
+                Redirect::Copy { fd: 1, from: 2 } if err == Goes::Err => out = Goes::Err,
                 Redirect::In { nothing: true } => {}
                 _ => return None,
             }
@@ -1000,28 +1024,33 @@ impl Pipeline {
     }
 
     /// What the line says about the errors of its first command, once they go where its output
-    /// goes, or nowhere: the parts to take out, and the same to be said right behind the
-    /// command itself.
+    /// goes, or nowhere: the parts to take out ([`Check::taken_out`]), and the same to be said
+    /// right behind the command itself.
     fn errors_apart(&self, line: &str) -> (Vec<Range<usize>>, String) {
         let first = &self.commands[0];
         let mut parts = Vec::new();
         let mut again = String::new();
+        // Where the word, or the redirection, before it ends: between them stand blanks, and
+        // ends of lines that go on (a backslash and a newline).
+        let mut before = first.words_span().end;
         for (span, redirect) in &first.redirects {
+            let from = std::mem::replace(&mut before, span.end);
             match redirect {
                 Redirect::Copy { fd: 2, .. } | Redirect::Out { fd: 2, .. } => {
-                    let blanks = line[..span.start].len() - line[..span.start].trim_end().len();
-                    parts.push(span.start - blanks..span.end);
+                    parts.push(from..span.end);
                     again.push(' ');
                     again.push_str(&line[span.clone()]);
                 }
                 // `&>file` and `>&file` without their `&`.
                 Redirect::Both { .. } => {
+                    parts.extend(joints(line, from));
                     parts.extend(only_sign(line, span.clone(), "&"));
                     again.push_str(" 2>&1");
                 }
-                _ => {}
+                _ => parts.extend(joints(line, from)),
             }
         }
+        parts.extend(joints(line, before));
         if let (true, Some(end), Some(next)) = (self.errors_too, first.end(), self.commands.get(1))
         {
             let next = next.start().unwrap_or(self.end);
@@ -1691,6 +1720,16 @@ impl<'a> Scanner<'a> {
                 b'\'' => self.skip_single()?,
                 b'"' => self.skip_double()?,
                 b'`' => self.skip_backticks()?,
+                // The shell joins the two lines. So the word goes on there, or it has ended.
+                b'\\' if self.peek(1) == Some(b'\n') => {
+                    let joined = &self.bytes[self.at..];
+                    let ends = joined.chunks(2).take_while(|two| two == b"\\\n").count() * 2;
+                    let ended = |byte: &u8| b" \t\r\n;|&()<>".contains(byte);
+                    if joined.get(ends).is_none_or(ended) {
+                        break;
+                    }
+                    self.at += ends;
+                }
                 b'\\' => {
                     // The next character, which may take more than one byte.
                     let next = self.line[self.at + 1..].chars().next()?;
