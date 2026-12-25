@@ -5,6 +5,7 @@
 - Claude Code can send the checks it types to MachineStream by itself, on macOS and Linux. Setup asks for it, and `machinestream-mcp routing on` turns it on. Then `npm test` in Claude Code's shell runs remotely, with its pipes, its exit status and the rest of its line as they were, and without a permission question, because nothing of it can run on your machine. What changes files, watches them or needs your machine stays there, and so does a check that is quicker there.
 - `machinestream-mcp routing why '<command>'` says where a command would run, and why. `MACHINESTREAM=off` in front of a command keeps it on your machine.
 - `machinestream-mcp check '<command>'` runs a command remotely or not at all.
+- A check answered from the cache comes back in about 0.7 seconds instead of 1.2: a check like one of the last minutes goes straight to the service.
 - `machinestream-mcp run` and `check` stop the remote run when they are asked to end, also by a time limit or a terminal that closes, and not only by Ctrl-C.
 - A TypeScript check whose config includes generated files that git ignores (`.next/types`, for example) takes them with it, so its answer is the one your machine gives.
 - Last green sees that `npm test` and `npm test 2>&1 | tail -20` are the same check.

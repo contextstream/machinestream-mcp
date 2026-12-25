@@ -60,9 +60,26 @@ pub struct FakeState {
     pub unknown: Mutex<Vec<String>>,
     /// Bodies of settings changes.
     pub settings_changes: Mutex<Vec<Value>>,
+    /// Whether the API vouches for sessions, and what a session does with a call.
+    pub sessions: Mutex<Sessions>,
+    /// Bodies of requests for such a word.
+    pub grants: Mutex<Vec<Value>>,
+    /// Sessions that were opened, and calls that came on them.
+    pub sessions_opened: AtomicU64,
+    pub session_calls: AtomicU64,
     seen: Mutex<HashSet<(String, String)>>,
     tokens: Mutex<HashMap<String, String>>,
     counter: AtomicU64,
+}
+
+/// What becomes of a call that goes straight to the service, on a session the API vouched for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sessions {
+    /// The API vouches for none.
+    Off,
+    On,
+    /// The API does, and the service does not take it.
+    Refused,
 }
 
 pub struct Fake {
@@ -301,6 +318,30 @@ async fn call_tool(
     }
 }
 
+/// The API's word for a session: every call of a workspace may go on it for some minutes.
+async fn grant(
+    State(state): State<Arc<FakeState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Answer {
+    if account_of(&headers).is_none() {
+        return unauthorized();
+    }
+    state.grants.lock().unwrap().push(body);
+    if *state.sessions.lock().unwrap() == Sessions::Off {
+        return refused(StatusCode::FORBIDDEN, "FORBIDDEN", "No sessions here");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    ok(json!({
+        "grant": "mcg1.fixture.session",
+        "url": format!("ws://127.0.0.1:{}/session", state.stream_port),
+        "exp": now + 300
+    }))
+}
+
 async fn me(headers: HeaderMap) -> Answer {
     match account_of(&headers) {
         Some(email) => ok(json!({
@@ -360,17 +401,20 @@ where
         .is_ok()
 }
 
-/// Answer one stream: read the hello and the pack, then play the command's fixture.
+/// Answer one socket: a call's own, or a session that calls share.
 #[allow(clippy::result_large_err)] // the handshake callback's type is the library's
 async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
     let mut token = None;
+    let mut session = false;
     let callback =
         |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
          response: tokio_tungstenite::tungstenite::handshake::server::Response| {
-            token = request
+            let authorization = request
                 .headers()
                 .get("authorization")
-                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.to_str().ok());
+            session = authorization == Some("Grant mcg1.fixture.session");
+            token = authorization
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .map(str::to_string);
             Ok(response)
@@ -378,6 +422,9 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
     let Ok(socket) = tokio_tungstenite::accept_hdr_async(tcp, callback).await else {
         return;
     };
+    if session {
+        return serve_session(state, socket).await;
+    }
     let (mut sink, mut stream) = socket.split();
     let known = token
         .as_ref()
@@ -386,12 +433,91 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
         let _ = sink.close().await;
         return;
     }
+    if play(state, sink, &mut stream).await {
+        // The client closes once it has the result.
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+    }
+}
+
+/// A socket that many calls share: a record is a kind, the call's number, a length and bytes.
+async fn serve_session(
+    state: Arc<FakeState>,
+    socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) {
+    const OPEN: u8 = 1;
+    const DATA: u8 = 2;
+    const CANCEL: u8 = 3;
+    const END: u8 = 4;
+    let record = |kind: u8, call: u32, bytes: &[u8]| {
+        let mut record = vec![kind];
+        record.extend(call.to_be_bytes());
+        record.extend((bytes.len() as u32).to_be_bytes());
+        record.extend(bytes);
+        Message::binary(record)
+    };
+    state.sessions_opened.fetch_add(1, Ordering::SeqCst);
+    let (sink, mut stream) = socket.split();
+    let sink = Arc::new(tokio::sync::Mutex::new(sink));
+    let mut calls = HashMap::new();
+    while let Some(Ok(message)) = stream.next().await {
+        let Message::Binary(bytes) = message else {
+            continue;
+        };
+        let call = u32::from_be_bytes(bytes[1..5].try_into().unwrap());
+        let payload = Message::binary(bytes[9..].to_vec());
+        match bytes[0] {
+            OPEN if *state.sessions.lock().unwrap() == Sessions::Refused => {
+                let refusal = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: 1008.into(),
+                    reason: "no".into(),
+                };
+                let _ = sink.lock().await.send(Message::Close(Some(refusal))).await;
+                return;
+            }
+            OPEN => {
+                state.session_calls.fetch_add(1, Ordering::SeqCst);
+                let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+                let _ = sender.unbounded_send(Ok::<_, ()>(payload));
+                calls.insert(call, sender);
+                let (state, shared) = (state.clone(), sink.clone());
+                tokio::spawn(async move {
+                    let own = Box::pin(futures::sink::unfold((), |(), message: Message| {
+                        let shared = shared.clone();
+                        async move {
+                            let record = record(DATA, call, &message.into_data());
+                            shared.lock().await.send(record).await
+                        }
+                    }));
+                    play(state, own, &mut receiver).await;
+                    let _ = shared.lock().await.send(record(END, call, &[])).await;
+                });
+            }
+            DATA => {
+                if let Some(sender) = calls.get(&call) {
+                    let _ = sender.unbounded_send(Ok(payload));
+                }
+            }
+            CANCEL => {
+                calls.remove(&call);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read the hello and the pack of one call, then play its command's fixture. Whether it came
+/// to an end: else the connection is to be dropped at once, without a closing handshake.
+async fn play<S, R, E>(state: Arc<FakeState>, mut sink: S, stream: &mut R) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+    R: futures::Stream<Item = Result<Message, E>> + Unpin,
+{
     let mut buffer = FrameBuffer::default();
     let mut hello: Option<Value> = None;
     let mut packed = false;
     while !(hello.is_some() && packed) {
         let Some(Ok(message)) = stream.next().await else {
-            return;
+            return false;
         };
         if let Message::Binary(bytes) = message {
             buffer.push(&bytes);
@@ -429,7 +555,7 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
         let frame = result(json!({"ran": false, "exit": 75,
             "reason": "the fixture service declines this command, so it runs in the session"}));
         send_frame(&mut sink, b'J', &frame).await;
-        return;
+        return true;
     }
     match words.get(1).copied() {
         Some("rejoin") => {
@@ -439,12 +565,12 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
                 send_frame(&mut sink, b'J', kept).await;
                 send_frame(&mut sink, b'O', first).await;
                 // Drop the socket before the result, without a closing handshake.
-                return;
+                return false;
             }
             let have = encode_frame(b'J', kept).len() + encode_frame(b'O', first).len();
             let first_hello = state.hellos.lock().unwrap()[0].clone();
             if hello["have"] != have || hello["run_key"] != first_hello["run_key"] {
-                return;
+                return false;
             }
             let joined = json!({"type": "info", "joined": true, "have": have});
             send_frame(&mut sink, b'J', &serde_json::to_vec(&joined).unwrap()).await;
@@ -489,7 +615,7 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
                 };
                 if !sent || gone {
                     state.abandoned.lock().unwrap().push(command.clone());
-                    return;
+                    return false;
                 }
             }
             let seconds = started.elapsed().as_secs_f64();
@@ -547,7 +673,7 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
             let _ = sink.flush().await;
             tokio::time::sleep(Duration::from_millis(50)).await;
             // Dropped without a closing handshake.
-            return;
+            return false;
         }
         _ => {
             let frame = result(json!({"ran": false, "exit": 75,
@@ -555,8 +681,7 @@ async fn serve_stream(state: Arc<FakeState>, tcp: tokio::net::TcpStream) {
             send_frame(&mut sink, b'J', &frame).await;
         }
     }
-    // The client closes once it has the result.
-    let _ = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+    true
 }
 
 impl Fake {
@@ -573,6 +698,10 @@ impl Fake {
             abandoned: Mutex::default(),
             unknown: Mutex::default(),
             settings_changes: Mutex::default(),
+            sessions: Mutex::new(Sessions::Off),
+            grants: Mutex::default(),
+            sessions_opened: AtomicU64::new(0),
+            session_calls: AtomicU64::new(0),
             seen: Mutex::default(),
             tokens: Mutex::default(),
             counter: AtomicU64::new(1),
@@ -596,6 +725,7 @@ impl Fake {
                 get(get_more).put(put_more),
             )
             .route("/api/v1/mcp/hosted-tools/{name}/call", post(call_tool))
+            .route("/api/v1/mcp/hosted-tools/grant", post(grant))
             .route("/api/v1/auth/me", get(me))
             .route("/api/v1/auth/api-keys", post(create_key))
             .route("/api/v1/auth/device/start", post(device_start))
@@ -620,6 +750,16 @@ impl Fake {
 
     pub fn calls(&self) -> Vec<Value> {
         self.state.calls.lock().unwrap().clone()
+    }
+
+    /// From now on calls may go straight to the service, or not.
+    pub fn sessions(&self, sessions: Sessions) {
+        *self.state.sessions.lock().unwrap() = sessions;
+    }
+
+    /// How many calls did.
+    pub fn session_calls(&self) -> u64 {
+        self.state.session_calls.load(Ordering::SeqCst)
     }
 }
 

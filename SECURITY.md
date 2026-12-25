@@ -8,7 +8,7 @@ We will acknowledge the report, confirm its scope, coordinate a fix and its disc
 
 ## What this server handles
 
-- **Your API key.** Read from `MACHINESTREAM_API_KEY` (or `CONTEXTSTREAM_API_KEY`), from the saved login, or from a request's `Authorization` header over HTTP. It is sent to the API only. It is never printed or logged: logs and messages carry a 12-character fingerprint (a digest) instead. The stream a check runs on receives a token for that one call, not the key.
+- **Your API key.** Read from `MACHINESTREAM_API_KEY` (or `CONTEXTSTREAM_API_KEY`), from the saved login, or from a request's `Authorization` header over HTTP. It is sent to the API only. It is never printed or logged: logs and messages carry a 12-character fingerprint (a digest) instead. The stream a check runs on receives a token for that one call, not the key, or one that is good for the checks of one repository for five minutes. The second kind is kept in `~/.contextstream/session-grants`, in a folder only you can read, and never for an account that came over HTTP.
 - **The saved login** (`~/.contextstream/credentials.json`) is written with owner-only permissions, through a temporary file, and never through a symlink.
 - **Your checkout.** A check sends a snapshot of it. What is sent, what is withheld and the switches that turn it off are in the README under "What leaves your machine"; `machinestream-mcp doctor --explain-upload` shows it for the current folder without sending anything.
 - **Saved output.** Each run's output is kept in `~/.cache/machinestream/runs` with owner-only permissions. Over HTTP each account's runs are kept in a folder of their own.

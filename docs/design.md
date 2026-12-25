@@ -70,7 +70,7 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 
 1. Find the catalog's tool for running a command. If there is none (signed out, remote checks off, the API unreachable), the answer is "not run remotely" with the reason and the next step.
 2. Begin a snapshot of the checkout. Who the repository is comes back at once; the rest is taken while the API is asked.
-3. Ask the API for each call, with the command, the folder, and the options the tool's own schema names. The API answers with a stream for that one call, or refuses (out of credits, a command it does not take).
+3. Ask the API for each call, with the command, the folder, and the options the tool's own schema names. The API answers with a stream for that one call, or refuses (out of credits, a command it does not take). A call like one it described in the last quarter of an hour skips the question when the API has vouched for a session (the engine's session grant, good for five minutes): it goes straight to the service, which saves about 0.4 seconds. If the session does not take it, nothing ran, and the call is made the ordinary way.
 4. Finish the snapshot. There is one per tool call, however many commands it carries.
 5. Drive each stream: send the snapshot's description and the changed files, answer the service's requests for files it lacks, and take output as it prints. Output goes to the run's log file and, when the client asked for progress, to progress notifications.
 6. Read the result. A run the service stands by is a verdict whatever its exit status. Anything else (a decline, a failure the service reports as its own, a stream that ended early) is "not run remotely" with the reason.

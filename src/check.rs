@@ -17,10 +17,11 @@ use futures::future::join_all;
 use mcp_client::checkout_snapshot::CheckoutSnapshot;
 use mcp_client::command_hints;
 use mcp_client::frames::{self, Delivery, Event};
+use mcp_client::grant_session::{self, Sessions};
 use mcp_tools::domains::hosted_tools::{
-    begin_snapshot, call_api, call_id_of, drive_run, enrich_frame_diagnostics,
-    format_diagnostic_report, repo_key_of, stream_call, CallRefusal, HostedTool, ADD_CREDITS,
-    CREDIT_MESSAGE,
+    begin_snapshot, call_api, call_id_of, drive_run_noting, enrich_frame_diagnostics,
+    format_diagnostic_report, repo_key_of, stream_call, CallRefusal, HostedTool, SessionGrant,
+    ADD_CREDITS, CREDIT_MESSAGE,
 };
 use mcp_types::tool::{ContentItem, ToolResult};
 use serde::Serialize;
@@ -52,9 +53,13 @@ pub struct RunOptions {
     pub tool: &'static str,
     /// Where the files of a passing check are kept, to go back to. `None` keeps none.
     pub green: Option<GreenStore>,
-    /// Go by the list of commands kept on this machine while it is fresh, and spare the
-    /// service the question. For a process that runs one check and ends.
-    pub kept_list: bool,
+    /// This process runs this and ends. It goes by the list of commands kept on this machine
+    /// while that is fresh, and spares the service the question.
+    pub short_lived: bool,
+    /// A check like one the API described minutes ago may go straight to the service, on a
+    /// session the API vouched for. What that takes is kept on this machine for some minutes,
+    /// so it is for the account of this machine's owner only.
+    pub sessions: bool,
 }
 
 /// What a running check says on the way.
@@ -389,11 +394,54 @@ fn failures_of(frame: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// A call the API took, waiting for the snapshot and its stream.
+/// A call that may be made, waiting for the snapshot and its stream.
 struct Issued {
     index: usize,
     data: Value,
     arguments: Value,
+    /// Its side of a session the API vouched for, when it may go on one.
+    grant: Option<SessionGrant>,
+    /// It goes on that session: the API was not asked for this call.
+    on_session: bool,
+}
+
+/// Ask the API for a call.
+async fn ask(
+    engine: &Engine,
+    tool: &HostedTool,
+    arguments: &Value,
+    checkout: Value,
+    grant: Option<&SessionGrant>,
+    least_s: u64,
+) -> Result<Value, TurnedAway> {
+    if let Some(grant) = grant {
+        grant.ask_beside(least_s).await;
+    }
+    let answer = call_api(
+        &engine.client,
+        &engine.session,
+        tool,
+        arguments,
+        Some(checkout),
+    )
+    .await
+    .map_err(|refusal| match refusal {
+        CallRefusal::OutOfCredits => TurnedAway::new(
+            "out_of_credits",
+            CREDIT_MESSAGE.trim_end_matches('.').to_string(),
+        )
+        .with_next(ADD_CREDITS),
+        CallRefusal::Other(result) => TurnedAway::new(
+            "declined",
+            refusal_text(&result)
+                .map(|text| engine.redact(&text))
+                .unwrap_or_else(|| "the call was not taken".to_string()),
+        ),
+    })?;
+    if let Some(grant) = grant {
+        grant.learn(&answer);
+    }
+    Ok(answer)
 }
 
 /// Run `specs` remotely against one snapshot of the checkout, and return one result per
@@ -517,7 +565,7 @@ async fn remote_attempt(
             *outcome = turned(away.clone());
         }
     };
-    let kept = if options.kept_list && !options.fresh && options.timeout_seconds.is_none() {
+    let kept = if options.short_lived && !options.fresh && options.timeout_seconds.is_none() {
         engine.kept_check_tool().await
     } else {
         None
@@ -560,6 +608,12 @@ async fn remote_attempt(
         tokio::spawn(async move { Head::read(&root).await })
     });
 
+    // How long a session has to last still, so that a call made on it does not meet its end.
+    let least_s = if options.short_lived {
+        grant_session::REFRESH_UNDER_S
+    } else {
+        grant_session::USABLE_OVER_S
+    };
     let checkout = pending.identity.clone();
     let calls = specs.iter().enumerate().map(|(index, spec)| {
         let folder = resolve_cwd(&pending.folder, spec.cwd.as_deref());
@@ -577,27 +631,21 @@ async fn remote_attempt(
                 }
             };
             let arguments = call_arguments(tool, &spec.command, &folder, options);
-            let answer = call_api(
-                &engine.client,
-                &engine.session,
-                tool,
-                &arguments,
-                Some(identity),
-            )
-            .await
-            .map_err(|refusal| match refusal {
-                CallRefusal::OutOfCredits => TurnedAway::new(
-                    "out_of_credits",
-                    CREDIT_MESSAGE.trim_end_matches('.').to_string(),
-                )
-                .with_next(ADD_CREDITS),
-                CallRefusal::Other(result) => TurnedAway::new(
-                    "declined",
-                    refusal_text(&result)
-                        .map(|text| engine.redact(&text))
-                        .unwrap_or_else(|| "the call was not taken".to_string()),
-                ),
-            });
+            let grant = if options.sessions && !grant_session::off_in_env() {
+                let (client, session) = (&engine.client, &engine.session);
+                SessionGrant::of(client, session, tool, &arguments, Some(&identity), None).await
+            } else {
+                None
+            };
+            let held = match &grant {
+                Some(grant) => grant.held_call(least_s).await,
+                None => None,
+            };
+            let on_session = held.is_some();
+            let answer = match held {
+                Some(data) => Ok(data),
+                None => ask(engine, tool, &arguments, identity, grant.as_ref(), least_s).await,
+            };
             (
                 index,
                 folder,
@@ -605,6 +653,8 @@ async fn remote_attempt(
                     index,
                     data,
                     arguments,
+                    grant,
+                    on_session,
                 }),
             )
         }
@@ -649,45 +699,61 @@ async fn remote_attempt(
         })
         .collect();
     let (workspace, project) = engine.scope().await;
-    let runs = issued.into_iter().map(|call| {
+    let runs = issued.into_iter().map(|mut call| {
         let snapshot = &snapshot;
-        let capture = store.capture(&ids[call.index]);
+        let mut capture = store.capture(&ids[call.index]);
         let workspace = workspace.as_deref();
         let project = project.as_deref();
         let stop = stop.clone();
         let tool = &tool;
         let checkout = &checkout;
         async move {
-            let call_again = || async {
-                call_api(
-                    &engine.client,
-                    &engine.session,
-                    tool,
-                    &call.arguments,
-                    Some(checkout.clone()),
-                )
-                .await
-                .map_err(|refusal| engine.redact(&refusal.reason()))
-            };
             let index = call.index;
-            (
-                index,
-                drive(
+            loop {
+                let call_again = || async {
+                    call_api(
+                        &engine.client,
+                        &engine.session,
+                        tool,
+                        &call.arguments,
+                        Some(checkout.clone()),
+                    )
+                    .await
+                    .map_err(|refusal| engine.redact(&refusal.reason()))
+                };
+                let driven = drive(
                     engine,
                     snapshot,
                     &call,
                     capture,
                     events,
                     (workspace, project),
-                    stop,
+                    stop.clone(),
                     call_again,
                 )
-                .await,
-            )
+                .await;
+                capture = match driven {
+                    Ok(outcome) => return (index, outcome),
+                    Err(unused) => unused,
+                };
+                // The session did not carry the call, so nothing ran: it is made once more,
+                // as every call was before.
+                let (arguments, grant) = (&call.arguments, call.grant.as_ref());
+                match ask(engine, tool, arguments, checkout.clone(), grant, least_s).await {
+                    Ok(data) => (call.data, call.on_session) = (data, false),
+                    Err(turned) => {
+                        let capture = Box::new(capture);
+                        return (index, Outcome::TurnedAway { turned, capture });
+                    }
+                }
+            }
         }
     });
     for (index, outcome) in join_all(runs).await {
         outcomes[index] = Some(outcome);
+    }
+    if options.short_lived {
+        Sessions::global().end_all().await;
     }
     if let (Some(green), Some(head)) = (&options.green, head) {
         let head = head.await.unwrap_or_default();
@@ -743,7 +809,8 @@ async fn carry_type_check_inputs(
     carried
 }
 
-/// Drive one call's stream to its result, saving the output as it arrives.
+/// Drive one call's stream to its result, saving the output as it arrives. `Err` gives the
+/// capture back: a session did not carry the call, and nothing of it ran.
 #[allow(clippy::too_many_arguments)]
 async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
     engine: &Engine,
@@ -754,15 +821,15 @@ async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
     scope: (Option<&str>, Option<&str>),
     stop: frames::Stop,
     call_again: impl FnMut() -> Fut,
-) -> Outcome {
+) -> Result<Outcome, Capture> {
     let index = call.index;
     let stream = match stream_call(&call.data) {
         Ok(stream) => stream,
         Err(message) => {
-            return Outcome::TurnedAway {
+            return Ok(Outcome::TurnedAway {
                 turned: TurnedAway::new("declined", message),
                 capture: Box::new(capture),
-            }
+            })
         }
     };
     let started = Instant::now();
@@ -797,24 +864,30 @@ async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
             }
         }
     };
+    let mut unmade = None;
     let (result, ()) = tokio::join!(
-        drive_run(
+        drive_run_noting(
             &stream,
             snapshot,
             Delivery::Streamed,
             sender,
             stop,
-            call_again
+            None,
+            call_again,
+            &mut unmade,
         ),
         pump
     );
     let wall = started.elapsed();
     let wrote = capture.bytes > 0;
+    if call.on_session && unmade.is_some() && !wrote {
+        return Err(capture);
+    }
     let (frame, answered) = match result {
         Ok(run) => (Ok(run.frame), run.joined_call),
         Err(failure) => (Err(failure.words()), None),
     };
-    match verdict(frame, wrote) {
+    Ok(match verdict(frame, wrote) {
         Verdict::Ran(mut frame) => {
             let answered = answered.as_ref().unwrap_or(&call.data);
             enrich_frame_diagnostics(
@@ -836,7 +909,7 @@ async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
             turned,
             capture: Box::new(capture),
         },
-    }
+    })
 }
 
 /// Turn an outcome into the result the caller gets.
@@ -1197,7 +1270,8 @@ mod tests {
             local_fallback: false,
             tool: "check",
             green: None,
-            kept_list: false,
+            short_lived: false,
+            sessions: false,
         }
     }
 

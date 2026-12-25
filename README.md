@@ -299,7 +299,7 @@ machinestream-mcp doctor --explain-upload
 
 - Anything else `.gitignore` leaves out, untracked `node_modules` folders, and Cargo's `target` folder.
 - A changed or new file that looks like a credential: `.env` files, SSH and other private keys, service-account JSON, `.npmrc`, `.pypirc`, `.netrc` and similar. Those paths are withheld, and the result names them. Paths listed in `.contextignore` or `.contextstream/ignore` are withheld too.
-- Your API key. It authenticates to the API only. The stream a check runs on gets a token for that one call.
+- Your API key. It authenticates to the API only. The stream a check runs on gets a token for that one call, or one that is good for this repository's checks for five minutes.
 
 Files that are already committed are not withheld: if the service asks for the last commit's files, a committed credential goes with them, because it is in your history already.
 
@@ -314,6 +314,7 @@ Files that are already committed are not withheld: if the service asks for the l
 - The full output of each run, in `~/.cache/machinestream/runs` (readable by you only; the newest 50 runs, at most 200 MB).
 - The changed and new files of the states that passed, in `~/.cache/machinestream/green`, so that you can go back to them (readable by you only; about 20 states and 200 MB for each checkout, for 30 days). They are never sent, and the files a check withholds are not among them. `MACHINESTREAM_LAST_GREEN=off` keeps none.
 
+- What lets a repeated check skip a question to the API: such a token, and the call as the API described it, in `~/.contextstream/session-grants` (readable by you only, and of no use after some minutes). `CONTEXTSTREAM_SESSION_GRANT=off` keeps none.
 - Where your checks ran and how long they took, in `~/.contextstream/check-times.json` and `~/.cache/machinestream/routing.json`: command lines and checkout folders, no output.
 
 More on how checks are kept apart on the service: [machinestream.io/security](https://machinestream.io/security). The public description of what a check sends: [machinestream.io/docs#data](https://machinestream.io/docs#data).

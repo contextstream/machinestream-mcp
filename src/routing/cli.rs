@@ -56,7 +56,8 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
         local_fallback: false,
         tool: "check",
         green: GreenStore::enabled(),
-        kept_list: true,
+        short_lived: true,
+        sessions: true,
     };
     let (result, printed) = match run_there(&engine, spec, &options, voice).await {
         Ended::Done { result, printed } => (result, printed),

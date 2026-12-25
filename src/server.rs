@@ -892,7 +892,8 @@ impl MachineStream {
             local_fallback: config::local_fallback_enabled() && !scope.http,
             tool: "check",
             green: scope.green.clone(),
-            kept_list: false,
+            short_lived: false,
+            sessions: !scope.http,
         };
         let specs = [arguments.spec];
         let Some(mut results) = self
@@ -929,7 +930,8 @@ impl MachineStream {
                     local_fallback: config::local_fallback_enabled() && !scope.http,
                     tool: "check_parallel",
                     green: scope.green.clone(),
-                    kept_list: false,
+                    short_lived: false,
+                    sessions: !scope.http,
                 };
                 match self
                     .run_with_progress(&engine, &scope.store, &arguments.specs, &options, context)

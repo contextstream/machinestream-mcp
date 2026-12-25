@@ -6,7 +6,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use support::{Fake, Sandbox, KEY, KEY_EMAIL, MINTED_EMAIL, MINTED_KEY, SECOND_EMAIL, SECOND_KEY};
+use support::{
+    Fake, Sandbox, Sessions, KEY, KEY_EMAIL, MINTED_EMAIL, MINTED_KEY, SECOND_EMAIL, SECOND_KEY,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 struct Ran {
@@ -402,6 +404,7 @@ impl HttpServer {
 #[tokio::test]
 async fn http_serves_several_accounts_and_keeps_their_runs_apart() {
     let fake = Fake::start().await;
+    fake.sessions(Sessions::On);
     let sandbox = Sandbox::new();
     let server = HttpServer::start(&sandbox, &fake, None).await;
 
@@ -511,6 +514,8 @@ async fn http_serves_several_accounts_and_keeps_their_runs_apart() {
         unsigned["result"]["structuredContent"]["reason_code"],
         "not_signed_in"
     );
+    // What lets a check skip the API is kept on disk, so it is not for other people's accounts.
+    assert!(fake.state.grants.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

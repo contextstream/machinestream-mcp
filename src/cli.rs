@@ -164,7 +164,8 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         local_fallback: false,
         tool: "run",
         green: GreenStore::enabled(),
-        kept_list: true,
+        short_lived: true,
+        sessions: true,
     };
     let started = Instant::now();
     let result = match run_there(&engine, spec, &options, Voice::Person).await {
@@ -198,6 +199,10 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
     }
     here(result.reason.as_deref())
 }
+
+/// How long a stopped run is given to tell the service. On a call's own stream that takes no
+/// time; on a session that calls share, the engine takes two seconds.
+const STOP_WAIT: Duration = Duration::from_secs(4);
 
 /// How a run on the service came out for this process.
 pub(crate) enum Ended {
@@ -267,8 +272,8 @@ pub(crate) async fn run_there(
         results = &mut run => results,
         status = asked_to_stop => {
             stopper.stop();
-            // Give an open stream time to send the service its normal stop frame.
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut run).await;
+            // Until the service has heard of it, or it would go on with the run.
+            let _ = tokio::time::timeout(STOP_WAIT, &mut run).await;
             say("interrupted");
             return Ended::Stopped(status);
         }
