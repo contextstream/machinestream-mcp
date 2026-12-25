@@ -199,7 +199,9 @@ git fetch origin pull/42/head
 machinestream-mcp run --commit FETCH_HEAD -- npm test
 ```
 
-`with` puts files of your checkout onto it. That answers what otherwise takes a stash: **does the new test catch the bug?** Run it on the last commit, without your fix. It has to fail there.
+That answers two questions that otherwise take a stash. **Did it fail before my changes?** Run it on `HEAD`. When somebody did already, a check that fails says so by itself.
+
+**Does the new test catch the bug?** Run it on the last commit, without your fix. `with` puts files of your checkout onto it, here the test and nothing else. It has to fail there:
 
 ```json
 { "command": "cargo test --test total", "commit": "HEAD", "with": ["tests/total.rs"] }
@@ -343,32 +345,34 @@ A test fails, and nobody knows since when. Which commit broke it?
 It checks one commit after another until the first one that fails is known. This is a real run, with a file in the checkout that was not committed:
 
 ```text
-  fails   d35f4a5fee (Ask about the newsletter), 0.7 s
-  fails   31d1c50943 (Collect points), 0.5 s
-  fails   2ec05a547c (Check the address), 0.5 s
-  fails   858f903363 (Show the ratings), 0.5 s
-  fails   6737a0a5e2 (Number the invoices), 0.5 s
-  passes  fae9d3fc12 (Add taxes), 0.4 s
-  passes  d424531017 (Say what is in stock), 0.4 s  [7 left]
-  passes  dbbb8181cd (Offer gift wrap), 0.4 s  [3 left]
-  fails   1de27cd0ce (Keep the deposit out of the total), 0.4 s  [1 left]
+  fails   4b9548f015 (Ask about the newsletter), 0.5 s
+  fails   d2fa298593 (Collect points), 0.4 s
+  fails   50a0d3ba91 (Check the address), 0.4 s
+  fails   4e166f27c5 (Show the ratings), 0.4 s
+  fails   e71ce9c92d (Number the invoices), 0.4 s
+  passes  63c4813571 (Add taxes), 0.3 s
+  passes  18494130cf (Say what is in stock), 0.3 s  [7 left]
+  passes  bdd78a1abe (Offer gift wrap), 0.3 s  [3 left]
+  fails   9f989eec84 (Keep the deposit out of the total), 0.4 s  [1 left]
+  Once more on both sides of it, to make sure.
 
-1de27cd0ce (Keep the deposit out of the total) is the first commit on which it fails.
+9f989eec84 (Keep the deposit out of the total) is the first commit on which it fails.
   Jane Doe, 20 d ago
   src/cart.rs
-It passes on dbbb8181cd (Offer gift wrap). Run again on both, it came out the same.
+It passes on bdd78a1abe (Offer gift wrap). Run again on both, it came out the same.
 ```
 
 - **Your checkout is not touched.** `git bisect` checks out one commit after another in the folder it is started in. This checks out nothing, so you and your agent go on working there.
-- **A new test finds an old bug.** Write one that shows it, and look with that. No commit has its file yet, so it goes onto each of them as it is in your checkout. `with` takes other files along.
-- **It looks for this failure, not for any.** On an old commit the test may not exist yet, or the code it is about, or the suite was red for another reason. None of that counts, and the answer says so. When the check had begun to fail earlier in another way, it names that commit too.
-- **It makes sure.** The check runs once more on the commit it found and on the one before it. One that passes and fails on the same files blames nobody, and the answer says that instead.
+- **A new test finds an old bug.** Write one that shows it, and look with that. No commit has its file yet, so it goes onto each of them as it is in your checkout. Tests that are not committed go by themselves when the check does not fail without them, and `with` takes other files along.
+- **It looks for this failure, not for any.** On an old commit the test may not exist yet, or the code it is about, or the suite was red for another reason, or it always is. None of that counts, and the answer says so. When the check had begun to fail earlier in another way, it names that commit too.
+- **It says what it cannot know.** A commit that does not build, or that has nothing to check, is passed over. When it may hold what broke the check, the answer names it.
+- **It makes sure.** The check runs once more on the commit it found and on the one before it, and once in the longest stretch that it had passed over, in case it was repaired there for a while. One that passes and fails on the same files blames nobody, and the answer says that instead.
 - **It remembers.** What is known of a commit's files is not run again. A search that was stopped goes on where it was.
 - **Your own checks do not wait for it.** The files of commits are kept apart from your checkout's on MachineStream too, with packages and builds of their own.
 
-It ends with 0 when it found the commit, with 1 when no commit broke the check, and with 2 when it could not look. The narrower the command, the sooner it knows: one test file rather than the whole suite. Each run is billed as any check is.
+It ends with 0 when it found a commit. It ends with 1 when it has none to name: the check passes there, it never passed, or it comes out in two ways on the same files. It ends with 2 when it could not look. The narrower the command, the sooner it knows: one test file rather than the whole suite. Each run is billed as any check is.
 
-<sub>Arguments: `command` (required), `cwd`, `good` (a commit it passed on; without one, it is looked for), `bad` (a commit it fails on; by default the one that is checked out), `with`, `timeout_seconds` (on each commit).</sub>
+<sub>Arguments: `command` (required), `cwd`, `good` (a commit it passed on, such as the last release; without one, it is looked for), `bad` (a commit it fails on; by default the one that is checked out), `with`, `timeout_seconds` (on each commit).</sub>
 
 ### On every push
 
@@ -418,7 +422,7 @@ machinestream-mcp doctor --explain-upload
 - The command as written, the folder inside the repository it runs in, and time limits.
 - Who the repository is: its folder name and a SHA-256 digest of its `origin` URL. The URL itself is never sent.
 - Your checkout as git sees it on top of its last commit: the commit's tree id, the checkout's tree id, and for each changed, added or deleted path its name, mode and content hash. The contents of changed and added files go with the call.
-- With `commit`, and in a search with `bisect`, a commit's files stand in place of your checkout's. Of the checkout go only the files you name in `with`, a new test that the command of `bisect` names, and the generated files of a type check.
+- With `commit`, and in a search with `bisect`, a commit's files stand in place of your checkout's. Of the checkout go only the files you name in `with`, the generated files of a type check, and in a search the new files that its command names, and the tests that are not committed when the check does not fail without them.
 - The checkout's absolute path, so paths in the output name your files.
 - A description of the machine: operating system and CPU architecture, the number of CPUs, whether the process runs as root, the time zone's name, and for each tool the command uses the first line of its `--version` (user name, home folder name and host name removed, path-like words left out). A tool is not asked when that could start something of the checkout, such as a Rust toolchain that it names by its path.
 - With a plain TypeScript check (`tsc --noEmit`), the generated files its config includes although git ignores them, for example `.next/types`. Without them it could not give your machine's answer.

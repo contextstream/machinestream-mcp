@@ -30,8 +30,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
 use crate::engine::Engine;
-use crate::green::{Beside, GreenStore, Head, LastPassed, Ran, Repo};
-use crate::on_commit::{self, At};
+use crate::green::{Beside, GreenStore, Head, LastPassed, Ran, Repo, Seen};
+use crate::how_it_fails::{Likeness, Signs};
+use crate::nothing_there::nothing_there;
+use crate::on_commit::{self, At, Held, Lent};
 use crate::own_programs;
 use crate::routing::purpose::{masked, secret_in};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
@@ -60,6 +62,8 @@ pub struct RunOptions {
     /// Run on the files of a commit, whatever the checkout holds. Nothing of it can run on this
     /// machine then.
     pub at: Option<At>,
+    /// With `at`: the checkout as it was before, for what goes along with the commit.
+    pub held: Option<Arc<Held>>,
     /// This process runs this and ends. It goes by the list of commands kept on this machine
     /// while that is fresh, and spares the service the question.
     pub short_lived: bool,
@@ -153,10 +157,15 @@ pub struct CheckResult {
     pub withheld: Vec<WithheldPath>,
     /// The commit it was asked for on. `None`: the files of the checkout.
     pub at: Option<At>,
+    /// The seconds after which it was to be stopped.
+    pub time_limit: Option<u64>,
     /// For a command that failed: when it last passed here, and what is different since.
     pub last_passed: Option<LastPassed>,
     /// The checkout held exactly what is committed.
     pub as_committed: bool,
+    /// For a command that failed with changes in the checkout: how it came out on the last commit
+    /// without them, when that is known.
+    pub on_last_commit: Option<Before>,
     pub billing: Billing,
     /// The newest part of the output (all of it unless it was very long).
     pub output: String,
@@ -164,9 +173,52 @@ pub struct CheckResult {
     pub output_bytes: u64,
 }
 
+/// How a command that fails came out on the last commit, without the changes in the checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Before {
+    pub passed: bool,
+    pub run_id: String,
+    /// There was nothing to check yet, as this says: a new test is in no commit.
+    pub nothing: Option<String>,
+    /// It failed there as well, but in another way than now.
+    pub otherwise: Option<String>,
+}
+
+impl Before {
+    /// What `seen`, a run on that commit, says to a failure that has these signs.
+    fn of(seen: &Seen, store: &RunStore, now: &Signs) -> Self {
+        let output = store.read_log(&seen.run_id).unwrap_or_default();
+        let signs = Signs::of(&output);
+        let nothing = nothing_there(seen.exit, &output);
+        let is_another = !seen.passed && nothing.is_none();
+        let is_another = is_another && now.compared_to(&signs) == Likeness::Another;
+        Self {
+            passed: seen.passed,
+            run_id: seen.run_id.clone(),
+            nothing,
+            otherwise: signs.told().filter(|_| is_another),
+        }
+    }
+}
+
+/// The exit status of a command that its time limit stopped.
+pub const STOPPED: i32 = 124;
+
 impl CheckResult {
     pub fn passed(&self) -> Option<bool> {
         self.ran.then(|| self.exit_code == Some(0))
+    }
+
+    /// Whether it says how the command comes out within so many seconds. An answer from the cache
+    /// is from a run that may have taken longer.
+    pub fn holds_within(&self, limit: u64) -> bool {
+        let took = self.first_ran_seconds;
+        !self.cached || took.is_some_and(|took| took < limit as f64)
+    }
+
+    /// The seconds after which its time limit stopped it.
+    pub fn was_stopped(&self) -> Option<u64> {
+        self.time_limit.filter(|_| self.exit_code == Some(STOPPED))
     }
 
     /// Whether it failed on what is committed and on nothing else, and never passed on the same
@@ -400,6 +452,11 @@ fn verdict(result: Result<Value, String>, wrote: bool) -> Verdict {
     }
 }
 
+/// Whether a result came from an earlier run.
+fn is_cached(frame: &Value) -> bool {
+    frame.get("cache").and_then(Value::as_str) == Some("hit")
+}
+
 /// The command's own exit status, from the service's result.
 fn exit_status(frame: &Value) -> i32 {
     match frame.get("exit").and_then(Value::as_i64) {
@@ -551,6 +608,7 @@ pub(crate) async fn run_checks_with_stop(
         withheld: Vec::new(),
         tree: None,
         last_passed: specs.iter().map(|_| None).collect(),
+        on_last_commit: vec![None; specs.len()],
         as_committed: false,
     };
     let price = engine.price();
@@ -577,7 +635,13 @@ pub(crate) async fn run_checks_with_stop(
         );
         result.last_passed = attempt.last_passed[index].take();
         result.as_committed = attempt.as_committed;
+        let before = attempt.on_last_commit[index].take();
+        result.on_last_commit = before.map(|seen| {
+            let now = store.read_log(&result.run_id).unwrap_or_default();
+            Before::of(&seen, store, &Signs::of(&now))
+        });
         result.at = options.at.clone();
+        result.time_limit = options.timeout_seconds;
         let can_run_here = options.at.is_none() && result.reason_code != Some("invalid_cwd");
         if !result.ran && options.local_fallback && can_run_here {
             run_locally(engine, store, &mut result, options, index, events.as_ref()).await;
@@ -622,7 +686,8 @@ fn ms_since(at: Instant) -> u64 {
 async fn why_not_there(root: &Path, at: &At, spec: &CheckSpec) -> Option<TurnedAway> {
     let folder = resolve_cwd(&on_commit::folder_of(root), spec.cwd.as_deref()).ok()?;
     let repo = Repo::open(own_programs::checkout_of(root)?).await.ok()?;
-    let path = on_commit::lacks(&repo, at, &folder, &spec.command).await?;
+    let needed = on_commit::needed(&repo, &folder, &spec.command, None).await;
+    let path = on_commit::lacks(&repo, at, &folder, &needed).await?;
     let path = status::one_line(&path, 200);
     let why = format!("commit {} has no {path}", at.commit.short());
     let next = format!("To take {path} along as it is in the checkout, name it in `with`.");
@@ -637,6 +702,7 @@ struct Attempt {
     withheld: Vec<WithheldPath>,
     tree: Option<String>,
     last_passed: Vec<Option<LastPassed>>,
+    on_last_commit: Vec<Option<Seen>>,
     /// The checkout held exactly what is committed.
     as_committed: bool,
 }
@@ -658,6 +724,7 @@ async fn remote_attempt(
         withheld,
         tree,
         last_passed,
+        on_last_commit,
         as_committed,
     } = attempt;
     let all = |outcomes: &mut [Option<Outcome>], away: TurnedAway| {
@@ -796,13 +863,21 @@ async fn remote_attempt(
         return;
     }
     let waited_at = Instant::now();
-    let mut snapshot = match pending.finish(&tool.name).await {
+    let taken = match (&options.at, &options.held) {
+        (Some(_), Some(held)) => held.clone().lend().await,
+        (Some(_), None) => on_commit::checkout(&engine.root).await.map(Lent::from),
+        (None, _) => pending
+            .finish(&tool.name)
+            .await
+            .map(Lent::from)
+            .map_err(|refusal| {
+                let said = refusal_text(&refusal);
+                said.unwrap_or_else(|| "this checkout could not be described".to_string())
+            }),
+    };
+    let mut snapshot = match taken {
         Ok(snapshot) => snapshot,
-        Err(refusal) => {
-            let reason = refusal_text(&refusal)
-                .unwrap_or_else(|| "this checkout could not be described".to_string());
-            return all(outcomes, TurnedAway::new("no_snapshot", reason));
-        }
+        Err(reason) => return all(outcomes, TurnedAway::new("no_snapshot", reason)),
     };
     // Only then does somebody have to ask.
     if snapshot.base_tree == EMPTY_TREE && !status::has_known_ids(&snapshot.root).await {
@@ -813,7 +888,8 @@ async fn remote_attempt(
     }
     if let Some(at) = &options.at {
         // The service asks for what it lacks of a tree, and every commit's are at hand here.
-        if let Err(why) = on_commit::place(&mut snapshot, at).await {
+        let held = options.held.as_deref();
+        if let Err(why) = on_commit::place(&mut snapshot, at, held).await {
             return all(outcomes, TurnedAway::new("no_snapshot", why));
         }
     }
@@ -925,6 +1001,8 @@ async fn remote_attempt(
                         exit: exit_status(frame),
                         run_id: &ids[index],
                         beside: &beside,
+                        cached: is_cached(frame),
+                        limit: options.timeout_seconds,
                     },
                 )),
                 _ => None,
@@ -935,8 +1013,12 @@ async fn remote_attempt(
             return green.record_on(&snapshot.root, at, tree, &ran).await;
         }
         let answers = green.record(&snapshot, &head, &ran).await;
-        for (index, answer) in places.into_iter().zip(answers) {
+        for ((index, answer), ran) in places.into_iter().zip(answers).zip(&ran) {
             last_passed[index] = answer;
+            if ran.exit != 0 && !*as_committed {
+                let mut known = green.outcomes(ran.cwd, ran.command, ran.limit);
+                on_last_commit[index] = known.remove(&snapshot.base_tree).map(|known| known.seen);
+            }
         }
     }
 }
@@ -1089,7 +1171,7 @@ fn finish(
             wall,
         } => {
             let exit = exit_status(&frame);
-            let cached = frame.get("cache").and_then(Value::as_str) == Some("hit");
+            let cached = is_cached(&frame);
             let seconds = frame
                 .get("seconds")
                 .and_then(Value::as_f64)
@@ -1136,8 +1218,10 @@ fn finish(
                 diagnostic_report,
                 withheld: withheld.to_vec(),
                 at: None,
+                time_limit: None,
                 last_passed: None,
                 as_committed: false,
+                on_last_commit: None,
                 billing: billing::estimate(usage, price),
                 output,
             }
@@ -1173,8 +1257,10 @@ fn finish(
                 diagnostic_report: None,
                 withheld: withheld.to_vec(),
                 at: None,
+                time_limit: None,
                 last_passed: None,
                 as_committed: false,
+                on_last_commit: None,
                 billing: billing::estimate(Usage::NotRun, price),
                 output,
             }
@@ -1362,7 +1448,7 @@ async fn local_command(
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => {
             capture.push(format!("\n[stopped after {} s]\n", limit.as_secs()).as_bytes());
-            Ok(124)
+            Ok(STOPPED)
         }
     }
 }
@@ -1404,8 +1490,10 @@ pub fn not_signed_in(spec: &CheckSpec) -> CheckResult {
         diagnostic_report: None,
         withheld: Vec::new(),
         at: None,
+        time_limit: None,
         last_passed: None,
         as_committed: false,
+        on_last_commit: None,
         billing: Billing::free("not_run_remotely"),
         output: String::new(),
         output_lines: 0,
@@ -1443,6 +1531,7 @@ mod tests {
             tool: "check",
             green: None,
             at: None,
+            held: None,
             short_lived: false,
             sessions: false,
         }
@@ -1611,6 +1700,26 @@ mod tests {
                 assert_eq!(away.reason, "the service could not be reached");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_from_the_cache_says_only_what_its_run_did() {
+        let spec = CheckSpec {
+            command: "npm test".into(),
+            cwd: None,
+        };
+        let mut result = not_signed_in(&spec);
+        assert!(result.holds_within(1));
+        result.cached = true;
+        for (took, limit, holds) in [
+            (Some(3.5), 2, false),
+            (Some(3.5), 4, true),
+            (Some(2.0), 2, false),
+            (None, 60, false),
+        ] {
+            result.first_ran_seconds = took;
+            assert_eq!(result.holds_within(limit), holds, "{took:?} {limit}");
         }
     }
 

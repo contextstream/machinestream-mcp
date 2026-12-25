@@ -179,8 +179,8 @@ enum Command {
     /// Find the commit that broke a check, without touching the checkout.
     ///
     /// The command runs remotely on one commit after another, each with exactly its files. Ends
-    /// with 0 when the commit was found, with 1 when no commit broke it, and with 2 when it could
-    /// not be looked for.
+    /// with 0 when a commit was found, with 1 when none was (it passes, it never passed, or it
+    /// comes out in two ways on the same files), and with 2 when it could not be looked for.
     Bisect {
         /// A commit it passed on. Without one, it is looked for.
         #[arg(long, value_name = "COMMIT")]
@@ -188,14 +188,16 @@ enum Command {
         /// A commit it fails on, when that is not the one that is checked out.
         #[arg(long, value_name = "COMMIT")]
         bad: Option<String>,
-        /// A file or folder of the checkout that goes onto each commit as it is now. A new test
-        /// that the command names goes by itself. May be given more than once.
+        /// A file or folder of the checkout that goes onto each commit as it is now. Tests that
+        /// are not committed go by themselves when the check does not fail without them. May be
+        /// given more than once.
         #[arg(long, value_name = "PATH")]
         with: Vec<String>,
         /// A folder inside the repository to run in.
         #[arg(long, value_name = "DIR")]
         cwd: Option<String>,
-        /// Stop the command after this many seconds on each commit. That counts as a failure.
+        /// Stop the command after this many seconds on each commit. That counts as a failure when
+        /// it is stopped on the bad commit too, and elsewhere as a commit that cannot be checked.
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: Option<u64>,
         /// Print the structured form.

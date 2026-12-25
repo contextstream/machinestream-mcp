@@ -323,6 +323,8 @@ async fn files_that_git_ignores_are_named_with_the_check_that_had_them() {
         exit: 0,
         run_id: "20260101-000000-abcd",
         beside,
+        cached: false,
+        limit: None,
     };
     let both = [ran("npx tsc --noEmit", &beside), ran("npm test", &nothing)];
     project.store.record(&snapshot, &head, &both).await;
@@ -529,6 +531,8 @@ async fn another_checkout_of_this_machine_counts() {
         exit: 0,
         run_id: "r",
         beside: &Beside::default(),
+        cached: false,
+        limit: None,
     };
     project.store.record(&snapshot, &head, &[ran]).await;
     for args in [&["add", "-A"][..], &["commit", "-q", "-m", "there"]] {

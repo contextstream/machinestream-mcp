@@ -6,10 +6,12 @@
 //! the checkout, so one that is about a file the commit does not have stays out.
 
 use std::collections::HashSet;
-use std::path::Path;
-use std::sync::LazyLock;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
-use mcp_client::checkout_snapshot::{CheckoutSnapshot, Entry};
+use mcp_client::checkout_snapshot::{CheckoutSnapshot, Entry, Limits};
 use regex::Regex;
 
 use crate::check::resolve_cwd;
@@ -110,10 +112,45 @@ pub fn kept_as(name: &str) -> String {
     format!("{start}-commits")
 }
 
-/// Make of `snapshot`, which is of the checkout, one of the files that `at` says.
-pub async fn place(snapshot: &mut CheckoutSnapshot, at: &At) -> Result<(), String> {
+/// The checkout at `root` as it is, for [`place`]. Nothing of it is sent but what is named, so it
+/// may hold more than what a check of the checkout takes.
+pub async fn checkout(root: &Path) -> Result<CheckoutSnapshot, String> {
+    const LIMITS: Limits = Limits {
+        files: 50_000,
+        total_bytes: 2 << 30,
+        file_bytes: 1 << 30,
+    };
+    /// A file that comes and goes meanwhile, as an editor or a build has them, is in the way of
+    /// one copy and not of the next one.
+    const TRIES: u32 = 4;
+    let mut tries = 0;
+    loop {
+        let copy = match CheckoutSnapshot::begin_with(root, LIMITS).await {
+            Ok(start) => start.complete().await,
+            Err(error) => Err(error),
+        };
+        tries += 1;
+        match copy {
+            Err(_) if tries < TRIES => {
+                tokio::time::sleep(Duration::from_millis(100 << tries)).await;
+            }
+            copy => return copy.map_err(|error| error.to_string()),
+        }
+    }
+}
+
+/// Make of `snapshot`, which is of the checkout, one of the files that `at` says. `held`: the
+/// files that go along, when somebody holds them.
+pub async fn place(
+    snapshot: &mut CheckoutSnapshot,
+    at: &At,
+    held: Option<&Held>,
+) -> Result<(), String> {
     let repo = Repo::open(&snapshot.root).await?;
-    let mut going = taken_along(snapshot, &repo, &at.with).await?;
+    let mut going = match held {
+        Some(held) => held.going.clone(),
+        None => taken_along(snapshot, &repo, &at.with).await?,
+    };
     let paths: Vec<String> = going.iter().map(|(path, _)| path.clone()).collect();
     let tree = &at.commit.tree;
     let there = repo.files_at(tree, &paths).await?;
@@ -134,12 +171,144 @@ pub async fn place(snapshot: &mut CheckoutSnapshot, at: &At) -> Result<(), Strin
     snapshot.base_tree = tree.clone();
     snapshot.target_tree = target;
     snapshot.deletes.clear();
-    snapshot.withheld.clear();
+    snapshot.exact.clear();
+    let is_named = |path: &String| at.with.iter().any(|one| is_below(path, one));
+    snapshot.withheld.retain(|item| is_named(&item.path));
     snapshot.overlay = going
         .into_iter()
         .map(|(path, Blob { mode, oid })| Entry { mode, oid, path })
         .collect();
     Ok(())
+}
+
+/// The checkout as it was when a search began. Somebody goes on working in it meanwhile, and what
+/// goes onto one commit has to go onto each of the others too.
+pub struct Held {
+    root: PathBuf,
+    pub with: Vec<String>,
+    /// The files that `with` names, as they were.
+    pub going: Vec<(String, Blob)>,
+    /// Copies of the checkout that no run uses now. Each has the contents of those files.
+    free: Mutex<Vec<CheckoutSnapshot>>,
+}
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Held({:?})", self.with)
+    }
+}
+
+impl Held {
+    /// Hold what `with` names, for up to two runs at a time, and those of the `new` files that may
+    /// be sent.
+    pub async fn of(root: &Path, with: Vec<String>, new: Vec<String>) -> Result<Self, String> {
+        const TRIES: usize = 3;
+        let root = root.to_path_buf();
+        let mut with = with;
+        if with.is_empty() && new.is_empty() {
+            let (going, free) = (Vec::new(), Mutex::default());
+            return Ok(Self {
+                root,
+                with,
+                going,
+                free,
+            });
+        }
+        for _ in 0..TRIES {
+            let (one, other) = tokio::try_join!(checkout(&root), checkout(&root))?;
+            let repo = Repo::open(&one.root).await?;
+            let is_sent = |path: &&String| one.overlay.iter().any(|entry| entry.path == **path);
+            with.extend(new.iter().filter(is_sent).cloned());
+            with.sort();
+            with.dedup();
+            let going = taken_along(&one, &repo, &with).await?;
+            if going == taken_along(&other, &repo, &with).await? {
+                let free = Mutex::new(vec![one, other]);
+                return Ok(Self {
+                    root,
+                    with,
+                    going,
+                    free,
+                });
+            }
+        }
+        let with = listed(&with);
+        Err(format!(
+            "{with} changes all the time, and each commit needs the same of it"
+        ))
+    }
+
+    /// A copy of the checkout for one run.
+    pub async fn lend(self: Arc<Self>) -> Result<Lent, String> {
+        let free = self
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let copy = match free {
+            Some(copy) => copy,
+            // What goes along is in the first copies alone: by now it may look different.
+            None if !self.with.is_empty() => return Err("no copy of the checkout is left".into()),
+            None => checkout(&self.root).await?,
+        };
+        Ok(Lent {
+            copy: Some(copy),
+            to: Some(self),
+        })
+    }
+}
+
+/// A copy of the checkout, for one run. One that somebody holds goes back there.
+pub struct Lent {
+    /// Always there, until this goes.
+    copy: Option<CheckoutSnapshot>,
+    to: Option<Arc<Held>>,
+}
+
+impl From<CheckoutSnapshot> for Lent {
+    fn from(copy: CheckoutSnapshot) -> Self {
+        Self {
+            copy: Some(copy),
+            to: None,
+        }
+    }
+}
+
+impl Deref for Lent {
+    type Target = CheckoutSnapshot;
+    fn deref(&self) -> &CheckoutSnapshot {
+        self.copy.as_ref().expect("a copy is lent")
+    }
+}
+
+impl DerefMut for Lent {
+    fn deref_mut(&mut self) -> &mut CheckoutSnapshot {
+        self.copy.as_mut().expect("a copy is lent")
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if let (Some(copy), Some(to)) = (self.copy.take(), &self.to) {
+            to.free
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(copy);
+        }
+    }
+}
+
+/// The tree of `commit` with `files` on it.
+pub async fn tree_of(
+    repo: &Repo,
+    commit: &Commit,
+    files: &[(String, Blob)],
+) -> Result<String, String> {
+    let paths: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
+    let there = repo.files_at(&commit.tree, &paths).await?;
+    let mut other = files.to_vec();
+    other.retain(|(path, blob)| there.get(path) != Some(blob));
+    repo.tree_with(&commit.tree, &other).await
 }
 
 /// The folders a path is in, from the top.
@@ -155,6 +324,7 @@ async fn taken_along(
     with: &[String],
 ) -> Result<Vec<(String, Blob)>, String> {
     let mut files = repo.files_below(&snapshot.base_tree, with).await?;
+    files.retain(|(_, blob)| !blob.is_submodule());
     let changed: HashSet<&str> = snapshot.overlay.iter().map(|e| e.path.as_str()).collect();
     let deleted: HashSet<&str> = snapshot.deletes.iter().map(String::as_str).collect();
     let withheld = |path: &str| snapshot.withheld.iter().find(|item| item.path == path);
@@ -318,8 +488,10 @@ pub fn named_in(command: &str, cwd: &str) -> Vec<String> {
                 _ if word.starts_with('-') || line::is_assignment(word) => continue,
                 _ => word,
             };
-            // The program itself is one only when it is named by its path.
-            if (at == 0 && !value.contains('/')) || value.contains(['*', '?', '[', '{', '$', '`']) {
+            // A plain word may as well be what the tool is to do: `npm test`, `go test`. A tool
+            // that gets the name of a folder so says itself when the folder is not there.
+            let is_a_path = value.contains('/') || (at > 0 && value.contains('.'));
+            if !is_a_path || value.contains(['*', '?', '[', '{', '$', '`']) {
                 continue;
             }
             let path = resolve_cwd(&folder, Some(without_place(value)));
@@ -331,11 +503,10 @@ pub fn named_in(command: &str, cwd: &str) -> Vec<String> {
     named
 }
 
-/// Those of the checkout's `new` files that are tests and that `command` names, though not by
-/// their path: `cargo test --test total`, `npx vitest run total`, `python -m unittest
-/// tests.test_total`. No commit has them, so a search would look for a test that is nowhere.
-pub fn new_tests_named(command: &str, new: &[String]) -> Vec<String> {
-    /// Words that name no test in particular.
+/// Those of the `new` files that `command` names, though not by their path: `cargo test --test
+/// total`, `npx vitest run total`, `python -m unittest tests.test_total`.
+pub fn named_among(command: &str, new: &[String]) -> Vec<String> {
+    /// Words that name no file in particular.
     const ANY: &[&str] = &[
         "all",
         "check",
@@ -364,17 +535,29 @@ pub fn new_tests_named(command: &str, new: &[String]) -> Vec<String> {
         let file = file.to_lowercase();
         let name = file.rsplit('/').next().unwrap_or(&file);
         let stem = name.split('.').next().unwrap_or(name);
-        let bare = ["test_", "test-"]
-            .iter()
-            .find_map(|start| stem.strip_prefix(start));
+        let mut starts = ["test_", "test-"].iter();
+        let bare = starts.find_map(|start| stem.strip_prefix(start));
         let bare = bare.or_else(|| {
             let ends = ["_test", "-test", "_spec", "-spec"];
             ends.iter().find_map(|end| stem.strip_suffix(end))
         });
-        let is_a_test = file.contains("test") || file.contains("spec");
-        is_a_test && (words.contains(stem) || bare.is_some_and(|name| words.contains(name)))
+        words.contains(stem) || bare.is_some_and(|name| words.contains(name))
     };
     new.iter().filter(is_named).cloned().collect()
+}
+
+/// Whether a file is a test, or belongs to tests, as far as its name and its folders say.
+pub fn is_a_test(path: &str) -> bool {
+    const WORDS: &[&str] = &["e2e", "spec", "specs", "test", "testdata", "tests"];
+    let stem = path.rsplit('/').next().unwrap_or(path);
+    let stem = stem.split('.').next().unwrap_or(stem);
+    // `CartTest.java`, `CartTests.cs`, `CartSpec.scala`
+    let is_named_so = ["Test", "Tests", "Spec"].iter().any(|end| {
+        stem.strip_suffix(end)
+            .is_some_and(|name| name.ends_with(|c: char| c.is_ascii_alphanumeric()))
+    });
+    let mut parts = path.split(['/', '.', '_', '-']);
+    is_named_so || parts.any(|part| WORDS.contains(&part.to_ascii_lowercase().as_str()))
 }
 
 fn unquoted(word: &str) -> &str {
@@ -406,14 +589,23 @@ pub async fn of_the_checkout(repo: &Repo, named: Vec<String>) -> Vec<String> {
     here
 }
 
-/// What a command that runs in `folder` needs and `at` does not have: the folder, or a file of
-/// the checkout that the command names.
-pub async fn lacks(repo: &Repo, at: &At, folder: &str, command: &str) -> Option<String> {
-    let mut needed = of_the_checkout(repo, named_in(command, folder)).await;
-    if !folder.is_empty() {
-        needed.insert(0, folder.to_string());
+/// What `command` needs of the repository to run in `folder`: the folder, and the files it names
+/// that are in the checkout, or in `tree`.
+pub async fn needed(repo: &Repo, folder: &str, command: &str, tree: Option<&str>) -> Vec<String> {
+    let named = named_in(command, folder);
+    let mut needed = of_the_checkout(repo, named.clone()).await;
+    if let Some(tree) = tree {
+        needed.extend(repo.there(tree, &named).await.unwrap_or_default());
     }
-    let there = repo.there(&at.commit.tree, &needed).await.ok()?;
+    needed.extend((!folder.is_empty()).then(|| folder.to_string()));
+    needed.sort();
+    needed.dedup();
+    needed
+}
+
+/// The first of the `needed` that `at` does not have. `folder` is the one the command runs in.
+pub async fn lacks(repo: &Repo, at: &At, folder: &str, needed: &[String]) -> Option<String> {
+    let there = repo.there(&at.commit.tree, needed).await.ok()?;
     let goes_along = |path: &str| {
         // One file in it does not make the folder that a command runs in.
         let is_made = |one: &String| path != folder && is_below(one, path);
@@ -421,9 +613,8 @@ pub async fn lacks(repo: &Repo, at: &At, folder: &str, command: &str) -> Option<
             .iter()
             .any(|one| is_below(path, one) || is_made(one))
     };
-    needed
-        .into_iter()
-        .find(|path| !there.contains(path) && !goes_along(path))
+    let lacks = |path: &&String| !there.contains(*path) && !goes_along(path);
+    needed.iter().find(lacks).cloned()
 }
 
 #[cfg(test)]

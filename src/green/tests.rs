@@ -154,6 +154,8 @@ impl Project {
                 exit: *exit,
                 run_id: "20260101-000000-abcd",
                 beside: &nothing,
+                cached: false,
+                limit: None,
             })
             .collect();
         self.store.record(&snapshot, &head, &ran).await
@@ -899,6 +901,8 @@ async fn a_linked_worktree_has_states_of_its_own() {
         exit: 0,
         run_id: "r",
         beside: &Beside::default(),
+        cached: false,
+        limit: None,
     };
     project.store.record(&snapshot, &head, &[ran]).await;
     fs::write(other.join("src/lib.rs"), "bad\n").unwrap();
@@ -1845,4 +1849,85 @@ async fn no_mixture_of_changes_loses_a_byte() {
             log.push(format!("restore {}", short(&state)));
         }
     }
+}
+
+/// What is known of a command goes by the files, by its time limit, and by how often it ran.
+#[tokio::test]
+async fn a_result_is_known_with_all_that_belongs_to_it() {
+    let project = Project::new();
+    let nothing = Beside::default();
+    let snapshot = CheckoutSnapshot::capture(&project.root).await.unwrap();
+    let head = Head::read(&project.root).await;
+    let at = At::of(commit_of(&project.root, "HEAD").await.unwrap());
+    let ran = |exit, run_id, cached, limit| Ran {
+        command: "npm test",
+        cwd: "",
+        exit,
+        run_id,
+        beside: &nothing,
+        cached,
+        limit,
+    };
+    let known = |limit| {
+        let mut known = project.store.outcomes("", "npm test 2>&1 | tail", limit);
+        let known = known.remove(&snapshot.target_tree);
+        known.map(|known| {
+            let of = (known.passes, known.failures, known.passed_in_a_checkout);
+            (known.seen.run_id.clone(), of)
+        })
+    };
+    let is = |run_id: &str, of: (u32, u32, bool)| Some((run_id.to_string(), of));
+    assert_eq!(known(None), None);
+    let (store, tree) = (&project.store, &snapshot.target_tree);
+    // From the cache, and nobody here knows of the run it came from.
+    let other = "a".repeat(40);
+    let cached = [ran(0, "0", true, Some(10))];
+    store.record_on(&project.root, &at, &other, &cached).await;
+    let outcome = store.outcomes("", "npm test", None).remove(&other).unwrap();
+    assert_eq!((outcome.passes, outcome.seen.limit), (0, None));
+    store
+        .record_on(&project.root, &at, tree, &[ran(0, "1", false, None)])
+        .await;
+    assert_eq!(known(None), is("1", (1, 0, false)));
+    // The answer from the cache is none of its own, here and in a checkout; one more run is.
+    store
+        .record(&snapshot, &head, &[ran(0, "1b", true, None)])
+        .await;
+    assert_eq!(known(None).unwrap().1, (1, 0, true));
+    store
+        .record_on(&project.root, &at, tree, &[ran(0, "2", true, None)])
+        .await;
+    assert_eq!(known(None).unwrap().1, (1, 0, true));
+    store
+        .record_on(&project.root, &at, tree, &[ran(0, "3", false, None)])
+        .await;
+    assert_eq!(known(None).unwrap().1, (2, 0, true));
+    // In a checkout with these files.
+    store
+        .record(&snapshot, &head, &[ran(0, "4", false, None)])
+        .await;
+    assert_eq!(known(None).unwrap().1, (3, 0, true));
+    // One that came out the other way is not forgotten for it, and does not make it forgotten.
+    store
+        .record_on(&project.root, &at, tree, &[ran(1, "5", false, None)])
+        .await;
+    assert_eq!(known(None).unwrap().1, (3, 1, true));
+
+    // What passed within ten seconds passes with more time, and without a limit. What failed
+    // within them might have been stopped by them. What passed without a limit might take longer.
+    let known_with = |limit| {
+        let of = known(limit).map(|(_, of)| of);
+        of.map(|(passes, failures, _)| (passes, failures))
+    };
+    assert_eq!(known_with(Some(10)), None);
+    store
+        .record_on(&project.root, &at, tree, &[ran(0, "6", false, Some(10))])
+        .await;
+    store
+        .record_on(&project.root, &at, tree, &[ran(1, "7", false, Some(10))])
+        .await;
+    assert_eq!(known_with(Some(5)), None);
+    assert_eq!(known_with(Some(10)), Some((1, 1)));
+    assert_eq!(known_with(Some(20)), Some((1, 0)));
+    assert_eq!(known_with(None), Some((4, 1)));
 }

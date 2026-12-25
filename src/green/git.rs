@@ -37,6 +37,15 @@ impl Blob {
     }
 }
 
+/// Which commits lie between two of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// All that led from the one to the other.
+    All,
+    /// Those of the branch itself, and not what was merged into it.
+    FirstParents,
+}
+
 /// Where the checkout stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
@@ -324,8 +333,15 @@ impl Repo {
 
     /// The commits up to `bad` that are in the history of none of the `good` ones: first the one
     /// that cuts them best in two, last `bad` itself.
-    pub async fn halves(&self, bad: &str, good: &[String]) -> Result<Vec<String>, String> {
-        let mut asked = vec!["rev-list", "--bisect-all", bad, "--not"];
+    pub async fn halves(
+        &self,
+        bad: &str,
+        good: &[String],
+        way: Way,
+    ) -> Result<Vec<String>, String> {
+        let mut asked = vec!["rev-list", "--bisect-all"];
+        asked.extend((way == Way::FirstParents).then_some("--first-parent"));
+        asked.extend([bad, "--not"]);
         asked.extend(good.iter().map(String::as_str));
         let lines = self.listed(&asked).await?;
         // "<id> (dist=3)"
@@ -333,16 +349,46 @@ impl Repo {
         Ok(lines.iter().filter_map(id).collect())
     }
 
-    /// The commits that led to `commit`, that one first: of each its first parent.
-    pub async fn first_parents(&self, commit: &str) -> Result<Vec<String>, String> {
-        self.listed(&["rev-list", "--first-parent", commit, "--"])
-            .await
+    /// The commits that led to `commit`, that one first: of each its first parent. Without those
+    /// in the history of `oldest`.
+    pub async fn first_parents(
+        &self,
+        commit: &str,
+        oldest: Option<&Commit>,
+    ) -> Result<Vec<String>, String> {
+        let mut asked = vec!["rev-list", "--first-parent", commit, "--not"];
+        asked.extend(oldest.map(|oldest| oldest.id.as_str()));
+        self.listed(&asked).await
     }
 
     /// Whether this clone holds only the newest part of the history.
     pub async fn is_shallow(&self) -> bool {
         let said = self.listed(&["rev-parse", "--is-shallow-repository"]).await;
         said.is_ok_and(|lines| lines.first().is_some_and(|line| line == "true"))
+    }
+
+    /// Whether some file of `tree` has `text` in it.
+    pub async fn has_text(&self, tree: &str, text: &str) -> bool {
+        let asked = ["grep", "-I", "-q", "-F", "-e", text, tree, "--"];
+        run(&self.root, &[], None, &asked).await.is_ok()
+    }
+
+    /// The files of the checkout that are not as the last commit has them, without those that it
+    /// lacks and those that were deleted.
+    pub async fn changed_files(&self) -> Vec<String> {
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-relative",
+            "--no-renames",
+            "--no-ext-diff",
+            "--diff-filter=AMT",
+            "-z",
+            "HEAD",
+            "--",
+        ];
+        let out = run(&self.root, &[], None, &args).await;
+        nul_separated(&out.unwrap_or_default()).collect()
     }
 
     /// The files of the checkout that git does not know yet and does not ignore.
@@ -419,6 +465,12 @@ impl Repo {
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
+    /// The commit from which `one` and `other` went their own ways.
+    pub async fn where_they_part(&self, one: &str, other: &str) -> Option<String> {
+        let lines = self.listed(&["merge-base", one, other]).await.ok()?;
+        lines.into_iter().next()
+    }
+
     /// Whether `one` is `other`, or in its history.
     pub async fn leads_to(&self, one: &str, other: &str) -> bool {
         let asked = ["merge-base", "--is-ancestor", one, other];
@@ -435,11 +487,14 @@ impl Repo {
         let seconds = when.split_whitespace().rev().nth(1);
         let seconds = seconds.and_then(|seconds| seconds.parse::<i64>().ok());
         let at = seconds.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
-        let before = match commit.parents.first() {
-            Some(parent) => self.commit(parent).await?.tree,
-            None => EMPTY_TREE.to_string(),
+        let mut files = match commit.parents.first() {
+            None => self.names_between(EMPTY_TREE, &commit.tree).await?,
+            // A clone without its whole history may not have it. Then nobody can say.
+            Some(parent) => match self.commit(parent).await {
+                Ok(before) => self.names_between(&before.tree, &commit.tree).await?,
+                Err(_) => Vec::new(),
+            },
         };
-        let mut files = self.names_between(&before, &commit.tree).await?;
         let files_count = files.len();
         files.truncate(NAMED);
         Ok(About {

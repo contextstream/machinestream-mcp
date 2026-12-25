@@ -83,6 +83,23 @@ pub struct Seen {
     /// What was sent with it beside the files of `tree`. `None`: an older version did not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<Beside>,
+    /// So many runs came out so on these files. An answer from the cache is none of its own, so
+    /// this is 0 when the run it came from is remembered elsewhere, or nowhere.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub runs: u32,
+    /// The time limit it was given, in seconds. `None` also for an answer from the cache: the
+    /// run it came from had another one, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for it
+fn is_one(runs: &u32) -> bool {
+    *runs == 1
 }
 
 /// Files that git ignores and that a check had all the same. They are in no commit.
@@ -112,6 +129,29 @@ impl Seen {
     /// The folder and the command: what makes two results comparable.
     pub fn what(&self) -> (&str, &str) {
         what_of(&self.cwd, &self.command)
+    }
+
+    /// Whether this is what a run with the time limit `limit` would say. One that was stopped by
+    /// its limit might have passed, and one that passed without a limit might be stopped by it.
+    pub fn holds_with(&self, limit: Option<u64>) -> bool {
+        let is_within = |own: u64| self.passed && limit.is_none_or(|limit| limit >= own);
+        self.limit == limit || self.limit.is_some_and(is_within)
+    }
+
+    /// Put this in the place of older results of the same kind on the same files. One that came
+    /// out the other way stays: together they say that the check is unsteady.
+    fn put_into(mut self, all: &mut Vec<Seen>, is_new_run: bool) {
+        let mut runs = 0;
+        all.retain(|old| {
+            let is_same = old.tree == self.tree && old.what() == self.what();
+            let is_same = is_same && old.passed == self.passed && old.limit == self.limit;
+            if is_same {
+                runs = runs.max(old.runs);
+            }
+            !is_same
+        });
+        self.runs = runs + u32::from(is_new_run);
+        all.push(self);
     }
 }
 
@@ -255,19 +295,14 @@ impl Index {
         self.states.iter_mut().find(|state| state.tree == tree)
     }
 
-    /// Remember a result. An older one of the same kind on the same files says nothing more.
-    pub fn add_result(&mut self, seen: Seen) {
-        self.seen.retain(|old| {
-            old.tree != seen.tree || old.what() != seen.what() || old.passed != seen.passed
-        });
-        self.seen.push(seen);
+    /// Remember a result. `is_new_run`: it was not answered from the cache.
+    pub fn add_result(&mut self, seen: Seen, is_new_run: bool) {
+        seen.put_into(&mut self.seen, is_new_run);
     }
 
     /// Remember a result on a commit that was asked for.
-    pub fn add_result_on_a_commit(&mut self, seen: Seen) {
-        self.on_commits
-            .retain(|old| old.tree != seen.tree || old.what() != seen.what());
-        self.on_commits.push(seen);
+    pub fn add_result_on_a_commit(&mut self, seen: Seen, is_new_run: bool) {
+        seen.put_into(&mut self.on_commits, is_new_run);
         let extra = self.on_commits.len().saturating_sub(KEEP_ON_COMMITS);
         self.on_commits.drain(..extra);
     }

@@ -196,6 +196,7 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         tool: "run",
         green: GreenStore::enabled(),
         at: at.clone(),
+        held: None,
         short_lived: true,
         sessions: true,
     };
@@ -226,8 +227,12 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
             let text = green::last_passed_text(last, Reader::Person, chrono::Utc::now());
             text.lines().for_each(say);
         }
+        format::before_the_changes(&result)
+            .iter()
+            .for_each(|line| say(line));
         if result.fails_as_committed() {
-            say(&format::how_to_find_the_commit(&args.command));
+            let (cwd, limit) = (args.cwd.as_deref(), args.timeout_seconds);
+            say(&format::how_to_find_the_commit(&args.command, cwd, limit));
         }
         return result.exit_code.unwrap_or(1);
     }
@@ -455,7 +460,7 @@ async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<
     let top = checkout_of(root).unwrap_or(root);
     let is_known = |one: &green::Passing| {
         store
-            .outcomes(&one.cwd, &one.command)
+            .outcomes(&one.cwd, &one.command, None)
             .contains_key(&commit.tree)
     };
     let mut wanted = store.passing(top, Some(HOURS));
@@ -497,6 +502,7 @@ async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<
         tool: "proof",
         green: Some(store.clone()),
         at: Some(At::of(commit)),
+        held: None,
         short_lived: true,
         sessions: true,
     };
@@ -540,10 +546,9 @@ pub async fn bisect(root: &Path, ask: bisect::Ask, json: bool) -> i32 {
             status::one_line(&ask.command, 120)
         );
     }
-    let hears = |looked: &bisect::Looked, left: Option<usize>| {
+    let hears = |said: bisect::Said<'_>| {
         if !json {
-            let left = left.map(|left| format!("  [{left} left]"));
-            println!("  {}{}", looked.line(), left.unwrap_or_default());
+            println!("  {}", said.line());
         }
     };
     let runs = RunStore::default();
@@ -577,7 +582,7 @@ pub async fn bisect(root: &Path, ask: bisect::Ask, json: bool) -> i32 {
     } else {
         println!("\n{}", report.text(Reader::Person, chrono::Utc::now()));
     }
-    i32::from(!report.is_found())
+    i32::from(report.found().is_none())
 }
 
 /// `last-green`: the last state that passed, what changed since, and the way back to it.
