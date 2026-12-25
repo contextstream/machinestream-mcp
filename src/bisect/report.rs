@@ -130,9 +130,15 @@ impl Report {
         }
     }
 
-    /// Whether there was nothing to check, as far as anybody can tell: it says so, or it passes.
-    fn is_about_nothing(&self) -> bool {
-        self.nothing.is_some() || matches!(self.end, End::Passes(_))
+    /// Whether the next step is to look with the tests that did not go along: there was nothing to
+    /// check, as far as anybody can tell. It says so, or it passes.
+    fn names_own_tests(&self) -> bool {
+        let is_about_nothing = match &self.end {
+            End::Passes(_) => self.changed.is_empty(),
+            End::NeverPassed { .. } => self.nothing.is_some(),
+            _ => false,
+        };
+        is_about_nothing && !self.own_tests.is_empty()
     }
 
     pub fn next_step(&self, reader: Reader) -> String {
@@ -162,7 +168,7 @@ impl Report {
                 }
             }
             End::Passes(_) | End::NeverPassed { .. }
-                if !self.own_tests.is_empty() && self.is_about_nothing() =>
+                if self.names_own_tests() =>
             {
                 let own = on_commit::listed(&self.own_tests);
                 match is_agent {
@@ -259,12 +265,16 @@ impl Report {
                     "It had passed until {commit}, and failed in another way from there on: {why}."
                 ));
             }
-            (None, _) => told.push("No commit was found that it passes on.".to_string()),
+            (None, Some(began)) => {
+                let (commit, why) = (began.text(), self.why(began));
+                told.push(format!("It had failed in another way since {commit} already, and no commit before that was found that it passes on: {why}."));
+            }
+            (None, None) => told.push("No commit was found that it passes on.".to_string()),
         }
         lines.push(format!("{}{}", told.join(" "), self.how_sure()));
         if let Some(old) = came_back {
             lines.push(format!(
-                "What it merged fails since {} or an older one. That had been repaired here, and came back with the merge.",
+                "What it merged fails too, since {} or an older one, though that had been repaired here.",
                 old.text()
             ));
         }
@@ -381,6 +391,17 @@ impl Report {
                 "Onto each commit went, as it is in the checkout: {with}.{without}"
             ));
         }
+        // It is about them that somebody may ask.
+        if !self.own_tests.is_empty() && !self.names_own_tests() {
+            let own = on_commit::listed(&self.own_tests);
+            let how = match reader {
+                Reader::Agent => "To look with one of them on each commit, name it in `with`.",
+                Reader::Person => {
+                    "To look with one of them on each commit, add --with and its name."
+                }
+            };
+            lines.push(format!("These tests are not committed as they are in the checkout, and had no part in it: {own}. {how}"));
+        }
         // Somebody at a terminal has read them as they came.
         if reader == Reader::Agent {
             lines.push("Looked at:".to_string());
@@ -489,6 +510,7 @@ impl Report {
             "with": self.with,
             "outcome": outcome,
             "made_sure": self.is_sure(),
+            "tests_left_out": self.own_tests,
             "looked_at": self.looked.iter().map(|one| json!({
                 "commit": one.commit.id,
                 "subject": one.commit.subject,
@@ -558,6 +580,7 @@ pub fn schema() -> Value {
             "could_also_be": {"type": "array", "items": commit, "description": "Commits on which it could not be checked and that may hold what broke it, the newest ones."},
             "could_also_be_count": {"type": "integer", "description": "How many of those there are."},
             "made_sure": {"type": "boolean", "description": "It came out so more than once on the commit that was found, and on the one before it."},
+            "tests_left_out": {"type": "array", "items": {"type": "string"}, "description": "Tests of the checkout that are not committed as they are, and had no part in the search: name them in `with` to look with them."},
             "looked_at": {"type": "array", "items": {"type": "object", "properties": {
                 "commit": {"type": "string"}, "subject": {"type": "string"},
                 "outcome": {"type": "string", "enum": ["passes", "fails", "fails_otherwise", "nothing_to_check", "could_not_run"], "description": "fails: as it does on the bad commit. fails_otherwise: in another way. nothing_to_check: a test, a script or a folder was not there."},

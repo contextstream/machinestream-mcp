@@ -60,6 +60,9 @@ pub struct Looked {
     /// What else is to say of it: how it fails, what is not there, why it could not run, or that
     /// it passed because no test ran.
     pub why: Option<String>,
+    /// It fails otherwise, and all that fails there fails now too: something that fails now does
+    /// not fail there.
+    pub fails_less: bool,
     pub run_id: Option<String>,
     /// The exit status of that run.
     pub exit: Option<i32>,
@@ -90,6 +93,11 @@ impl Looked {
             Verdict::Nothing => format!("nothing {commit}: {why}"),
             Verdict::Unknown => format!("unknown {commit}: {why}"),
         }
+    }
+
+    /// Whether it says that the failure is not there, and not only that another one is.
+    fn is_without_it(&self) -> bool {
+        self.verdict == Verdict::Passes || self.fails_less
     }
 
     /// Whether as many runs came out so as it takes to name a commit by them.
@@ -173,11 +181,8 @@ pub trait Judge {
     /// both have in common that is looked for, or any failure, when that is nothing. Which one,
     /// in words.
     fn narrows(&mut self, other: &Looked) -> &'static str;
-    /// What a run that was looked at says after that.
-    fn reads_again(
-        &mut self,
-        looked: &Looked,
-    ) -> impl Future<Output = (Verdict, Option<String>)> + Send;
+    /// What was looked at, as it is read after that.
+    fn reads_again(&mut self, looked: &Looked) -> impl Future<Output = Looked> + Send;
 }
 
 /// What is said while a search goes on.
@@ -313,7 +318,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
                     self.what_counts = Some(counts);
                     for one in &mut self.looked {
                         if one.exit.is_some_and(|exit| exit != 0) {
-                            (one.verdict, one.why) = self.judge.reads_again(one).await;
+                            *one = self.judge.reads_again(one).await;
                         }
                     }
                     (self.hears)(Said::Goes(&format!(
@@ -353,6 +358,11 @@ impl<'a, J: Judge + Send> Search<'a, J> {
                 bad = old;
                 continue;
             }
+            // Something hid it for a while, or it does not look the same each time.
+            if let Some(older) = self.older_that_fails(&first).await {
+                bad = older;
+                continue;
+            }
             // It may have been repaired for a while after that, and have broken once more.
             if looks > 0 {
                 looks -= 1;
@@ -360,8 +370,8 @@ impl<'a, J: Judge + Send> Search<'a, J> {
                     (self.hears)(Said::Goes(
                         "Was it repaired for a while since then? A look where nobody looked yet.",
                     ));
-                    let verdict = self.look(&middle, None).await?;
-                    if matches!(verdict, Verdict::Passes | Verdict::FailsOtherwise) {
+                    self.look(&middle, None).await?;
+                    if self.seen(&middle).is_some_and(Looked::is_without_it) {
                         (from, bad) = (Some(middle), next);
                         continue;
                     }
@@ -369,6 +379,31 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             }
             return self.told_of(first, or).await;
         }
+    }
+
+    /// The oldest commit before `first` on which it fails in the same way, when nothing says that it
+    /// was repaired between the two.
+    async fn older_that_fails(&self, first: &Commit) -> Option<Commit> {
+        let mut oldest: Option<&Commit> = None;
+        for one in self.looked.iter().filter(|one| is_it(one.verdict)) {
+            let commit = &one.commit;
+            let is_older = match oldest {
+                Some(oldest) => self.repo.leads_to(&commit.id, &oldest.id).await,
+                None => commit.tree != first.tree,
+            };
+            if !is_older || !self.repo.leads_to(&commit.id, &first.id).await {
+                continue;
+            }
+            let mut was_repaired = false;
+            for other in self.looked.iter().filter(|one| one.is_without_it()) {
+                was_repaired |= self.repo.leads_to(&commit.id, &other.commit.id).await
+                    && self.repo.leads_to(&other.commit.id, &first.id).await;
+            }
+            if !was_repaired {
+                oldest = Some(commit);
+            }
+        }
+        oldest.cloned()
     }
 
     /// The middle of the longest stretch from `first` to `newest` where nobody looked, and the
@@ -545,6 +580,18 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         newest
     }
 
+    /// The oldest commit in the history of `commit` that fails, in whatever way.
+    async fn oldest_that_fails(&self, commit: &Commit) -> Commit {
+        let mut oldest = commit;
+        for one in &self.looked {
+            let fails = matches!(one.verdict, Verdict::Fails | Verdict::FailsOtherwise);
+            if fails && self.repo.leads_to(&one.commit.id, &oldest.id).await {
+                oldest = &one.commit;
+            }
+        }
+        oldest.clone()
+    }
+
     /// What to say of `first`, by what is known of the commits before it.
     async fn told_of(&mut self, mut first: Commit, mut or: Others) -> Result<End, String> {
         let commit_of = |looked: Option<&Looked>| looked.map(|one| one.commit.clone());
@@ -557,18 +604,36 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             let before = before.or_else(|| or.named.first().cloned());
             return Ok(self.never_passed(first, before).await);
         }
+        // It had failed already, in another way. Since when?
         let mut began = None;
-        if let Some((other, passes_on)) = other.zip(passes.clone()) {
-            // It had failed already, in another way. Since when?
-            if self.repo.leads_to(&passes_on.id, &other.id).await {
-                let fails = |verdict| matches!(verdict, Verdict::Fails | Verdict::FailsOtherwise);
-                let (since, others) = self.between(passes_on, other, Way::All, &fails).await?;
-                match self.verdict_of(&since) {
-                    // Something else hid it for a while.
-                    Some(Verdict::Fails) => (first, or) = (since, others),
-                    _ => began = Some(since),
-                }
-                passes = commit_of(self.newest(Verdict::Passes, &first).await);
+        let ends = match (other.clone(), &passes) {
+            (Some(other), Some(passes)) if self.repo.leads_to(&passes.id, &other.id).await => {
+                Some((passes.clone(), other))
+            }
+            // Nobody knows of one that passes. If there is one, it lies before the oldest of
+            // these, and after one on which there was nothing to check.
+            (Some(other), None) => {
+                let other = self.oldest_that_fails(&other).await;
+                let nothing = commit_of(self.newest(Verdict::Nothing, &other).await);
+                let before = nothing.or(commit_of(self.newest(Verdict::Unknown, &other).await));
+                before.map(|before| (before, other))
+            }
+            _ => None,
+        };
+        if let Some((from, until)) = ends {
+            let fails = |verdict| matches!(verdict, Verdict::Fails | Verdict::FailsOtherwise);
+            let (since, others) = self.between(from, until, Way::All, &fails).await?;
+            match self.verdict_of(&since) {
+                // Something else hid it for a while.
+                Some(Verdict::Fails) => (first, or) = (since, others),
+                _ => began = Some(since),
+            }
+            let had_passed = passes.is_some();
+            passes = commit_of(self.newest(Verdict::Passes, &first).await);
+            // Now that one passes, those with nothing to check may hold what broke it.
+            let is_news = !had_passed && passes.is_some() && began.is_some();
+            if let Some(other) = other.filter(|_| is_news) {
+                (first, or) = self.between(other, first, Way::All, &is_it).await?;
             }
         }
         let about = self.repo.about(&first).await?;
@@ -607,11 +672,17 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         let mut without_it = None;
         let mut otherwise = None;
         let mut unknown = None;
+        // On one of them something does not fail that fails now. So it was repaired since any
+        // older one on which it fails.
+        let mut is_settled = false;
         let mut no_answer = 0;
         for at in places {
             let commit = self.repo.commit(&line[at]).await?;
             let count = self.looked.len();
-            match self.look(&commit, None).await? {
+            let verdict = self.look(&commit, None).await?;
+            is_settled |= self.seen(&commit).is_some_and(|one| one.fails_less);
+            match verdict {
+                Verdict::Fails if is_settled => continue,
                 // One nearer that fails in another way is as good an end, and leaves less.
                 Verdict::Passes => return Ok(Some(otherwise.unwrap_or(commit))),
                 Verdict::Fails => {

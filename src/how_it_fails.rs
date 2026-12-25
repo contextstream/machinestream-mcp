@@ -17,6 +17,8 @@ use crate::status::one_line;
 
 /// Signs that are kept of one output.
 const MOST: usize = 500;
+/// Tests that may be new, for the others to tell whether a failure is the same.
+const MOST_NEW: usize = 5;
 
 /// How a line looks that says what failed.
 const SAYS_IT: &[&str] = &[
@@ -60,9 +62,9 @@ const A_TEST: &[&str] = &[
     // cargo, and nextest
     r"test (.+) \.\.\. FAILED",
     r"FAIL \[\s*[\d.]+s\](?: \(\s*\d+/\d+\))? (.+)",
-    // vitest: the file, then the test's place in it. Then vitest, node and jest.
+    // vitest: the file, then the test's place in it. Then jest, and node.
     r"FAIL\s+(\S+ > .+)",
-    r"[✖✗✘✕×●] (.+?)(?: \(?[\d.]+\s?m?s\)?)?",
+    r"● (.+)",
     r"not ok \d+ - (.+)",
     // pytest and unittest
     r"(?:FAILED|ERROR) (\S+::.+?)(?: - .*)?",
@@ -75,6 +77,10 @@ const A_TEST: &[&str] = &[
     r"Failed ([\w.]+(?:\(.*\))?) \[.*",
     r"rspec (\S+(?: # .+)?)",
 ];
+
+/// A mark before the bare name of a test. Vitest and jest name it once more, with its place, and
+/// then this one says nothing new. Node has only this.
+const MARKED: &str = r"[✖✗✘✕×] (.+?)(?: \(?[\d.]+\s?m?s\)?)?(?: \((?:retry|repeat) x\d+\))*";
 
 /// How a line looks that says where a test that failed is from: a target of cargo, a file, a
 /// package of go. Two of the same name are told apart by it.
@@ -148,10 +154,19 @@ pub struct Signs {
 pub enum Likeness {
     /// All that fails here fails there too.
     Same,
-    /// The same, if these files were not there: then what fails now was in a file of the same name
-    /// in another folder.
-    SameIfMoved(Vec<String>),
+    /// The same, if this is what makes the difference.
+    SameWith(Changes),
     Another,
+}
+
+/// What may have changed between two commits, so that one failure has two looks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// Files that are here now, and that had the other path then.
+    pub moved: Vec<(String, String)>,
+    /// Files and tests that were not there yet. The others fail on both.
+    pub new_files: Vec<String>,
+    pub new_tests: Vec<String>,
 }
 
 /// What a line is that begins with one of `patterns`, after the package it may be from.
@@ -179,6 +194,7 @@ impl Signs {
         static TEST: LazyLock<Named> = LazyLock::new(|| Named::new(A_TEST));
         static PLACE: LazyLock<Named> = LazyLock::new(|| Named::new(FROM));
         static NUMBERED: LazyLock<Named> = LazyLock::new(|| Named::new(&[LISTED]));
+        static MARK: LazyLock<Named> = LazyLock::new(|| Named::new(&[MARKED]));
         static SUM: LazyLock<Regex> = LazyLock::new(|| any_of(&[FAILED_IN_ALL]));
         static NO_NAME: LazyLock<Regex> = LazyLock::new(|| any_of(&[NO_TEST]));
         // A file alone on its line, as eslint has it above what it says of the file.
@@ -194,6 +210,7 @@ impl Signs {
         let plain = strip_ansi(output);
         let mut signs = Self::default();
         let mut numbered = Vec::new();
+        let mut marked = Vec::new();
         let mut of_lines = Vec::new();
         let mut has_sum = false;
         let mut file = None;
@@ -211,6 +228,9 @@ impl Signs {
             if let Some(name) = test {
                 signs.first.get_or_insert_with(|| one_line(line, 1000));
                 signs.names(&name);
+            } else if let Some(name) = MARK.find(line).filter(|name| !NO_NAME.is_match(name)) {
+                signs.first.get_or_insert_with(|| one_line(line, 1000));
+                marked.push(name);
             } else if let Some(place) = PLACE.find(line) {
                 signs.places.insert(place);
             } else if A_SIGN.is_match(line) && !NONE.is_match(line) {
@@ -234,6 +254,14 @@ impl Signs {
                 signs.names(&name);
             }
         }
+        let is_told = |mark: &String| {
+            let mark = without_places(mark);
+            let is_it = |by: &str, name: &String| name.ends_with(&format!("{by}{mark}"));
+            let mut names = signs.tests.iter();
+            names.any(|name| *name == mark || is_it(" > ", name) || is_it(" › ", name))
+        };
+        marked.retain(|mark| !is_told(mark));
+        marked.iter().for_each(|mark| signs.names(mark));
         // With a test's name, what else is said of its failure may change.
         match signs.name_a_test() {
             true => signs.lines.clear(),
@@ -281,33 +309,70 @@ impl Signs {
     /// Every test of a runner fails with the same words, so where tests are named, only their
     /// names count, and where they are.
     pub fn compared_to(&self, other: &Self) -> Likeness {
-        if self.tests.is_empty() != other.tests.is_empty() {
+        let is_named = self.name_a_test();
+        if is_named != other.name_a_test() {
             return Likeness::Another;
         }
-        let (own, others) = match self.tests.is_empty() {
-            false => (&self.tests, &other.tests),
-            true => (&self.lines, &other.lines),
+        let (own, others) = match is_named {
+            true => (&self.tests, &other.tests),
+            false => (&self.lines, &other.lines),
         };
-        let is_cut = self.is_cut || other.is_cut;
-        let is_the_same = match (own.is_empty(), is_cut) {
-            // Whoever tells nothing is the same as another one that tells nothing.
-            (true, _) => others.is_empty(),
-            (false, true) => !own.is_disjoint(others),
-            (false, false) => own.is_subset(others),
+        let or_another = |is_the_same: bool| match is_the_same {
+            true => Likeness::Same,
+            false => Likeness::Another,
         };
-        let mut elsewhere = self.places.difference(&other.places);
-        match elsewhere.clone().next() {
-            _ if !is_the_same => Likeness::Another,
-            Some(_) if !is_cut => {
-                let names: BTreeSet<&str> = other.places.iter().map(|one| name_of(one)).collect();
-                let may_have_moved =
-                    |place: &String| is_a_file(place) && names.contains(name_of(place));
-                match elsewhere.clone().all(may_have_moved) {
-                    true => Likeness::SameIfMoved(elsewhere.by_ref().cloned().collect()),
-                    false => Likeness::Another,
-                }
+        // Whoever tells nothing is the same as another one that tells nothing.
+        if own.is_empty() {
+            return or_another(others.is_empty());
+        }
+        if self.is_cut || other.is_cut {
+            return or_another(!own.is_disjoint(others));
+        }
+        let missing: Vec<String> = own.difference(others).cloned().collect();
+        let may_be_new = is_named && missing.len() < own.len() && missing.len() <= MOST_NEW;
+        if !missing.is_empty() && !may_be_new {
+            return Likeness::Another;
+        }
+        let mut changes = Changes {
+            new_tests: missing,
+            ..Changes::default()
+        };
+        let mut have_a_place = self.places.is_empty();
+        for place in &self.places {
+            let is_it = |one: &String| one == place || are_one_target(one, place);
+            if other.places.iter().any(is_it) {
+                have_a_place = true;
+                continue;
             }
-            _ => Likeness::Same,
+            if !is_a_file(place) {
+                return Likeness::Another;
+            }
+            let was_it = |one: &&String| name_of(one) == name_of(place);
+            let mut before = other.places.difference(&self.places);
+            match before.find(was_it) {
+                Some(before) => {
+                    have_a_place = true;
+                    changes.moved.push((place.clone(), before.clone()));
+                }
+                None => changes.new_files.push(place.clone()),
+            }
+        }
+        match have_a_place {
+            false => Likeness::Another,
+            true if changes == Changes::default() => Likeness::Same,
+            true => Likeness::SameWith(changes),
+        }
+    }
+
+    /// Whether all that fails in `other` fails here, and more does here.
+    pub fn are_more_than(&self, other: &Self) -> bool {
+        let is_more = |own: &BTreeSet<String>, others: &BTreeSet<String>| {
+            !others.is_empty() && others.len() < own.len() && others.is_subset(own)
+        };
+        match (self.name_a_test(), other.name_a_test()) {
+            (true, true) => is_more(&self.tests, &other.tests),
+            (false, false) => is_more(&self.lines, &other.lines),
+            _ => false,
         }
     }
 
@@ -327,6 +392,35 @@ impl Signs {
         let has_none = self.tests.is_empty() && other.tests.is_empty();
         (is_named || (has_none && !common.lines.is_empty())).then_some(common)
     }
+}
+
+/// What of a test's name stands in the file that has it: the last part, without its parameters.
+/// `None`: too little to look for.
+pub fn as_written(test: &str) -> Option<&str> {
+    let parts = [" > ", " › ", "::", ": ", "/"];
+    let last = parts.iter().fold(test, |name, by| {
+        name.rsplit_once(by).map_or(name, |(_, last)| last)
+    });
+    let last = last.split('[').next().unwrap_or(last);
+    let last = last.trim_end_matches("()").trim();
+    (last.chars().count() >= 3).then_some(last)
+}
+
+/// Whether two targets of cargo are the same one: a project that becomes a workspace has the name
+/// of the package in front from then on.
+fn are_one_target(one: &str, other: &str) -> bool {
+    let split = |target: &str| -> (Option<String>, String) {
+        let named = target
+            .strip_prefix("-p ")
+            .and_then(|rest| rest.split_once(' '));
+        match named {
+            Some((package, rest)) => (Some(package.to_string()), rest.to_string()),
+            None => (None, target.to_string()),
+        }
+    };
+    let ((package, target), (other_package, other_target)) = (split(one), split(other));
+    let is_one_without = package.is_none() || other_package.is_none();
+    target.starts_with("--") && target == other_target && is_one_without
 }
 
 /// Whether something looks like a file and not like a package, a class or a name.
@@ -478,6 +572,7 @@ mod tests {
                 "test tests::adds ... FAILED (-p cart --lib)",
             ),
             (VITEST, "× the total has every price 8ms (src/cart.test.js)"),
+            ("× adds 97ms (retry x2)\n FAIL  cart.test.js > adds\n", "× adds 97ms (retry x2) (cart.test.js)"),
         ] {
             assert_eq!(Signs::of(output).told().as_deref(), Some(told));
         }
@@ -514,9 +609,14 @@ mod tests {
             ),
             (tsc, tsc.replace("lib/", "src/"), "lib/tax.ts"),
         ] {
-            let likeness = Signs::of(now).compared_to(&Signs::of(&moved));
-            let expected = Likeness::SameIfMoved(vec![file.to_string()]);
-            assert_eq!(likeness, expected, "{now}\n{moved}");
+            let Likeness::SameWith(changes) = Signs::of(now).compared_to(&Signs::of(&moved)) else {
+                panic!("{now}\n{moved}");
+            };
+            assert_eq!(
+                (changes.moved[0].0.as_str(), changes.moved.len()),
+                (file, 1)
+            );
+            assert!(changes.new_files.is_empty() && changes.new_tests.is_empty());
         }
         // Another name of the file, or another package, is no move.
         for (now, then) in [
@@ -541,6 +641,72 @@ mod tests {
             ("CartTest", false),
         ] {
             assert_eq!(is_a_file(place), is_one, "{place}");
+        }
+    }
+
+    /// The same test keeps failing, and what is printed of it changes with the project.
+    #[test]
+    fn the_same_failure_has_more_than_one_look() {
+        // jest prints more of a file when it is the only one.
+        let one = "FAIL test/cart.test.js\n  cart\n    ✕ adds (2 ms)\n\n  ● cart › adds\n";
+        let two = "PASS test/old.test.js\nFAIL test/cart.test.js\n  ● cart › adds\n";
+        // A crate becomes one of a workspace.
+        let alone = "test adds ... FAILED\n\nerror: test failed, to rerun pass `--test total`\n";
+        let within = alone.replace("--test", "-p prices --test");
+        // vitest tries it again.
+        let retried =
+            "× adds 97ms (retry x2)\n FAIL  cart.test.js > adds\n FAIL  cart.test.js > adds\n";
+        for (now, then) in [
+            (one, two),
+            (alone, within.as_str()),
+            (retried, &retried.replace("97ms", "60ms")),
+        ] {
+            assert!(
+                is_the_same(now, then) && is_the_same(then, now),
+                "{now}\n{then}"
+            );
+        }
+        let other = within.replace("prices", "money");
+        assert!(!is_the_same(&within, &other));
+    }
+
+    /// A test, or a file with tests, that came while another one failed already.
+    #[test]
+    fn what_was_not_there_yet_says_nothing() {
+        let then = "not ok 1 - adds\n  location: '/srv/web/test/total.test.js:2:1'\n";
+        let more =
+            format!("{then}not ok 2 - adds twice\n  location: '/srv/web/test/total.test.js:9:1'\n");
+        let file =
+            format!("{then}not ok 1 - ships\n  location: '/srv/web/test/ship.test.js:2:1'\n");
+        let like = |now: &str| Signs::of(now).compared_to(&Signs::of(then));
+        let changes = |new_files: &[&str], new_tests: &[&str]| {
+            let owned = |all: &[&str]| all.iter().map(|one| one.to_string()).collect();
+            Likeness::SameWith(Changes {
+                moved: Vec::new(),
+                new_files: owned(new_files),
+                new_tests: owned(new_tests),
+            })
+        };
+        assert_eq!(like(&more), changes(&[], &["adds twice"]));
+        assert_eq!(
+            like(&file),
+            changes(&["/srv/web/test/ship.test.js"], &["ships"])
+        );
+        // Nothing is left that fails on both.
+        let renamed = then.replace("adds", "adds two numbers");
+        assert_eq!(like(&renamed), Likeness::Another);
+        assert!(Signs::of(&more).are_more_than(&Signs::of(then)));
+        assert!(!Signs::of(then).are_more_than(&Signs::of(&more)));
+        assert!(!Signs::of(&renamed).are_more_than(&Signs::of(then)));
+        for (test, written) in [
+            ("cart › adds twice", Some("adds twice")),
+            ("tests::adds_twice", Some("adds_twice")),
+            ("test_total[eu-2]", Some("test_total")),
+            ("CartTest > adds()", Some("adds")),
+            ("packages/cart test: adds", Some("adds")),
+            ("a::b", None),
+        ] {
+            assert_eq!(as_written(test), written, "{test}");
         }
     }
 
@@ -575,7 +741,7 @@ mod tests {
         let common = now.in_common(&Signs::of(CARGO)).unwrap();
         let then = Signs::of(CARGO);
         assert_eq!(common.compared_to(&then), Likeness::Same);
-        assert_eq!(now.compared_to(&then), Likeness::Another);
+        assert_ne!(now.compared_to(&then), Likeness::Same);
         assert_eq!(now.in_common(&Signs::of("test ships ... FAILED\n")), None);
         assert_eq!(now.in_common(&Signs::of(silent)), None);
         assert!(Signs::of(one).in_common(&Signs::of(&both)).is_some());

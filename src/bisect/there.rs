@@ -11,7 +11,7 @@ use super::search::{Hears, Judge, Looked, Said, Verdict};
 use crate::check::{self, CheckResult, CheckSpec, RunOptions, STOPPED};
 use crate::engine::Engine;
 use crate::green::{Commit, GreenStore, Outcome, Repo};
-use crate::how_it_fails::{Likeness, Signs};
+use crate::how_it_fails::{as_written, Likeness, Signs};
 use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At, Held};
 use crate::runlog::RunStore;
@@ -39,6 +39,10 @@ pub struct There<'a> {
     pub timeout_seconds: Option<u64>,
     /// How it came out on the files of a tree.
     pub outcomes: HashMap<String, Outcome>,
+    /// The checkouts that what is known of a tree is from.
+    pub roots: HashMap<String, String>,
+    /// This checkout.
+    pub root: String,
     /// The service has run it, so it is one that can be run.
     pub has_run: bool,
     /// How it fails on the commit that the search began with. `None`: that is not known yet, or
@@ -64,8 +68,33 @@ pub struct Failure {
     is_any: bool,
 }
 
-/// What a run says of its commit, and what else is to say of it.
-type Read = (Verdict, Option<String>);
+/// A run that came to an end.
+struct Ran<'a> {
+    commit: &'a Commit,
+    exit: i32,
+    run_id: &'a str,
+    /// The checkout it was started from: its output names files by that.
+    root: &'a str,
+}
+
+/// What a run says of its commit.
+struct Read {
+    verdict: Verdict,
+    /// What else is to say of it.
+    why: Option<String>,
+    fails_less: bool,
+}
+
+impl Read {
+    fn new(verdict: Verdict, why: Option<String>) -> Self {
+        let fails_less = false;
+        Self {
+            verdict,
+            why,
+            fails_less,
+        }
+    }
+}
 
 impl There<'_> {
     /// What was not there on the commit the search began with, when that is why it fails.
@@ -126,105 +155,148 @@ impl There<'_> {
         run.await.remove(0)
     }
 
-    /// What a run on `commit` that ended with `exit` says. `None`: its output is gone, so nobody
-    /// can tell.
-    async fn reads(&self, commit: &Commit, exit: i32, run_id: &str) -> Option<Read> {
+    /// `None`: its output is gone, so nobody can tell.
+    async fn reads(&self, run: Ran<'_>) -> Option<Read> {
         let looked_for = self.looked_for.as_ref();
-        match exit {
+        match run.exit {
             0 => {
-                let output = self.store.read_log(run_id).unwrap_or_default();
-                let why = nothing_there(exit, &output);
+                let output = self.store.read_log(run.run_id).unwrap_or_default();
+                let why = nothing_there(run.exit, &output);
                 // When a test fails, one that did not run did not pass.
                 let is_a_test = looked_for.is_some_and(|failure| failure.signs.name_a_test());
                 return Some(match why.is_some() && is_a_test {
-                    true => (Verdict::Nothing, why),
-                    false => (Verdict::Passes, why),
+                    true => Read::new(Verdict::Nothing, why),
+                    false => Read::new(Verdict::Passes, why),
                 });
             }
             // As git's own `bisect` takes it.
-            125 => return Some((Verdict::Unknown, Some("exit 125".to_string()))),
+            125 => return Some(Read::new(Verdict::Unknown, Some("exit 125".to_string()))),
             _ => {}
         }
         let Some(looked_for) = looked_for else {
-            return Some((Verdict::Fails, None));
+            return Some(Read::new(Verdict::Fails, None));
         };
-        let here = self.failure(&commit.tree, exit, run_id)?;
+        let here = self.failure(&run)?;
         if here.was_stopped && !looked_for.was_stopped && !looked_for.is_any {
             let limit = self.timeout_seconds.unwrap_or_default();
             let why = format!("its time limit of {limit} s stopped it");
-            return Some((Verdict::Unknown, Some(why)));
+            return Some(Read::new(Verdict::Unknown, Some(why)));
         }
-        let how = || {
-            let how = here.signs.told();
-            Some(how.unwrap_or(format!("exit {exit}")))
-        };
-        Some(match (&here.nothing, &looked_for.nothing) {
-            (Some(_), Some(_)) => (Verdict::Fails, None),
-            (Some(why), None) if matches!(exit, 126 | 127) => (Verdict::Unknown, Some(why.clone())),
-            (Some(why), None) => (Verdict::Nothing, Some(why.clone())),
-            (None, _) if looked_for.is_any => (Verdict::Fails, None),
-            (None, Some(_)) => (Verdict::FailsOtherwise, how()),
-            (None, None) if looked_for.was_stopped != here.was_stopped => {
-                (Verdict::FailsOtherwise, how())
+        let same = Read::new(Verdict::Fails, None);
+        let how = here.signs.told().unwrap_or(format!("exit {}", run.exit));
+        let mut other = Read::new(Verdict::FailsOtherwise, Some(how));
+        Some(match (here.nothing, &looked_for.nothing) {
+            (Some(_), Some(_)) => same,
+            (Some(why), None) if matches!(run.exit, 126 | 127) => {
+                Read::new(Verdict::Unknown, Some(why))
             }
-            (None, None) => match self.is_the_same(looked_for, &here.signs, commit).await {
-                true => (Verdict::Fails, None),
-                false => (Verdict::FailsOtherwise, how()),
-            },
+            (Some(why), None) => Read::new(Verdict::Nothing, Some(why)),
+            (None, _) if looked_for.is_any => same,
+            (None, Some(_)) => other,
+            (None, None) if looked_for.was_stopped != here.was_stopped => other,
+            (None, None) if self.is_the_same(looked_for, &here.signs, run.commit).await => same,
+            (None, None) => {
+                other.fails_less = looked_for.signs.are_more_than(&here.signs);
+                other
+            }
         })
     }
 
-    /// Whether all that `failure` tells of failed on `commit` too, as `there` says. A file that
-    /// moved since then has another path, and is the same.
-    async fn is_the_same(&self, failure: &Failure, there: &Signs, commit: &Commit) -> bool {
-        let files = match failure.signs.compared_to(there) {
+    /// Whether all that `now` tells of failed on `commit` too, as `there` says. What has another
+    /// path since then is the same, and what was not there yet says nothing.
+    async fn is_the_same(&self, now: &Failure, there: &Signs, commit: &Commit) -> bool {
+        let changes = match now.signs.compared_to(there) {
             Likeness::Same => return true,
             Likeness::Another => return false,
-            Likeness::SameIfMoved(files) => files,
+            Likeness::SameWith(changes) => changes,
         };
-        let root = format!("{}/", self.repo.root.to_string_lossy());
-        let whole = |file: &String| match file.strip_prefix(&root) {
-            Some(file) => Ok(file.to_string()),
-            None => check::resolve_cwd(&self.folder, Some(file)),
+        let (tree, then) = (&now.tree, &commit.tree);
+        let (moved, before): (Vec<_>, Vec<_>) = changes.moved.iter().cloned().unzip();
+        let new = [&moved[..], &changes.new_files[..]].concat();
+        // They are there now, they were not there then, and what moved is gone.
+        let (new, before) = tokio::join!(self.all_in(tree, &new), self.all_in(then, &before));
+        let Some((new, before)) = new.zip(before) else {
+            return false;
         };
-        let files: Result<Vec<String>, String> = files.iter().map(whole).collect();
-        let Ok(files) = files else { return false };
-        // It is there now, and it was not there then.
-        let is_new = |file: &String| {
+        let goes_along = |file: &String| {
             let mut with = self.held.with.iter();
-            !with.any(|path| on_commit::is_below(file, path))
+            with.any(|path| on_commit::is_below(file, path))
         };
-        let now = self.repo.there(&failure.tree, &files).await;
-        let then = self.repo.there(&commit.tree, &files).await;
-        files.iter().all(is_new)
-            && now.is_ok_and(|now| now.len() == files.len())
-            && then.is_ok_and(|then| then.is_empty())
+        let were_there = self.repo.there(then, &new).await;
+        let are_left = self.repo.there(tree, &before).await;
+        if new.iter().any(goes_along)
+            || !were_there.is_ok_and(|there| there.is_empty())
+            || !are_left.is_ok_and(|left| left.is_empty())
+        {
+            return false;
+        }
+        for test in &changes.new_tests {
+            let Some(name) = as_written(test) else {
+                return false;
+            };
+            if !self.repo.has_text(tree, name).await || self.repo.has_text(then, name).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// These files as they are called from the top of the repository. The output names them from
+    /// there, or from the folder of the command. `None`: `tree` does not have all of them.
+    async fn all_in(&self, tree: &str, files: &[String]) -> Option<Vec<String>> {
+        let mut found = Vec::new();
+        for file in files {
+            let below = check::resolve_cwd(&self.folder, Some(file)).ok();
+            let ways = [below.unwrap_or_default(), file.clone()];
+            let there = self.repo.there(tree, &ways).await.ok()?;
+            found.push(ways.into_iter().find(|way| there.contains(way))?);
+        }
+        Some(found)
     }
 
     /// `None`: the run's output is gone.
-    fn failure(&self, tree: &str, exit: i32, run_id: &str) -> Option<Failure> {
-        let output = self.store.read_log(run_id)?;
-        let nothing = match exit {
-            126 | 127 => Some(format!("exit {exit}, so a program was not there")),
-            _ => nothing_there(exit, &output),
+    fn failure(&self, run: &Ran<'_>) -> Option<Failure> {
+        let output = self.store.read_log(run.run_id)?;
+        let output = output.replace(&format!("{}/", run.root), "");
+        let nothing = match run.exit {
+            126 | 127 => Some(format!("exit {}, so a program was not there", run.exit)),
+            _ => nothing_there(run.exit, &output),
         };
         Some(Failure {
-            tree: tree.to_string(),
+            tree: run.commit.tree.clone(),
             nothing,
             signs: Signs::of(&output),
-            was_stopped: exit == STOPPED && self.timeout_seconds.is_some(),
+            was_stopped: run.exit == STOPPED && self.timeout_seconds.is_some(),
             is_any: false,
         })
     }
 
-    fn looked(&self, commit: &Commit, (verdict, why): Read) -> Looked {
-        // The output names files by where the checkout is, and everybody here knows that.
-        let root = format!("{}/", self.repo.root.to_string_lossy());
-        let why = why.map(|why| one_line(&why.replace(&root, ""), WHY_CHARS));
+    /// The run of a commit that was looked at. `None`: nothing had to run.
+    fn run_of<'a>(&'a self, looked: &'a Looked) -> Option<Ran<'a>> {
+        let known = self.roots.get(&looked.commit.tree);
+        // What ran in this search did so from here.
+        let root = known
+            .filter(|_| looked.result.is_none())
+            .unwrap_or(&self.root);
+        Some(Ran {
+            commit: &looked.commit,
+            exit: looked.exit?,
+            run_id: looked.run_id.as_deref()?,
+            root,
+        })
+    }
+
+    fn looked(&self, commit: &Commit, read: Read) -> Looked {
+        // Everybody here knows where the checkout is.
+        let root = format!("{}/", self.root);
+        let why = read
+            .why
+            .map(|why| one_line(&why.replace(&root, ""), WHY_CHARS));
         Looked {
             commit: commit.clone(),
-            verdict,
+            verdict: read.verdict,
             why,
+            fails_less: read.fails_less,
             run_id: None,
             exit: None,
             result: None,
@@ -236,10 +308,16 @@ impl There<'_> {
     async fn result(&self, commit: &Commit, result: CheckResult) -> Looked {
         let read = match result.exit_code.filter(|_| result.ran) {
             Some(exit) => {
-                let read = self.reads(commit, exit, &result.run_id).await;
-                read.unwrap_or((Verdict::Fails, None))
+                let run = Ran {
+                    commit,
+                    exit,
+                    run_id: &result.run_id,
+                    root: &self.root,
+                };
+                let read = self.reads(run).await;
+                read.unwrap_or(Read::new(Verdict::Fails, None))
             }
-            None => (Verdict::Unknown, result.reason.clone()),
+            None => Read::new(Verdict::Unknown, result.reason.clone()),
         };
         Looked {
             run_id: Some(result.run_id.clone()),
@@ -256,7 +334,8 @@ impl Judge for There<'_> {
         let lacks = on_commit::lacks(self.repo, &at, &self.folder, &self.needed);
         if let Some(path) = lacks.await {
             let why = format!("it has no {}", one_line(&path, WHY_CHARS));
-            return Ok(Some(self.looked(commit, (Verdict::Nothing, Some(why)))));
+            let read = Read::new(Verdict::Nothing, Some(why));
+            return Ok(Some(self.looked(commit, read)));
         }
         if self.outcomes.is_empty() {
             return Ok(None);
@@ -266,20 +345,29 @@ impl Judge for There<'_> {
             return Ok(None);
         };
         let seen = &known.seen;
-        let read = self.reads(commit, seen.exit, &seen.run_id).await;
-        Ok(read.map(|read| {
-            let (same, other) = match seen.passed {
-                true => (known.passes, known.failures),
-                false => (known.failures, known.passes),
-            };
-            Looked {
-                run_id: Some(seen.run_id.clone()),
-                exit: Some(seen.exit),
-                runs: same.max(1),
-                was_other: other > 0,
-                ..self.looked(commit, read)
-            }
-        }))
+        let run = Ran {
+            commit,
+            exit: seen.exit,
+            run_id: &seen.run_id,
+            root: &known.root,
+        };
+        let Some(read) = self.reads(run).await else {
+            return Ok(None);
+        };
+        let (same, other) = match seen.passed {
+            true => (known.passes, known.failures),
+            false => (known.failures, known.passes),
+        };
+        let looked = Looked {
+            run_id: Some(seen.run_id.clone()),
+            exit: Some(seen.exit),
+            runs: same.max(1),
+            was_other: other > 0,
+            ..self.looked(commit, read)
+        };
+        let root = known.root.clone();
+        self.roots.insert(commit.tree.clone(), root);
+        Ok(Some(looked))
     }
 
     fn passed_in_a_checkout(&self, tree: &str) -> bool {
@@ -329,10 +417,8 @@ impl Judge for There<'_> {
         if looked.verdict != Verdict::Fails {
             return;
         }
-        let run = looked.exit.zip(looked.run_id.as_deref());
         // Without its output any failure is this one.
-        let tree = &looked.commit.tree;
-        let failure = run.and_then(|(exit, run_id)| self.failure(tree, exit, run_id));
+        let failure = self.run_of(looked).and_then(|run| self.failure(&run));
         self.looked_for = Some(failure.unwrap_or(Failure {
             is_any: true,
             ..Failure::default()
@@ -353,9 +439,7 @@ impl Judge for There<'_> {
     }
 
     fn narrows(&mut self, other: &Looked) -> &'static str {
-        let run = other.exit.zip(other.run_id.as_deref());
-        let tree = &other.commit.tree;
-        let other = run.and_then(|(exit, run_id)| self.failure(tree, exit, run_id));
+        let other = self.run_of(other).and_then(|run| self.failure(&run));
         if let Some(looked_for) = &mut self.looked_for {
             let is_alike = |other: &Failure| {
                 other.was_stopped == looked_for.was_stopped && other.nothing == looked_for.nothing
@@ -371,15 +455,25 @@ impl Judge for There<'_> {
         "any failure"
     }
 
-    async fn reads_again(&mut self, looked: &Looked) -> (Verdict, Option<String>) {
-        let before = (looked.verdict, looked.why.clone());
-        let Some((exit, run_id)) = looked.exit.zip(looked.run_id.as_deref()) else {
-            return before;
+    async fn reads_again(&mut self, looked: &Looked) -> Looked {
+        let read = match self.run_of(looked) {
+            Some(run) => self.reads(run).await,
+            None => None,
         };
-        let read = self.reads(&looked.commit, exit, run_id).await;
-        read.map_or(before, |read| {
-            let again = self.looked(&looked.commit, read);
-            (again.verdict, again.why)
-        })
+        let Some(read) = read else {
+            return looked.clone();
+        };
+        let Looked {
+            verdict,
+            why,
+            fails_less,
+            ..
+        } = self.looked(&looked.commit, read);
+        Looked {
+            verdict,
+            why,
+            fails_less,
+            ..looked.clone()
+        }
     }
 }

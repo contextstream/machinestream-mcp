@@ -29,6 +29,7 @@ const LINES: &[(&str, &str)] = &[
     ("error: could not find `Cargo.toml` in `", ""),
     ("error: manifest path `", "` does not exist"),
     // npm, pnpm, yarn and bun
+    ("Error: no test specified", ""),
     ("npm error Missing script: ", ""),
     ("npm ERR! Missing script: ", ""),
     ("npm error enoent Could not read package.json", ""),
@@ -108,10 +109,12 @@ pub fn nothing_there(exit: i32, output: &str) -> Option<String> {
 const RAN: &[&str] = &[
     r"test result: \w+\. (?:0 passed; )?(?:0 failed; )?(?:0 ignored; )?[1-9]",
     r"ok  \t\S+\t(?:[\d.]+s|\(cached\))(?:\s+coverage: .*)?$",
-    r"(?:#|ℹ) (?:pass|fail) [1-9]",
+    r"(?:#|ℹ) (?:pass|fail)\s+[1-9]",
     r"Tests:?\s.*\b[1-9]\d* (?:passed|failed)\b",
     r"Tests run: [1-9]",
-    r"[1-9]\d* (?:passing|failing)\b",
+    r"[1-9]\d* (?:passing|failing|pass|fail)\b",
+    r"[1-9]\d* tests? (?:passed|failed)\b",
+    r"ok \| [1-9]\d* passed\b",
     r"[1-9]\d* (?:examples?|specs?), ",
     r"=* ?.*\b[1-9]\d* passed\b.* in [\d.]+s\b",
     r"OK \([1-9]",
@@ -139,7 +142,12 @@ const RAN_NONE: &[&str] = &[
 fn ran_nothing(output: &str) -> bool {
     static SOME: LazyLock<Regex> = LazyLock::new(|| sums(RAN));
     static NONE: LazyLock<Regex> = LazyLock::new(|| sums(RAN_NONE));
-    !SOME.is_match(output) && NONE.is_match(output)
+    static SCRIPT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^> \S+@\S* \S").expect("a valid pattern"));
+    // With several packages, each of them has to say so. One of the scripts may start the others.
+    let scripts = SCRIPT.find_iter(output).count();
+    let least = scripts.saturating_sub(1).max(1);
+    !SOME.is_match(output) && NONE.find_iter(output).count() >= least
 }
 
 /// Any of these at the start of a line, behind the package that the line may be from.
@@ -163,6 +171,10 @@ mod tests {
             (
                 "error: the package 'prices' does not contain this feature: tax\n",
                 "error: the package 'prices' does not contain this feature: tax",
+            ),
+            (
+                "\n> shop@1.0.0 test\n> echo \"Error: no test specified\" && exit 1\n\nError: no test specified\n",
+                "Error: no test specified",
             ),
             (
                 "npm error Missing script: \"test:unit\"\nnpm error\nnpm error To see a list of scripts, run:\n",
@@ -235,6 +247,10 @@ mod tests {
             // One package has tests, and the other one has none.
             ("PASS test/total.test.js\n\nTests:       1 passed, 1 total\n\n> types@1.0.0 test\n> jest --passWithNoTests\n\nNo tests found, exiting with code 0\n".to_string(), false),
             ("No tests found, exiting with code 0\nNo tests found, exiting with code 0\n".to_string(), true),
+            ("> cart@1.0.0 test\n> ava\n\n  ✔ adds\n  ─\n\n  1 test passed\n\n> types@1.0.0 test\n\nNo test files found, exiting with code 0\n".to_string(), false),
+            // A runner that nobody here knows.
+            ("> shop@1.0.0 test\n> npm test --workspaces\n\n> cart@1.0.0 test\n> check-all\n\nall is well\n\n> types@1.0.0 test\n\nNo test files found, exiting with code 0\n".to_string(), false),
+            ("> shop@1.0.0 test\n> jest --passWithNoTests\n\nNo tests found, exiting with code 0\n".to_string(), true),
             ("packages/a test: # tests 0\npackages/a test: # pass 0\npackages/b test: # tests 3\npackages/b test: # pass 3\n".to_string(), false),
             ("packages/a test: # tests 0\npackages/a test: # pass 0\n".to_string(), true),
             ("  0 passing (1ms)\n".to_string(), true),

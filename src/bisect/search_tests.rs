@@ -77,6 +77,8 @@ struct Rule<F> {
     again: Option<Vec<Verdict>>,
     /// Any failure is the one that is looked for.
     is_any: bool,
+    /// Another failure is a part of the one that is looked for.
+    fails_less: bool,
 }
 
 fn looked(commit: &Commit, verdict: Verdict) -> Looked {
@@ -88,6 +90,7 @@ fn looked(commit: &Commit, verdict: Verdict) -> Looked {
         commit: commit.clone(),
         verdict,
         why: (!matches!(verdict, Verdict::Passes | Verdict::Fails)).then(|| "it has none".into()),
+        fails_less: false,
         run_id: Some("run".to_string()),
         exit: Some(i32::from(verdict != Verdict::Passes)),
         result: Some(Box::new(crate::check::not_signed_in(&spec))),
@@ -133,7 +136,9 @@ impl<F: Fn(&str) -> Verdict + Send> Judge for &mut Rule<F> {
     async fn run(&mut self, commit: &Commit) -> Result<Looked, String> {
         self.asked += 1;
         self.ids.push(commit.id.clone());
-        Ok(looked(commit, self.says(commit)))
+        let mut looked = looked(commit, self.says(commit));
+        looked.fails_less = self.fails_less && looked.verdict == Verdict::FailsOtherwise;
+        Ok(looked)
     }
 
     fn begins_with(&mut self, _looked: &Looked) {}
@@ -155,11 +160,12 @@ impl<F: Fn(&str) -> Verdict + Send> Judge for &mut Rule<F> {
         "any failure"
     }
 
-    async fn reads_again(&mut self, looked: &Looked) -> (Verdict, Option<String>) {
-        match looked.verdict {
-            Verdict::FailsOtherwise => (Verdict::Fails, None),
-            verdict => (verdict, looked.why.clone()),
+    async fn reads_again(&mut self, looked: &Looked) -> Looked {
+        let mut again = looked.clone();
+        if again.verdict == Verdict::FailsOtherwise {
+            again.verdict = Verdict::Fails;
         }
+        again
     }
 }
 
@@ -171,6 +177,7 @@ fn rule<F: Fn(&str) -> Verdict>(says: F) -> Rule<F> {
         ids: Vec::new(),
         again: None,
         is_any: false,
+        fails_less: false,
     }
 }
 
@@ -221,8 +228,9 @@ async fn the_first_commit_that_fails_is_found_wherever_it_is() {
             let mut judge = rule(broken_at(&commits, place));
             let (end, _) = search(&repo, &mut judge, good, "HEAD").await.unwrap();
             assert_eq!(found(&end), commits[place], "{place} {good:?}");
-            // 40 commits are cut in two six times, after the ways to both ends.
-            assert!(judge.asked <= 13, "{place}: {} times", judge.asked);
+            // 40 commits are cut in two six times, after the ways to both ends. Which of two that
+            // cut it as well comes first is git's choice, here and below.
+            assert!(judge.asked <= 15, "{place}: {} times", judge.asked);
         }
     }
     let mut judge = rule(broken_at(&commits, 20));
@@ -298,7 +306,7 @@ async fn what_is_known_already_is_not_asked_again() {
     let (end, looked) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
     assert_eq!(found(&end), commits[50]);
     // From the newest that passed in a checkout on: 15 commits are left.
-    assert!(judge.asked <= 5, "{} times", judge.asked);
+    assert!(judge.asked <= 7, "{} times", judge.asked);
     let from_before = looked.iter().filter(|one| one.result.is_none());
     assert_eq!(from_before.count(), 2);
 
@@ -447,7 +455,7 @@ async fn many_commits_that_cannot_be_checked_do_not_end_it() {
         let good = Some(commits[0].as_str());
         let (end, _) = search(&repo, &mut judge, good, "HEAD").await.unwrap();
         let Found { first, or, .. } = broke(&end);
-        assert!(judge.asked <= 24, "{from} {to} {place}: {}", judge.asked);
+        assert!(judge.asked <= 26, "{from} {to} {place}: {}", judge.asked);
         // Only when it is among them, or just after them, is there more to say.
         let (expected, count) = match (from..=to).contains(&place) {
             true => (to, to - from),
@@ -488,7 +496,95 @@ async fn a_failure_that_was_repaired_for_a_while_is_looked_for_where_it_came_bac
         let mut judge = rule(|id: &str| comes_out(at(id)));
         let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
         assert_eq!(at(found(&end)), first, "{places:?}");
-        assert!(judge.asked <= 18, "{places:?}: {}", judge.asked);
+        assert!(judge.asked <= 20, "{places:?}: {}", judge.asked);
+    }
+}
+
+/// As when a second test of the same thing came long after the first one had broken, or a test
+/// got another name: nothing on the way back passes, and before it there was nothing to check.
+#[tokio::test]
+async fn the_commit_since_when_it_fails_at_all_is_told_too() {
+    use Verdict::{Fails, FailsOtherwise as Otherwise, Nothing, Passes, Unknown};
+    let (history, commits) = History::line(40);
+    let repo = history.repo().await;
+    let at = |id: &str| commits.iter().position(|one| one == id).unwrap();
+    for (before, places, first, began) in [
+        (
+            Nothing,
+            vec![(10, Passes), (13, Otherwise), (35, Fails)],
+            35,
+            Some(13),
+        ),
+        (
+            Unknown,
+            vec![(10, Passes), (13, Otherwise), (35, Fails)],
+            35,
+            Some(13),
+        ),
+        // It failed since it came.
+        (Nothing, vec![(13, Otherwise), (35, Fails)], 35, Some(13)),
+        // It does not look the same each time, or something else hid it.
+        (
+            Passes,
+            vec![
+                (5, Fails),
+                (30, Otherwise),
+                (32, Fails),
+                (33, Otherwise),
+                (36, Fails),
+            ],
+            5,
+            None,
+        ),
+        (
+            Nothing,
+            vec![(5, Fails), (30, Otherwise), (36, Fails)],
+            5,
+            None,
+        ),
+    ] {
+        let mut all = vec![(0, before)];
+        all.extend(&places);
+        let comes_out = since(&all);
+        let mut judge = rule(|id: &str| comes_out(at(id)));
+        let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+        let (found, since) = match &end {
+            End::Broke(found) => (&found.first, found.began.as_ref()),
+            // It fails since there is something to check.
+            End::NeverPassed { oldest, .. } => (oldest, None),
+            other => panic!("{other:?}"),
+        };
+        let found = (at(&found.id), since.map(|commit| at(&commit.id)));
+        assert_eq!(found, (first, began), "{before:?} {places:?}: {end:?}");
+    }
+}
+
+/// Something is always red, and something else broke, was repaired, and broke again.
+#[tokio::test]
+async fn what_fails_less_says_that_it_was_repaired() {
+    use Verdict::{Fails, FailsOtherwise as Otherwise};
+    let (history, commits) = History::line(40);
+    let repo = history.repo().await;
+    let at = |id: &str| commits.iter().position(|one| one == id).unwrap();
+    for (broke, repaired, again) in [(3, 20, 30), (3, 28, 36), (10, 14, 17), (5, 6, 39)] {
+        let places = [
+            (0, Otherwise),
+            (broke, Fails),
+            (repaired, Otherwise),
+            (again, Fails),
+        ];
+        let comes_out = since(&places);
+        let mut judge = rule(|id: &str| comes_out(at(id)));
+        judge.fails_less = true;
+        let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+        assert_eq!(at(found(&end)), again, "{broke} {repaired} {again}");
+        // Another failure in between says nothing.
+        judge.fails_less = false;
+        let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+        assert!(
+            [broke, again].contains(&at(found(&end))),
+            "{broke} {repaired} {again}"
+        );
     }
 }
 
@@ -595,6 +691,20 @@ async fn whatever_is_said_of_a_line_is_true() {
     let (history, commits) = History::line(48);
     let repo = history.repo().await;
     let place = |id: &str| commits.iter().position(|one| one == id).unwrap();
+    // One that did not hold once: what may hold what broke it was not named.
+    let places = [
+        (15, Unknown),
+        (23, Nothing),
+        (33, Passes),
+        (38, FailsOtherwise),
+        (42, Nothing),
+        (47, Fails),
+    ];
+    let comes_out = since(&places);
+    let mut judge = rule(|id: &str| comes_out(place(id)));
+    let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+    let Found { or, began, .. } = broke(&end);
+    assert_eq!((or.count, place(&began.as_ref().unwrap().id)), (5, 38));
     let (first, rounds) = (from_env("BISECT_SEED", 1), from_env("BISECT_ROUNDS", 40));
     for seed in first..first + rounds {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -618,7 +728,7 @@ async fn whatever_is_said_of_a_line_is_true() {
         let good = good.then(|| commits[roll(40)].as_str());
         let (end, looked) = search(&repo, &mut judge, good, "HEAD").await.unwrap();
         let what = format!("seed {seed} {places:?} {good:?}: {end:?}");
-        assert!(judge.asked <= 45, "{}: {what}", judge.asked);
+        assert!(judge.asked <= 47, "{}: {what}", judge.asked);
         match &end {
             End::Broke(found) => {
                 let Found {
@@ -654,8 +764,13 @@ async fn whatever_is_said_of_a_line_is_true() {
                 if let Some(began) = began {
                     let since = place(&began.id);
                     assert_eq!(comes_out(since), FailsOtherwise, "{what}");
-                    assert!(since < at && passes.is_some(), "{what}");
+                    assert!(since < at, "{what}");
                     assert_ne!(comes_out(since - 1), FailsOtherwise, "{what}");
+                    let passed = looked.iter().any(|one| {
+                        let is_before = place(&one.commit.id) < at;
+                        is_before && one.verdict == Passes
+                    });
+                    assert_eq!(passes.is_some(), passed, "{what}");
                 }
             }
             End::NeverPassed { oldest, before, .. } => {
@@ -708,7 +823,7 @@ async fn a_check_that_came_later_is_looked_for_where_it_is() {
             let mut judge = rule(since(before, came, broke));
             let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
             assert_eq!(found(&end), commits[broke], "{before:?} {came} {broke}");
-            assert!(judge.asked <= 16, "{came} {broke}: {}", judge.asked);
+            assert!(judge.asked <= 18, "{came} {broke}: {}", judge.asked);
         }
     }
     // When it never passed, the commit it came with is named, and the one before that. That says
@@ -765,7 +880,7 @@ async fn another_failure_on_the_way_is_not_the_one_that_is_looked_for() {
         let earlier = broke(&end).began.as_ref().map(|commit| &commit.id);
         let began = began.map(|at: usize| &commits[at]);
         assert_eq!(earlier, began, "{places:?}");
-        assert!(judge.asked <= 17, "{places:?}: {}", judge.asked);
+        assert!(judge.asked <= 19, "{places:?}: {}", judge.asked);
     }
 }
 

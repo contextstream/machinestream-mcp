@@ -80,6 +80,8 @@ pub async fn commit_of(folder: &Path, name: &str) -> Result<Commit, String> {
 pub struct Outcome {
     /// The newest.
     pub seen: Seen,
+    /// The checkout that one was started from.
+    pub root: String,
     /// So many runs passed, and so many failed.
     pub passes: u32,
     pub failures: u32,
@@ -89,23 +91,24 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn of(seen: &Seen) -> Self {
+    fn of(seen: &Seen, root: &str) -> Self {
         Self {
             seen: seen.clone(),
+            root: root.to_string(),
             passes: 0,
             failures: 0,
             passed_in_a_checkout: false,
         }
     }
 
-    fn add(&mut self, other: &Seen, in_a_checkout: bool) {
+    fn add(&mut self, other: &Seen, root: &str, in_a_checkout: bool) {
         match other.passed {
             true => self.passes += other.runs,
             false => self.failures += other.runs,
         }
         self.passed_in_a_checkout |= other.passed && in_a_checkout;
         if self.seen.at < other.at {
-            self.seen = other.clone();
+            (self.seen, self.root) = (other.clone(), root.to_string());
         }
     }
 }
@@ -279,8 +282,8 @@ impl GreenStore {
             for (all, in_a_checkout) in [(&index.seen, true), (&index.on_commits, false)] {
                 for seen in all.iter().filter(is_about_it) {
                     let outcome = known.entry(seen.tree.clone());
-                    let outcome = outcome.or_insert_with(|| Outcome::of(seen));
-                    outcome.add(seen, in_a_checkout);
+                    let outcome = outcome.or_insert_with(|| Outcome::of(seen, &index.root));
+                    outcome.add(seen, &index.root, in_a_checkout);
                 }
             }
         }

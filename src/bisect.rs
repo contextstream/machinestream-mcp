@@ -17,6 +17,7 @@
 //! ([`on_commit`]). And a check that comes out now one way and now the other blames whom it
 //! happens to: so it runs once more on both sides of the place that was found.
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -117,6 +118,8 @@ pub async fn find(
             timeout_seconds: ask.timeout_seconds,
             has_run: !outcomes.is_empty(),
             outcomes: outcomes.clone(),
+            roots: HashMap::new(),
+            root: repo.root.to_string_lossy().into_owned(),
             looked_for: None,
             stop: stop.clone(),
             hears,

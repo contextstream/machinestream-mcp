@@ -367,6 +367,12 @@ impl Repo {
         said.is_ok_and(|lines| lines.first().is_some_and(|line| line == "true"))
     }
 
+    /// Whether some file of `tree` has `text` in it.
+    pub async fn has_text(&self, tree: &str, text: &str) -> bool {
+        let asked = ["grep", "-I", "-q", "-F", "-e", text, tree, "--"];
+        run(&self.root, &[], None, &asked).await.is_ok()
+    }
+
     /// The files of the checkout that are not as the last commit has them, without those that it
     /// lacks and those that were deleted.
     pub async fn changed_files(&self) -> Vec<String> {

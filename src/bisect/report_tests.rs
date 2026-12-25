@@ -15,6 +15,7 @@ fn looked(commit: Commit, verdict: Verdict) -> Looked {
         commit,
         verdict,
         why: None,
+        fails_less: false,
         run_id: Some("20260101-000000-abcd".to_string()),
         exit: None,
         result: None,
@@ -277,6 +278,18 @@ fn a_report_says_how_else_it_ended() {
         &report.text(Reader::Person, now),
         &["unresolved import `shop::tax`. No commit was found that it passes on. Run again"],
     );
+    report.end = end(None, Some(commit("a", "Start", "9")));
+    has(
+        &report.text(Reader::Person, now),
+        &["`shop::tax`. It had failed in another way since aaaaaaaaaa (Start) already, and no commit before that was found that it passes on: error[E0432]: unresolved import `shop::tax`. Run again"],
+    );
+    // A test of one's own that is not committed is not forgotten in silence.
+    report.own_tests = vec!["api/tests/cart.rs".to_string()];
+    has(
+        &report.text(Reader::Agent, now),
+        &["\nThese tests are not committed as they are in the checkout, and had no part in it: api/tests/cart.rs. To look with one of them on each commit, name it in `with`.\n"],
+    );
+    report.own_tests.clear();
     // Any failure counts, and the search went from where two ways parted.
     report.what_counts = Some("any failure");
     if let End::Broke(found) = &mut report.end {
@@ -287,7 +300,7 @@ fn a_report_says_how_else_it_ended() {
     has(
         &report.text(Reader::Agent, now),
         &[
-            "\nWhat it merged fails since 6666666666 (Older still) or an older one. That had been repaired here, and came back with the merge.\n",
+            "\nWhat it merged fails too, since 6666666666 (Older still) or an older one, though that had been repaired here.\n",
             "\nIt fails in more than one way on the same files, so any failure counted.\n",
             "\nHow it fails: its time limit of 5 s stopped it.\n",
             "\n5555555555 (Release) did not lead here, so the search went from where the two ways parted: 7777777777 (Older).\n",
