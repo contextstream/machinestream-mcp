@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- **A check runs on any commit, beside your work:** a branch, a tag or a pull request that was fetched, with nothing checked out. The tools `check` and `check_parallel` take `commit`, and so does `machinestream-mcp run --commit REF -- npm test`. Such a command never runs on your machine.
+- **`with` puts files of the checkout onto that commit.** So you see whether a new test catches the bug: on the last commit, without your fix, it has to fail.
+- **`bisect` finds the commit that broke a check,** as a tool for your agent and as `machinestream-mcp bisect npm test`, while the checkout stays as it is. It needs no good commit, tells a check that fails from one that had nothing to check yet, and runs once more on both sides of the place it found. A new test that is in no commit goes onto each of them, so it finds an old bug too.
+- `machinestream-mcp proof --run` first runs what passed in your checkout in the last day on exactly the commit, when you have other changes there.
+
 ## 0.5.1
 
 - A check asks no tool for its version where a file of the checkout could start something by that. The files of more version managers are known now: the variables and options that `rbenv`, `pyenv`, `nodenv`, `jenv` and their sisters give to a program, the hooks of Volta, and those of RVM, Rye, aqua and vfox. Update if you use one of them. On a machine without one, nothing could be started.

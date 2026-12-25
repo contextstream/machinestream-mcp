@@ -32,10 +32,10 @@ mod say;
 mod shelf;
 mod swap;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use compare::{Change, Left, What};
-pub use git::{About, Commit, Head, Repo};
+pub use git::{About, Blob, Commit, Head, Repo};
 pub use index::{without_tail, Ask, Beside, Choice, Failing, Seen, State};
 pub use proof::{proof_markdown, proof_schema, proof_structured, proof_text, Elsewhere, Proof};
 pub use say::{
@@ -44,10 +44,12 @@ pub use say::{
 };
 
 use compare::{differences, plan, Difference};
-use git::Blob;
+
 use index::{short, stamp, Index, Line};
 use shelf::{forget_old_checkouts, shelf_for, Files, Shelf, KEEP_BYTES};
 use swap::{Moves, Place, Swapped};
+
+use crate::on_commit::At;
 
 /// How long a finished check waits for its state to be kept.
 const RECORD_LIMIT: Duration = Duration::from_secs(5);
@@ -183,29 +185,28 @@ impl GreenStore {
             })
     }
 
-    /// Remember how checks came out on the files of `commit`, which somebody asked for whatever
-    /// the checkout at `root` holds. Nothing of it is kept but the results: the files are in the
-    /// repository.
-    pub async fn record_on(&self, root: &Path, commit: &Commit, ran: &[Ran<'_>]) {
+    /// Remember how checks came out on `at`, a commit that somebody asked for whatever the checkout
+    /// at `root` holds. `tree` is that of its files. Nothing is kept but the results.
+    pub async fn record_on(&self, root: &Path, at: &At, tree: &str, ran: &[Ran<'_>]) {
         let shelf = shelf_for(&self.dir, root);
         let recording = async {
             let _held = shelf.hold(LOCK_WAIT).await?;
             let mut index = shelf.load();
-            let at = stamp(Utc::now());
+            let now = stamp(Utc::now());
             for run in ran {
                 index.add_result_on_a_commit(Seen {
-                    tree: commit.tree.clone(),
+                    tree: tree.to_string(),
                     command: run.command.to_string(),
                     cwd: run.cwd.to_string(),
                     passed: run.exit == 0,
                     exit: run.exit,
-                    at: at.clone(),
+                    at: now.clone(),
                     run_id: run.run_id.to_string(),
                     head: Head {
                         branch: None,
-                        commit: Some(commit.id.clone()),
+                        commit: Some(at.commit.id.clone()),
                     },
-                    clean: true,
+                    clean: at.with.is_empty(),
                     beside: Some(run.beside.clone()),
                 });
             }

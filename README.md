@@ -49,7 +49,7 @@ The installer puts one binary on your machine, connects the MCP clients you pick
 
 ## What it does
 
-[MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools, and three more about what passed: two to go back to the last state that did, and one that says what passed on a commit.
+[MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools, and four more for what comes after: two go back to the last state that passed, one says what passed on a commit, and one finds the commit that broke a check.
 
 ```text
 > check {"command": "cargo check"}
@@ -74,6 +74,7 @@ That is a real result: an uncommitted edit, checked remotely, with the compiler 
 - **Free to repeat.** The same command on unchanged files comes back from the cache at no cost.
 - **A way back.** The files of each passing check are kept on your machine, uncommitted work included. When something fails that passed before, the result names the files changed since, and [one step puts them back](#last_green).
 - **Proof for the pull request.** What passed on exactly the files of a commit, in a few lines for its description. When a new file never made it into the commit, [it says that instead](#proof).
+- **Any commit, beside your work.** A check runs on [a branch, a tag or a pull request](#on-a-commit) that nobody checked out, and your files stay as they are. [`bisect`](#bisect) finds the commit that broke a test the same way.
 
 ## Install
 
@@ -168,7 +169,24 @@ While it runs, the newest output lines arrive as MCP progress notifications, and
 
 A failed check is a result, not a tool error. So is a check that was not run remotely: it comes back with `ran: false`, the reason, and "Run this command locally: ...".
 
-<sub>Arguments: `command` (required), `cwd`, `timeout_seconds`, `fresh` (run again even if the same command already ran on exactly these files), `max_output_lines`.</sub>
+<sub>Arguments: `command` (required), `cwd`, `timeout_seconds`, `commit` and `with` (below), `fresh` (run again even if the same command already ran on exactly these files), `max_output_lines`.</sub>
+
+#### On a commit
+
+With `commit`, a check runs on exactly the files of a commit, a branch or a tag. Nothing is checked out for it and nothing of it runs on your machine, so your work stays where it is. A colleague's pull request, for example:
+
+```sh
+git fetch origin pull/42/head
+machinestream-mcp run --commit FETCH_HEAD -- npm test
+```
+
+`with` puts files of your checkout onto it. That answers what otherwise takes a stash: **does the new test catch the bug?** Run it on the last commit, without your fix. It has to fail there.
+
+```json
+{ "command": "cargo test --test total", "commit": "HEAD", "with": ["tests/total.rs"] }
+```
+
+What git ignores is in no commit. Only of the types that a framework generates (`.next/types`, for example) does a type check take those along that fit the commit.
 
 ### `check_parallel`
 
@@ -178,7 +196,7 @@ Run 2 to 8 commands at once, against one snapshot.
 { "checks": [ { "command": "cargo fmt --check" }, { "command": "cargo clippy" }, { "command": "cargo test" } ] }
 ```
 
-The snapshot is taken once and every command runs on it. The result is a one-line summary (`2 passed (1.0 s wall, one snapshot of the checkout).`, from a real run of `cargo check` and `cargo test`) and one block per command, failures first. This is the thing a shell cannot do for an agent: lint, types and tests in one call.
+The snapshot is taken once and every command runs on it. It takes `commit` and `with` too. The result is a one-line summary (`2 passed (1.0 s wall, one snapshot of the checkout).`, from a real run of `cargo check` and `cargo test`) and one block per command, failures first. This is the thing a shell cannot do for an agent: lint, types and tests in one call.
 
 ### `status`
 
@@ -279,7 +297,7 @@ Passed 0 s ago, on other files: `cargo test`; `cargo clippy`. Different in the c
 Next: The checkout still holds exactly the files that passed. Commit the rest of them, and those checks count without another run. When one of them belongs in no commit, have git ignore it and check again.
 ```
 
-- **It runs nothing.** It reads what is kept on your machine, so it answers at once and is free. Checks that ran on MachineStream from this machine count, from any checkout or worktree. Those that ran here do not. Over HTTP it is not offered.
+- **It runs nothing.** It reads what is kept on your machine, so it answers at once and is free. With other changes in your checkout, `machinestream-mcp proof --run` first runs what passed there in the last day on exactly the commit. Checks that ran on MachineStream from this machine count, from any checkout or worktree. Those that ran here do not. Over HTTP it is not offered.
 - **Failures are not left out.** What failed on the same files stands first in the Markdown. A check that failed there and then passed is told so.
 - **Files that git ignores are named.** A type check takes along the generated types that its config names (`.next/types`, for example). No commit has them, so its line says that it had them. And what earlier runs left on MachineStream, such as build output, is there for the next one, as in your own checkout.
 - **What is yours stays with you.** Where a command names an address, an account, a folder of your machine or a secret, the Markdown has a `…`: `npm test -- --host …`. The result is told all the same.
@@ -294,6 +312,43 @@ gh pr create --title "Add taxes" --body "$(machinestream-mcp proof --markdown)"
 It ends with 0 when some check passed on the commit and none failed, with 1 when not, and with 2 when nobody can say.
 
 <sub>Arguments: `commit` (an id, a branch or a tag; by default the commit that is checked out).</sub>
+
+### `bisect`
+
+A test fails, and nobody knows since when. Which commit broke it?
+
+```json
+{ "command": "cargo test --test total" }
+```
+
+It checks one commit after another until the first one that fails is known. This is a real run, with a file in the checkout that was not committed:
+
+```text
+  fails   d35f4a5fee (Ask about the newsletter), 0.7 s
+  fails   31d1c50943 (Collect points), 0.5 s
+  fails   2ec05a547c (Check the address), 0.5 s
+  fails   858f903363 (Show the ratings), 0.5 s
+  fails   6737a0a5e2 (Number the invoices), 0.5 s
+  passes  fae9d3fc12 (Add taxes), 0.4 s
+  passes  d424531017 (Say what is in stock), 0.4 s  [7 left]
+  passes  dbbb8181cd (Offer gift wrap), 0.4 s  [3 left]
+  fails   1de27cd0ce (Keep the deposit out of the total), 0.4 s  [1 left]
+
+1de27cd0ce (Keep the deposit out of the total) is the first commit on which `cargo test --test total` fails.
+  Jane Doe, 20 d ago
+  src/cart.rs
+It passes on dbbb8181cd (Offer gift wrap). Run again on both, it came out the same.
+```
+
+- **Your checkout is not touched.** `git bisect` needs it for itself, and a clean one. This does not, so you and your agent go on working there.
+- **A new test finds an old bug.** Write one that shows it, and name its file in the command. No commit has that file yet, so it goes onto each of them as it is in your checkout. `with` takes other files along.
+- **What was not there yet misleads nobody.** On a commit from before a test, a script or a package came, the check cannot say anything. Such a commit is passed over, and the answer says which one it was.
+- **It makes sure.** The check runs once more on the commit it found and on the one before it. One that passes and fails on the same files blames nobody, and the answer says that instead.
+- **It remembers.** What is known of a commit's files is not run again. A search that was stopped goes on where it was.
+
+It ends with 0 when it found the commit, with 1 when no commit broke the check, and with 2 when it could not look. The narrower the command, the sooner it knows: one test file rather than the whole suite. Each run is billed as any check is.
+
+<sub>Arguments: `command` (required), `cwd`, `good` (a commit it passed on; without one, it is looked for), `bad` (a commit it fails on; by default the one that is checked out), `with`, `timeout_seconds` (on each commit).</sub>
 
 ### On every push
 
@@ -321,8 +376,9 @@ They use the same account and the same service. Pick by how much you want.
 | Remote builds, tests, lints and type checks | Yes | Yes |
 | Claude Code's checks go there by themselves | Yes, when you say so | Yes |
 | Names what changed since a check last passed, and goes back to it | Yes | No |
+| Checks a commit that nobody checked out, and finds the one that broke a check | Yes | No |
 | Finds the right files and recalls saved decisions | No | Yes |
-| Tools your agent sees | Eight | The full ContextStream set |
+| Tools your agent sees | Nine | The full ContextStream set |
 | Account | Your ContextStream account | The same account |
 | Install | The two commands at the top of this page | See [its README](https://github.com/contextstream/mcp-server#readme) |
 | Choose it when | You want your agent's checks off your machine, and only that | You also want your agent to know your code and the decisions behind it |
@@ -342,6 +398,7 @@ machinestream-mcp doctor --explain-upload
 - The command as written, the folder inside the repository it runs in, and time limits.
 - Who the repository is: its folder name and a SHA-256 digest of its `origin` URL. The URL itself is never sent.
 - Your checkout as git sees it on top of its last commit: the commit's tree id, the checkout's tree id, and for each changed, added or deleted path its name, mode and content hash. The contents of changed and added files go with the call.
+- With `commit`, and in a search with `bisect`, a commit's files stand in place of your checkout's. Of the checkout go only the files you name in `with`, a new test that the command of `bisect` names, and the generated files of a type check.
 - The checkout's absolute path, so paths in the output name your files.
 - A description of the machine: operating system and CPU architecture, the number of CPUs, whether the process runs as root, the time zone's name, and for each tool the command uses the first line of its `--version` (user name, home folder name and host name removed, path-like words left out). A tool is not asked when that could start something of the checkout, such as a Rust toolchain that it names by its path.
 - With a plain TypeScript check (`tsc --noEmit`), the generated files its config includes although git ignores them, for example `.next/types`. Without them it could not give your machine's answer.
@@ -349,7 +406,7 @@ machinestream-mcp doctor --explain-upload
 
 **Sent only when the service asks**
 
-- Files of the last commit that the service does not hold yet. On a first check of a repository that can be most of the files git tracks.
+- Files of the last commit, or of the one the check is about, that the service does not hold yet. On a first check of a repository that can be most of the files git tracks.
 
 **Sent ahead of a check, so that the first one does not wait**
 
@@ -414,13 +471,15 @@ machinestream-mcp                      # the MCP server on stdin and stdout
 machinestream-mcp setup                # connect your clients, sign in, get ready
 machinestream-mcp status [--json]      # ready or not, price, balance, your last 7 days, recent runs (exit 0 when ready)
 machinestream-mcp run -- cargo test    # run remotely, stream the output, exit with the command's status
-machinestream-mcp check 'cargo test'   # the same, but never on this machine
+machinestream-mcp run --commit REF -- cargo test   # on a commit, a branch or a tag, beside your work
+machinestream-mcp bisect cargo test    # find the commit that broke it
+machinestream-mcp check 'cargo test'   # as `run`, but never on this machine
 machinestream-mcp routing [on|off]     # let Claude Code send the checks it types by itself
 machinestream-mcp last-green           # the last state that passed, and the files changed since
 machinestream-mcp last-green diff      # the changes themselves, as a patch
 machinestream-mcp last-green restore   # go back to it (it asks first; undo brings your files back)
 machinestream-mcp last-green list      # every state that is kept
-machinestream-mcp proof [COMMIT]       # what passed on exactly a commit (--markdown for a pull request, --json)
+machinestream-mcp proof [COMMIT]       # what passed on exactly a commit (--markdown for a pull request, --json, --run)
 machinestream-mcp push-checks          # write .machinestream.yml from the checks that pass here
 machinestream-mcp doctor [--explain-upload]
 machinestream-mcp install <client> [--print] [--global]
@@ -429,7 +488,7 @@ machinestream-mcp logout               # forget the saved login
 machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 ```
 
-`run` falls back to this machine when the command is not run remotely, as the shell would have run it. `--no-local` exits with status 75 instead, and so does `check`, which is about the folder it is called in and takes no other.
+`run` falls back to this machine when the command is not run remotely, as the shell would have run it. `--no-local` exits with status 75 instead, and so do `--commit`, since this machine holds other files, and `check`, which is about the folder it is called in and takes no other.
 
 `setup` takes `--yes` (connect every client found, never turn on anything that costs), `--client a,b`, `--enable-remote-checks`, `--more-engines` (turn on the extra languages), `--route-checks` (let Claude Code send its checks by itself), `--skip-login` and `--no-browser` for scripts. If the folder uses one of the extra languages, turning remote checks on turns those languages on too.
 

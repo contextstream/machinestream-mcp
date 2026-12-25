@@ -78,6 +78,10 @@ pub struct FakeState {
     pub session_calls: AtomicU64,
     /// Trees on which `fixture gate` fails, whatever is sent on top of them.
     pub broken_trees: Mutex<HashSet<String>>,
+    /// Trees on which it fails because there is nothing to check.
+    pub empty_trees: Mutex<HashSet<String>>,
+    /// Trees on which it fails the first time and passes after that.
+    pub unsteady_trees: Mutex<HashSet<String>>,
     seen: Mutex<HashSet<(String, String)>>,
     tokens: Mutex<HashMap<String, String>>,
     counter: AtomicU64,
@@ -574,6 +578,8 @@ where
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let base = hello["base_tree"].as_str().unwrap_or("").to_string();
+    let is_one_of = |trees: &Mutex<HashSet<String>>| trees.lock().unwrap().contains(&base);
     let words: Vec<&str> = command
         .split_whitespace()
         .skip_while(|word| word.contains('='))
@@ -689,6 +695,12 @@ where
                 "ran_seconds": 0.2, "cache": "miss", "engine": "build"}));
             send_frame(&mut sink, b'J', &frame).await;
         }
+        Some("gate") if is_one_of(&state.empty_trees) => {
+            let said = b"error: no test target named `gate` in default-run packages\n";
+            send_frame(&mut sink, b'O', said).await;
+            let frame = json!({"ran": true, "exit": 101, "seconds": 0.2, "ran_seconds": 0.1});
+            send_frame(&mut sink, b'J', &result(frame)).await;
+        }
         Some("gate" | "tsc") => {
             let repeat = words[1] == "tsc"
                 && !state
@@ -701,7 +713,13 @@ where
                 .into_iter()
                 .flatten()
                 .any(|row| row[2].as_str().is_some_and(|path| path.contains("broken")))
-                || state.broken_trees.lock().unwrap().contains(&tree);
+                || is_one_of(&state.broken_trees)
+                || (is_one_of(&state.unsteady_trees)
+                    && state
+                        .seen
+                        .lock()
+                        .unwrap()
+                        .insert((base.clone(), "unsteady".into())));
             let said: &[u8] = if broken { b"broken\n" } else { b"fine\n" };
             send_frame(&mut sink, b'O', said).await;
             let cache = if repeat { "hit" } else { "miss" };
@@ -765,6 +783,8 @@ impl Fake {
             sessions_opened: AtomicU64::new(0),
             session_calls: AtomicU64::new(0),
             broken_trees: Mutex::default(),
+            empty_trees: Mutex::default(),
+            unsteady_trees: Mutex::default(),
             seen: Mutex::default(),
             tokens: Mutex::default(),
             counter: AtomicU64::new(1),

@@ -206,6 +206,20 @@ fn nul_separated(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         .map(|item| String::from_utf8_lossy(item).into_owned())
 }
 
+/// A file of a row of `git ls-tree`, `<mode> <type> <oid>\t<path>`. A folder is none.
+fn tree_row(row: &str) -> Option<(String, Blob)> {
+    let (head, path) = row.split_once('\t')?;
+    let mut words = head.split(' ');
+    let (mode, kind, oid) = (words.next()?, words.next()?, words.next()?);
+    (kind != "tree").then(|| {
+        let blob = Blob {
+            mode: mode.to_string(),
+            oid: oid.to_string(),
+        };
+        (path.to_string(), blob)
+    })
+}
+
 /// Rows for `git update-index -z --index-info`.
 fn index_rows(files: &[(String, Blob)]) -> Vec<u8> {
     let mut rows = Vec::new();
@@ -319,10 +333,77 @@ impl Repo {
         Ok(lines.iter().filter_map(id).collect())
     }
 
-    /// The first commit on the way of first parents that leads to `commit`.
-    pub async fn root_of(&self, commit: &str) -> Result<Option<String>, String> {
-        let asked = ["rev-list", "--first-parent", commit, "--"];
-        Ok(self.listed(&asked).await?.pop())
+    /// The commits that led to `commit`, that one first: of each its first parent.
+    pub async fn first_parents(&self, commit: &str) -> Result<Vec<String>, String> {
+        self.listed(&["rev-list", "--first-parent", commit, "--"])
+            .await
+    }
+
+    /// Whether this clone holds only the newest part of the history.
+    pub async fn is_shallow(&self) -> bool {
+        let said = self.listed(&["rev-parse", "--is-shallow-repository"]).await;
+        said.is_ok_and(|lines| lines.first().is_some_and(|line| line == "true"))
+    }
+
+    /// Those of `paths` at which `tree` has something, a file or a folder.
+    pub async fn there(&self, tree: &str, paths: &[String]) -> Result<HashSet<String>, String> {
+        // A name that git cannot read from a line is none that is found.
+        let named: Vec<&String> = paths.iter().filter(|path| !path.contains('\n')).collect();
+        if named.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let lines: String = named
+            .iter()
+            .map(|path| format!("{tree}:{path}\n"))
+            .collect();
+        let args = ["cat-file", "--batch-check=%(objecttype)"];
+        let out = run(&self.root, &[], Some(lines.into_bytes()), &args).await?;
+        let said = String::from_utf8_lossy(&out).into_owned();
+        let kinds = said.lines().map(|line| matches!(line, "blob" | "tree"));
+        let found = named
+            .into_iter()
+            .zip(kinds)
+            .filter(|(_, is_there)| *is_there);
+        Ok(found.map(|(path, _)| path.clone()).collect())
+    }
+
+    /// The files of `tree` at `paths` and, where one of them is a folder, all that are in it.
+    pub async fn files_below(
+        &self,
+        tree: &str,
+        paths: &[String],
+    ) -> Result<Vec<(String, Blob)>, String> {
+        if paths.is_empty() || tree == EMPTY_TREE {
+            return Ok(Vec::new());
+        }
+        let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", tree, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let out = run(&self.root, &[], None, &args).await?;
+        Ok(nul_separated(&out)
+            .filter_map(|row| tree_row(&row))
+            .collect())
+    }
+
+    /// The id of the tree that `base` is with `files` put into it. The repository gets nothing of
+    /// it, and none of the contents need to be there.
+    pub async fn tree_with(&self, base: &str, files: &[(String, Blob)]) -> Result<String, String> {
+        if files.is_empty() {
+            return Ok(base.to_string());
+        }
+        let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let env = [
+            ("GIT_INDEX_FILE", scratch.path().join("index").into()),
+            ("GIT_OBJECT_DIRECTORY", scratch.path().into()),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                object_folders(&[&self.objects]),
+            ),
+        ];
+        run(&self.root, &env, None, &["read-tree", base]).await?;
+        let put = ["update-index", "-z", "--index-info"];
+        run(&self.root, &env, Some(index_rows(files)), &put).await?;
+        let out = run(&self.root, &env, None, &["write-tree", "--missing-ok"]).await?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
     /// Whether `one` is `other`, or in its history.
@@ -445,26 +526,8 @@ impl Repo {
             args.extend([tree, "--"]);
             args.extend(call);
             let out = run(&self.root, &[], None, &args).await?;
-            for row in nul_separated(&out) {
-                // "<mode> <type> <oid>\t<path>"
-                let Some((head, path)) = row.split_once('\t') else {
-                    continue;
-                };
-                let mut words = head.split(' ');
-                if let (Some(mode), Some(kind), Some(oid)) =
-                    (words.next(), words.next(), words.next())
-                {
-                    if kind != "tree" && wanted.contains(path) {
-                        found.insert(
-                            path.to_string(),
-                            Blob {
-                                mode: mode.to_string(),
-                                oid: oid.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
+            let rows = nul_separated(&out).filter_map(|row| tree_row(&row));
+            found.extend(rows.filter(|(path, _)| wanted.contains(path.as_str())));
         }
         Ok(found)
     }

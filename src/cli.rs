@@ -17,6 +17,7 @@ use crate::format;
 use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
 use crate::newer;
+use crate::on_commit::At;
 use crate::own_programs::checkout_of;
 use crate::ready;
 use crate::routing;
@@ -134,6 +135,8 @@ pub struct RunArgs {
     pub cwd: Option<String>,
     /// Run on exactly this commit, whatever the checkout holds.
     pub commit: Option<String>,
+    /// Files of the checkout that go onto it.
+    pub with: Vec<String>,
     pub timeout_seconds: Option<u64>,
     pub fresh: bool,
     pub no_local: bool,
@@ -150,8 +153,8 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
     };
     let at = match &args.commit {
         None => None,
-        Some(name) => match green::commit_of(root, name).await {
-            Ok(commit) => Some(commit),
+        Some(name) => match At::named(root, args.cwd.as_deref(), name, &args.with).await {
+            Ok(at) => Some(at),
             Err(error) => {
                 say(&format!("nothing ran: {error}"));
                 return EXIT_NOT_RUN;
@@ -161,7 +164,7 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
     let here = |reason: Option<&str>| {
         if args.no_local || at.is_some() {
             let why = match &at {
-                Some(commit) => format!("the checkout is not commit {}", commit.short()),
+                Some(at) => format!("the checkout is not commit {}", at.commit.short()),
                 None => "--no-local".to_string(),
             };
             let reason = reason.map(|reason| format!(" ({reason})"));
@@ -483,7 +486,7 @@ async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<
         local_fallback: false,
         tool: "proof",
         green: Some(store.clone()),
-        at: Some(commit),
+        at: Some(At::of(commit)),
         short_lived: true,
         sessions: true,
     };

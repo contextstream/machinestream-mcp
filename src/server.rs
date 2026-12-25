@@ -32,8 +32,9 @@ use crate::check::{self, CheckEvent, CheckResult, CheckSpec, Place, RunOptions};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
-use crate::green::{self, Ask, Commit, GreenStore, Reader};
+use crate::green::{self, Ask, GreenStore, Reader};
 use crate::newer;
+use crate::on_commit::At;
 use crate::ready;
 use crate::routing;
 use crate::runlog::RunStore;
@@ -147,6 +148,7 @@ fn check_tool_definition() -> Tool {
                 "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder. Defaults to the working folder."},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this many seconds."},
                 "commit": {"type": "string", "maxLength": 250, "description": "Run on exactly the files of this commit (an id, a branch or a tag) instead of the checkout's. The checkout is not touched. Good for another branch, a pull request that was fetched, or a commit without the changes on top of it."},
+                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "With `commit`: files or folders of the checkout that go onto the commit as they are now, named from the folder the command runs in. To see whether a new test catches the bug, run it on `HEAD` with only the test's file: it has to fail there."},
                 "fresh": {"type": "boolean", "description": "Run again even if the same command already ran on exactly these files (bypasses the result cache)."},
                 "max_output_lines": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "How many of the last output lines to return. Default: 200 for a failing command, 30 for a passing one. The full output is always saved; read more with `run_output`."}
             },
@@ -187,6 +189,7 @@ fn check_parallel_tool_definition() -> Tool {
                 },
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop each command after this many seconds."},
                 "commit": {"type": "string", "maxLength": 250, "description": "Run on exactly the files of this commit (an id, a branch or a tag) instead of the checkout's. The checkout is not touched."},
+                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "With `commit`: files or folders of the checkout that go onto the commit as they are now, a new test for example."},
                 "fresh": {"type": "boolean", "description": "Run again even if a command already ran on exactly these files."},
                 "max_output_lines": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "How many of the last output lines to return per command. Default: 60 for a failing command, 5 for a passing one."}
             },
@@ -359,7 +362,7 @@ fn proof_tool_definition() -> Tool {
 fn bisect_tool_definition() -> Tool {
     Tool::new(
         BISECT,
-        "Find the commit that broke a check. Give it the build, test, lint or type-check command that fails now. It runs on MachineStream on one commit after another, each with exactly its files, until the first one it fails on is known. The checkout is not touched, and nothing uncommitted in it matters. Use it when a check fails on a commit and nobody knows since when. Do not use it for a failure that only uncommitted changes cause: `git diff HEAD` shows those. Each run is billed like a `check`. What is known of a commit is not run again, so a call that was cut off can be repeated and goes on where it was.",
+        "Find the commit that broke a check. Give it the build, test, lint or type-check command that fails now. It runs on MachineStream on one commit after another, each with exactly its files, until the first one it fails on is known. The checkout is not touched, and nothing uncommitted in it matters. Use it when a check fails on a commit and nobody knows since when. For a bug that no test shows, write one that fails and name its file: a file that is in no commit yet goes onto each of them. Do not use it for a failure that only uncommitted changes cause: `git diff HEAD` shows those. Each run is billed like a `check`. What is known of a commit is not run again, so a call that was cut off can be repeated and goes on where it was.",
         object(json!({
             "type": "object",
             "properties": {
@@ -367,6 +370,7 @@ fn bisect_tool_definition() -> Tool {
                 "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder."},
                 "good": {"type": "string", "maxLength": 250, "description": "A commit it passed on (an id, a branch or a tag). Default: one is looked for, further back each time."},
                 "bad": {"type": "string", "maxLength": 250, "description": "A commit it fails on. Default: the one that is checked out."},
+                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "Files or folders of the checkout that go onto each commit as they are now, named from the folder the command runs in: a test that was changed, for example. A new file that the command names goes by itself."},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this many seconds on each commit. That counts as a failure."}
             },
             "required": ["command"],
@@ -469,8 +473,9 @@ fn command_argument(value: Option<String>) -> Result<String, String> {
 pub struct CheckArguments {
     pub spec: CheckSpec,
     pub timeout_seconds: Option<u64>,
-    /// The name of a commit to run on.
+    /// The name of a commit to run on, and what goes onto it.
     pub commit: Option<String>,
+    pub with: Vec<String>,
     pub fresh: bool,
     pub max_output_lines: Option<usize>,
 }
@@ -483,17 +488,20 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
             "cwd",
             "timeout_seconds",
             "commit",
+            "with",
             "fresh",
             "max_output_lines",
         ],
     )?;
+    let (commit, with) = arg_commit(args)?;
     Ok(CheckArguments {
         spec: CheckSpec {
             command: command_argument(arg_string(args, "command")?)?,
             cwd: arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty()),
         },
         timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
-        commit: arg_text(args, "commit", 250)?,
+        commit,
+        with,
         fresh: arg_bool(args, "fresh")?.unwrap_or(false),
         max_output_lines: arg_integer(args, "max_output_lines", 0, 2000)?.map(|n| n as usize),
     })
@@ -505,6 +513,7 @@ pub struct ParallelArguments {
     pub specs: Vec<CheckSpec>,
     pub timeout_seconds: Option<u64>,
     pub commit: Option<String>,
+    pub with: Vec<String>,
     pub fresh: bool,
     pub max_output_lines: Option<usize>,
 }
@@ -516,10 +525,12 @@ pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, 
             "checks",
             "timeout_seconds",
             "commit",
+            "with",
             "fresh",
             "max_output_lines",
         ],
     )?;
+    let (commit, with) = arg_commit(args)?;
     let checks = args
         .get("checks")
         .and_then(Value::as_array)
@@ -555,7 +566,8 @@ pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, 
     Ok(ParallelArguments {
         specs,
         timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
-        commit: arg_text(args, "commit", 250)?,
+        commit,
+        with,
         fresh: arg_bool(args, "fresh")?.unwrap_or(false),
         max_output_lines: arg_integer(args, "max_output_lines", 0, 2000)?.map(|n| n as usize),
     })
@@ -609,6 +621,34 @@ fn arg_text(args: &JsonObject, name: &str, max: usize) -> Result<Option<String>,
     }
 }
 
+/// Read a list of paths; one alone may stand without a list.
+fn arg_paths(args: &JsonObject, name: &str) -> Result<Vec<String>, String> {
+    let wrong = || format!("{name} must be a list of paths");
+    let paths = match args.get(name) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(path)) => vec![path.clone()],
+        Some(Value::Array(paths)) => {
+            let path = |path: &Value| path.as_str().map(str::to_string).ok_or_else(wrong);
+            paths.iter().map(path).collect::<Result<_, _>>()?
+        }
+        Some(_) => return Err(wrong()),
+    };
+    match paths.iter().any(|path| path.trim().is_empty()) {
+        true => Err(wrong()),
+        false => Ok(paths),
+    }
+}
+
+/// The commit a check is asked for on, and the files of the checkout that go onto it.
+fn arg_commit(args: &JsonObject) -> Result<(Option<String>, Vec<String>), String> {
+    let commit = arg_text(args, "commit", 250)?;
+    let with = arg_paths(args, "with")?;
+    if commit.is_none() && !with.is_empty() {
+        return Err("with goes with commit: a check of the checkout has all of its files".into());
+    }
+    Ok((commit, with))
+}
+
 /// Which kept state `state` or `command` names; neither is the last that passed.
 fn parse_ask(args: &JsonObject) -> Result<Ask, String> {
     let ask = Ask {
@@ -647,20 +687,27 @@ pub fn parse_restore_arguments(args: &JsonObject) -> Result<Option<Ask>, String>
 
 /// The arguments of `bisect`.
 pub fn parse_bisect_arguments(args: &JsonObject) -> Result<bisect::Ask, String> {
-    known_arguments(args, &["command", "cwd", "good", "bad", "timeout_seconds"])?;
+    const KNOWN: &[&str] = &["command", "cwd", "good", "bad", "with", "timeout_seconds"];
+    known_arguments(args, KNOWN)?;
     Ok(bisect::Ask {
         command: command_argument(arg_string(args, "command")?)?,
         cwd: arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty()),
         good: arg_text(args, "good", 250)?,
         bad: arg_text(args, "bad", 250)?,
+        with: arg_paths(args, "with")?,
         timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
     })
 }
 
-/// The commit a check is asked for on, when it names one.
-async fn commit_named(scope: &Scope, name: Option<&str>) -> Result<Option<Commit>, String> {
+/// The commit a check is asked for on, when it names one, with what goes onto it.
+async fn commit_named(
+    scope: &Scope,
+    cwd: Option<&str>,
+    name: Option<&str>,
+    with: &[String],
+) -> Result<Option<At>, String> {
     match name {
-        Some(name) => green::commit_of(&scope.root, name).await.map(Some),
+        Some(name) => At::named(&scope.root, cwd, name, with).await.map(Some),
         None => Ok(None),
     }
 }
@@ -1017,7 +1064,8 @@ impl MachineStream {
             let rendered = format::render_check(&result, arguments.max_output_lines);
             return structured_result(rendered.text, format::structured_check(&result, false));
         };
-        let at = match commit_named(&scope, arguments.commit.as_deref()).await {
+        let (cwd, name) = (arguments.spec.cwd.as_deref(), arguments.commit.as_deref());
+        let at = match commit_named(&scope, cwd, name, &arguments.with).await {
             Ok(at) => at,
             Err(error) => return tool_error(format!("check was not run: {error}.")),
         };
@@ -1039,7 +1087,7 @@ impl MachineStream {
             return tool_error("check was cancelled before it finished.");
         };
         let result = results.remove(0);
-        if !scope.http && result.commit.is_none() {
+        if !scope.http && result.at.is_none() {
             ran_there(&engine, &result, result.wall_seconds);
         }
         let rendered = format::render_check(&result, arguments.max_output_lines);
@@ -1060,7 +1108,8 @@ impl MachineStream {
             Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
         };
         let started = Instant::now();
-        let at = match commit_named(&scope, arguments.commit.as_deref()).await {
+        let name = arguments.commit.as_deref();
+        let at = match commit_named(&scope, None, name, &arguments.with).await {
             Ok(at) => at,
             Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
         };
@@ -1083,7 +1132,7 @@ impl MachineStream {
                 {
                     Some(results) => {
                         // The whole call of one of them holds the others' time too.
-                        let is_of_the_checkout = |result: &&CheckResult| result.commit.is_none();
+                        let is_of_the_checkout = |result: &&CheckResult| result.at.is_none();
                         let own = results.iter().filter(is_of_the_checkout);
                         for result in own.filter(|_| !scope.http) {
                             ran_there(&engine, result, result.seconds);

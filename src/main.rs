@@ -84,6 +84,10 @@ enum Command {
         /// An id, a branch or a tag. Such a command never runs here.
         #[arg(long, value_name = "COMMIT")]
         commit: Option<String>,
+        /// A file or folder of the checkout that goes onto the commit as it is now: a new test, to
+        /// see it fail without the fix. May be given more than once.
+        #[arg(long, value_name = "PATH", requires = "commit")]
+        with: Vec<String>,
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
         fresh: bool,
@@ -180,6 +184,10 @@ enum Command {
         /// A commit it fails on, when that is not the one that is checked out.
         #[arg(long, value_name = "COMMIT")]
         bad: Option<String>,
+        /// A file or folder of the checkout that goes onto each commit as it is now. A new test
+        /// that the command names goes by itself. May be given more than once.
+        #[arg(long, value_name = "PATH")]
+        with: Vec<String>,
         /// A folder inside the repository to run in.
         #[arg(long, value_name = "DIR")]
         cwd: Option<String>,
@@ -428,6 +436,7 @@ fn main() -> anyhow::Result<()> {
             Some(Command::Run {
                 cwd,
                 commit,
+                with,
                 timeout_seconds,
                 fresh,
                 no_local,
@@ -439,6 +448,7 @@ fn main() -> anyhow::Result<()> {
                         command: join_command(&command),
                         cwd,
                         commit,
+                        with,
                         timeout_seconds,
                         fresh,
                         no_local,
@@ -514,6 +524,7 @@ fn main() -> anyhow::Result<()> {
             Some(Command::Bisect {
                 good,
                 bad,
+                with,
                 cwd,
                 timeout_seconds,
                 json,
@@ -524,6 +535,7 @@ fn main() -> anyhow::Result<()> {
                     cwd,
                     good,
                     bad,
+                    with,
                     timeout_seconds,
                 };
                 cli::bisect(&root, ask, json).await

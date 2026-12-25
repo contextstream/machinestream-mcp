@@ -146,6 +146,98 @@ async fn what_is_about_a_commit_never_runs_on_this_machine() {
     client.stop().await;
 }
 
+/// A new test on the code as it was committed: it has to fail there, or it catches nothing.
+#[tokio::test]
+async fn a_new_test_goes_onto_a_commit_without_the_fix() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let first = tree_of(&sandbox, "HEAD");
+    let broken = &fake.state.broken_trees;
+    broken.lock().unwrap().insert(first.clone());
+    write(&sandbox, "src/lib.rs", "pub fn fixed() {}\n");
+    write(&sandbox, "src/new.rs", "a new test\n");
+    let before = checkout(&sandbox);
+
+    let args = [
+        "run",
+        "--commit",
+        "HEAD",
+        "--",
+        "fixture",
+        "gate",
+        "src/new.rs",
+    ];
+    let without = cli(&sandbox, &fake, &args).await;
+    assert_eq!(without.code, 75);
+    let id = git_out(&sandbox, &["rev-parse", "HEAD"]);
+    let why = format!(
+        "machinestream: To take src/new.rs along as it is in the checkout, name it in `with`.\n\
+         machinestream: not run remotely (commit {} has no src/new.rs); not running it here (the checkout is not commit {0})\n",
+        &id[..10]
+    );
+    assert_eq!(without.err, why);
+    assert_eq!(fake.calls().len(), 0);
+
+    let mut args = vec!["run", "--commit", "HEAD", "--with", "src/new.rs"];
+    args.extend(["--", "fixture", "gate", "src/new.rs"]);
+    let with = cli(&sandbox, &fake, &args).await;
+    assert_eq!(
+        (with.code, with.out.as_str()),
+        (1, "broken\n"),
+        "{}",
+        with.err
+    );
+    let told = format!(
+        ", on commit {} (A fixture project) with src/new.rs.",
+        &id[..10]
+    );
+    assert!(with.err.contains(&told), "{}", with.err);
+    let hello = fake.hellos().pop().unwrap();
+    assert_eq!(hello["base_tree"], first);
+    assert_ne!(hello["target_tree"], first);
+    assert_eq!(hello["overlay"].as_array().unwrap().len(), 1);
+    assert_eq!(hello["overlay"][0][2], "src/new.rs");
+    assert_eq!(checkout(&sandbox), before);
+    // It says nothing of the commit as it is.
+    let proof = cli(&sandbox, &fake, &["proof"]).await;
+    assert!(
+        proof.out.starts_with("No check of MachineStream passed on"),
+        "{}",
+        proof.out
+    );
+
+    let mut client = McpClient::start(sandbox.command(&fake, Some(KEY))).await;
+    let asked =
+        json!({"command": "fixture gate src/new.rs", "commit": "HEAD", "with": ["src/new.rs"]});
+    let failed = client.call("check", asked).await;
+    let structured = &failed["structuredContent"];
+    assert_eq!(
+        (&structured["exit_code"], &structured["with"]),
+        (&json!(1), &json!(["src/new.rs"]))
+    );
+    for (asked, why) in [
+        (
+            json!({"command": "fixture gate", "with": ["src/new.rs"]}),
+            "check was not run: with goes with commit: a check of the checkout has all of its files.",
+        ),
+        (
+            json!({"command": "fixture gate", "commit": "HEAD", "with": [5]}),
+            "check was not run: with must be a list of paths.",
+        ),
+    ] {
+        let refused = client.call("check", asked).await;
+        assert_eq!(text_of(&refused), why);
+    }
+    let asked = json!({"command": "fixture gate", "commit": "HEAD", "with": "src/none.rs"});
+    let none = client.call("check", asked).await;
+    let text = text_of(&none);
+    assert!(
+        text.starts_with("Not run remotely: there is no src/none.rs in the checkout."),
+        "{text}"
+    );
+    client.stop().await;
+}
+
 #[tokio::test]
 async fn an_agent_checks_a_commit_beside_its_work() {
     let fake = Fake::start().await;
@@ -263,7 +355,10 @@ async fn a_person_finds_the_commit_that_broke_it() {
         "Looking for the commit that broke `fixture gate`. Your checkout stays as it is.\n",
         &format!("\n  fails   {} (Step 9), 0.2 s\n", &commits[9][..10]),
         &format!("\n\n{named} is the first commit on which `fixture gate` fails.\n  Fixture, "),
-        &format!("\nIt passes on {} (Step 3).\n", &commits[3][..10]),
+        &format!(
+            "\nIt passes on {} (Step 3). Run again on both, it came out the same.\n",
+            &commits[3][..10]
+        ),
         "\nIts output there:\n  broken\n",
         " The checkout was not touched.\n",
         &format!("\nNext: git show {}\n", &commits[4][..10]),
@@ -313,6 +408,106 @@ async fn a_person_finds_the_commit_that_broke_it() {
         declined.err
     );
     assert_eq!(checkout(&sandbox), before);
+}
+
+/// The check came later than the oldest commits, and the test is new.
+#[tokio::test]
+async fn a_search_is_not_misled_by_what_was_not_there_yet() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let commits = broken_at(&sandbox, &fake, 4);
+    let trees = commits[..3].iter().map(|commit| tree_of(&sandbox, commit));
+    fake.state.empty_trees.lock().unwrap().extend(trees);
+    let found = cli(&sandbox, &fake, &["bisect", "fixture", "gate"]).await;
+    assert_eq!(found.code, 0, "{}", found.out);
+    let named = format!(
+        "\n\n{} (Step 4) is the first commit on which ",
+        &commits[4][..10]
+    );
+    assert!(found.out.contains(&named), "{}", found.out);
+    let unknown = "): error: no test target named `gate` in default-run packages\n";
+    assert!(
+        found.out.contains("\n  unknown ") && found.out.contains(unknown),
+        "{}",
+        found.out
+    );
+    let sure = "(Step 3). Run again on both, it came out the same.\n";
+    assert!(found.out.contains(sure), "{}", found.out);
+    // The same without a run: what failed for want of a test is still told from what broke.
+    let calls = fake.calls().len();
+    let again = cli(&sandbox, &fake, &["bisect", "fixture", "gate"]).await;
+    assert!(again.out.contains(&named), "{}", again.out);
+    assert_eq!(fake.calls().len(), calls);
+
+    // It fails since it came.
+    fake.state
+        .empty_trees
+        .lock()
+        .unwrap()
+        .insert(tree_of(&sandbox, &commits[3]));
+    let never = cli(&sandbox, &fake, &["bisect", "fixture", "gate", "all"]).await;
+    assert_eq!(never.code, 1, "{}", never.out);
+    let oldest = format!(" back to {} (Step 4).\nBefore that it cannot be checked. On {} (Step 3): error: no test target", &commits[4][..10], &commits[3][..10]);
+    assert!(never.out.contains(&oldest), "{}", never.out);
+}
+
+#[tokio::test]
+async fn a_new_test_goes_onto_each_commit_of_a_search() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let commits = broken_at(&sandbox, &fake, 3);
+    write(&sandbox, "src/new.rs", "a new test\n");
+    let before = checkout(&sandbox);
+    let args = ["bisect", "--json", "fixture", "gate", "src/new.rs"];
+    let found = cli(&sandbox, &fake, &args).await;
+    let found: Value = serde_json::from_str(&found.out).unwrap();
+    assert_eq!(found["first_failing"]["commit"], commits[3], "{found}");
+    assert_eq!(
+        (&found["with"], &found["made_sure"]),
+        (&json!(["src/new.rs"]), &json!(true))
+    );
+    let hellos = fake.hellos();
+    assert!(
+        hellos
+            .iter()
+            .all(|hello| hello["overlay"][0][2] == "src/new.rs"),
+        "{hellos:?}"
+    );
+    assert_eq!(checkout(&sandbox), before);
+
+    // One that is committed and was changed since goes along only when somebody says so.
+    let passes = cli(
+        &sandbox,
+        &fake,
+        &["bisect", "--bad", "HEAD~7", "fixture", "gate", "src/lib.rs"],
+    )
+    .await;
+    assert_eq!(passes.code, 1, "{}", passes.out);
+    let hint = "\nNext: src/lib.rs is not in your checkout as it is in the commit. To look with it";
+    assert!(passes.out.contains(hint), "{}", passes.out);
+    let mut args = vec!["bisect", "--bad", "HEAD~7", "--with", "src/lib.rs"];
+    args.extend(["fixture", "gate", "src/lib.rs"]);
+    let with = cli(&sandbox, &fake, &args).await;
+    let went = "\nOnto each commit went, as it is in the checkout: src/lib.rs.\n";
+    assert!(with.out.contains(went), "{}", with.out);
+}
+
+#[tokio::test]
+async fn an_unsteady_check_finds_nobody() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let commits = broken_at(&sandbox, &fake, 9);
+    // Step 4 failed only that once, so everything points at it.
+    let trees = commits[4..].iter().map(|commit| tree_of(&sandbox, commit));
+    fake.state.broken_trees.lock().unwrap().clear();
+    fake.state.unsteady_trees.lock().unwrap().extend(trees);
+    let found = cli(&sandbox, &fake, &["bisect", "fixture", "gate"]).await;
+    assert_eq!(found.code, 1, "{}", found.out);
+    let said = format!(
+        "\n\n`fixture gate` passed once and failed once on exactly the same files, those of {} (Step 4).",
+        &commits[4][..10]
+    );
+    assert!(found.out.contains(&said), "{}", found.out);
 }
 
 #[tokio::test]

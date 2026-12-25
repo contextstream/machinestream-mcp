@@ -22,6 +22,8 @@ pub mod green;
 pub mod http;
 pub mod install;
 pub mod newer;
+pub mod nothing_there;
+pub mod on_commit;
 pub mod own_programs;
 pub mod peer;
 pub mod push_checks;
