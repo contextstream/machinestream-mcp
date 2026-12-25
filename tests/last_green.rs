@@ -465,7 +465,8 @@ async fn files_that_went_along_with_a_type_check_are_named() {
         markdown.contains("- `npx tsc --noEmit` passed"),
         "{markdown}"
     );
-    let named = ", with files that git ignores: `generated/client.ts`\n";
+    // Others read the folder that the config names, and not what somebody calls a file in it.
+    let named = ", with files that git ignores: `generated`\n";
     assert_eq!(markdown.matches(named).count(), 2, "{markdown}");
     client.stop().await;
 }

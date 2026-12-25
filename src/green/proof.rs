@@ -22,9 +22,9 @@ use super::index::{stamp, Index, Line, Seen, State};
 use super::say::{command_text, named, nullable, path_text, results_schema, Reader};
 use super::shelf::{indexes, shelf_for, Files, Shelf};
 use super::{no_copy, GreenStore, COPY_LIMITS};
+use crate::for_others::for_others;
 use crate::format::{age_text, seconds_text};
-use crate::push_checks::names_somebodys_own;
-use crate::status::one_line;
+use crate::status::{has_known_ids, one_line, OTHER_IDS};
 
 /// How long ago a command may have passed on other files and still be worth a word.
 const LATELY_HOURS: i64 = 24;
@@ -133,6 +133,9 @@ impl GreenStore {
             .await
             .map_err(no_copy)?;
         let root = start.root().to_path_buf();
+        if !has_known_ids(&root).await {
+            return Err(OTHER_IDS.to_string());
+        }
         let repo = Repo::open(&root).await?;
         let commit = repo.commit(commit.unwrap_or("HEAD")).await?;
         let head = Head::read(folder).await;
@@ -144,19 +147,11 @@ impl GreenStore {
             false => None,
         };
         let now_tree = now.as_ref().map(|now| now.target_tree.as_str());
-        // A snapshot does not see everything as git does: the ends of lines, or whether a file
-        // can be run, where the settings say not to look. Git has the last word on whether the
-        // checkout is the commit.
-        let mut is_checkout = now_tree.map(|now| now == commit.tree);
-        if is_checkout == Some(false) {
-            is_checkout = Some(repo.is_clean().await);
-        }
-        let mut trees = HashSet::from([commit.tree.as_str()]);
-        trees.extend(now_tree.filter(|_| is_checkout == Some(true)));
+        let is_checkout = now_tree.map(|now| now == commit.tree);
 
         // Files are the same wherever they are, so every checkout of this machine counts.
         let all = indexes(&self.dir);
-        let found = results_on(&all, &trees);
+        let found = results_on(&all, &commit.tree);
         let shelf = shelf_for(&self.dir, &root);
         let index = shelf.load();
         let mut elsewhere = Vec::new();
@@ -193,25 +188,34 @@ impl GreenStore {
     }
 }
 
-/// The newest result of each command on files that are one of `trees`, the newest first.
-fn results_on(all: &[Index], trees: &HashSet<&str>) -> Vec<Found> {
-    let on_them = |seen: &&Seen| trees.contains(seen.tree.as_str());
+/// The newest result of each command on the files of `tree`, the newest first.
+fn results_on(all: &[Index], tree: &str) -> Vec<Found> {
     let mut seen: Vec<&Seen> = all
         .iter()
         .flat_map(|index| &index.seen)
-        .filter(on_them)
-        // Nobody knows what went along with a type check that an older version noted.
-        .filter(|seen| seen.beside.is_some() || type_check_inputs::parse(&seen.command).is_none())
+        .filter(|seen| seen.tree == tree)
         .collect();
+    // An older version did not note what went along with a type check, and so with all that was
+    // asked in the same call. Nobody can say then that such a check passed on these files alone.
+    let is_a_type_check = |seen: &&&Seen| type_check_inputs::parse(&seen.command).is_some();
+    let unnoted = seen.iter().filter(|seen| seen.beside.is_none());
+    let calls: HashSet<&str> = unnoted
+        .filter(is_a_type_check)
+        .map(|seen| seen.at.as_str())
+        .collect();
+    let is_unsure = |seen: &Seen| seen.beside.is_none() && calls.contains(seen.at.as_str());
     // Those of one checkout stand in their order already.
     seen.sort_by(|a, b| a.at.cmp(&b.at));
-    let mut newest: HashMap<(&str, &str), usize> = HashMap::new();
+    // Where the newest result of a command is told, when it is.
+    let mut newest: HashMap<(&str, &str), Option<usize>> = HashMap::new();
     let mut found: Vec<Found> = Vec::new();
     for one in seen.into_iter().rev() {
         match newest.get(&one.what()) {
-            Some(at) => found[*at].failed_before |= !one.passed && found[*at].seen.passed,
+            Some(Some(at)) => found[*at].failed_before |= !one.passed && found[*at].seen.passed,
+            Some(None) => {}
+            None if one.passed && is_unsure(one) => drop(newest.insert(one.what(), None)),
             None => {
-                newest.insert(one.what(), found.len());
+                newest.insert(one.what(), Some(found.len()));
                 found.push(Found {
                     seen: one.clone(),
                     failed_before: false,
@@ -270,7 +274,9 @@ impl Work<'_> {
                 failed_since.insert(seen.what());
                 continue;
             }
+            // On the files of the commit itself there is nothing different to name.
             let kept = self.index.state(&seen.tree);
+            let kept = kept.filter(|state| state.tree != self.commit.tree);
             let Some(state) = kept.filter(|state| self.has(state)) else {
                 continue;
             };
@@ -308,11 +314,6 @@ impl Work<'_> {
     }
 }
 
-/// Whether others may read a command: nothing in it names a place, a person or a secret.
-fn is_for_others(found: &&Found) -> bool {
-    !names_somebodys_own(&found.seen.command)
-}
-
 /// Text as code in Markdown, whatever backticks it holds.
 fn code(text: &str) -> String {
     let runs = text.split(|c| c != '`').map(str::len);
@@ -327,20 +328,32 @@ fn code(text: &str) -> String {
 impl Found {
     /// The files that went along and are in no commit.
     fn beside(&self) -> &[String] {
-        self.seen.beside.as_deref().unwrap_or_default()
+        self.seen
+            .beside
+            .as_ref()
+            .map_or(&[], |beside| &beside.files)
     }
 
-    /// What there is to add to its result, after a comma each. `as_name` writes a path.
-    fn notes(&self, as_name: &dyn Fn(&str) -> String) -> String {
+    /// What there is to add to its result, after a comma each. For others, the files that went
+    /// along have the names that the project's config has for them: what a person calls a file
+    /// of their own is not for a pull request.
+    fn notes(&self, for_others: bool) -> String {
         let mut notes = String::new();
-        if let [first, more @ ..] = self.beside() {
-            notes.push_str(&format!(
-                ", with files that git ignores: {}",
-                as_name(first)
-            ));
-            if !more.is_empty() {
-                notes.push_str(&format!(" and {} more", more.len()));
-            }
+        if let Some(beside) = self.seen.beside.as_ref().filter(|it| !it.files.is_empty()) {
+            let names: Vec<String> = match for_others {
+                true => {
+                    let in_the_config = beside.named.iter();
+                    in_the_config.map(|path| code(&path_text(path))).collect()
+                }
+                false => beside.files.iter().map(|path| path_text(path)).collect(),
+            };
+            notes.push_str(&match names.len() {
+                0 => format!(", with {} files that git ignores", beside.files.len()),
+                count => format!(
+                    ", with files that git ignores: {}",
+                    named(names, count, ", ")
+                ),
+            });
         }
         if self.failed_before {
             notes.push_str(", after a failure on the same files");
@@ -363,20 +376,30 @@ impl Proof {
         !self.passed.is_empty() && self.failed.is_empty()
     }
 
-    /// How many results a description leaves out, that passed and that failed.
-    fn left_out(&self) -> (usize, usize) {
-        let hidden = |all: &[Found]| all.iter().filter(|one| !is_for_others(one)).count();
-        (hidden(&self.passed), hidden(&self.failed))
+    /// What to know of the Markdown before it is put anywhere.
+    fn about_the_markdown(&self) -> String {
+        let mut all = self.passed.iter().chain(&self.failed);
+        let is_shortened = |one: &Found| {
+            let seen = &one.seen;
+            for_others(&seen.command, &seen.cwd) != seen.command
+        };
+        let mut about = String::new();
+        if all.clone().any(is_shortened) {
+            about.push_str(" A `…` in it stands for a place, a person or a secret in the command.");
+        }
+        if all.any(|one| !one.beside().is_empty()) {
+            about.push_str(" If somebody wrote one of the files that git ignores by hand, the commit lacks it.");
+        }
+        about
     }
 
-    /// What comes next, for the `reader`. `is_told`: there is Markdown.
-    fn next_step(&self, reader: Reader, is_told: bool) -> String {
+    /// What comes next, for the `reader`.
+    fn next_step(&self, reader: Reader) -> String {
         if !self.failed.is_empty() {
-            return "Fix what failed on exactly these files, or run it again when it was chance. Until then the commit is not a tested one.".into();
+            return "Fix what failed on exactly these files, or run it again when it was chance. Until then the commit is not a tested one. When the command itself was a slip, say so beside the Markdown.".into();
         }
         if !self.passed.is_empty() && self.elsewhere.is_empty() {
-            return match reader {
-                _ if !is_told => "Tell of it in your own words: every command names something of yours, so there is no Markdown.".into(),
+            let step = match reader {
                 Reader::Agent => "Put the Markdown into the pull request's description.".into(),
                 Reader::Person => {
                     let which = if self.is_head { "" } else { self.id() };
@@ -387,6 +410,7 @@ impl Proof {
                     )
                 }
             };
+            return step + &self.about_the_markdown();
         }
         if self.elsewhere.iter().any(|other| other.is_checkout) {
             return "The checkout still holds exactly the files that passed. Commit the rest of them, and those checks count without another run. When one of them belongs in no commit, have git ignore it and check again.".into();
@@ -404,26 +428,21 @@ impl Proof {
     }
 }
 
-/// What a pull request's description can say of the commit. `None` when nothing passed on it, or
-/// nothing that others may read.
+/// What a pull request's description can say of the commit. `None` when nothing passed on it.
 pub fn proof_markdown(proof: &Proof, took: Took<'_>) -> Option<String> {
-    // What failed comes first, so that no long list hides it.
-    let all: Vec<&Found> = proof
-        .failed
-        .iter()
-        .chain(&proof.passed)
-        .filter(is_for_others)
-        .collect();
-    if !all.iter().any(|one| one.seen.passed) {
+    if proof.passed.is_empty() {
         return None;
     }
+    // What failed comes first, so that no long list hides it.
+    let all: Vec<&Found> = proof.failed.iter().chain(&proof.passed).collect();
     let mut lines = vec![
         format!("**Checked on exactly commit {}:**", proof.id()),
         String::new(),
     ];
     lines.extend(all.iter().take(LISTED).map(|one| {
         let seen = &one.seen;
-        let mut line = format!("- {}", code(&one_line(&seen.command, COMMAND_CHARS)));
+        let command = for_others(&seen.command, &seen.cwd);
+        let mut line = format!("- {}", code(&one_line(&command, COMMAND_CHARS)));
         if !seen.cwd.is_empty() {
             line.push_str(&format!(" in {}", code(&path_text(&seen.cwd))));
         }
@@ -432,7 +451,7 @@ pub fn proof_markdown(proof: &Proof, took: Took<'_>) -> Option<String> {
             (true, None) => " passed".to_string(),
             (false, _) => format!(" failed (exit {})", seen.exit),
         });
-        line + &one.notes(&|path| code(&path_text(path)))
+        line + &one.notes(true)
     }));
     let more = all.iter().skip(LISTED);
     if more.len() > 0 {
@@ -442,13 +461,7 @@ pub fn proof_markdown(proof: &Proof, took: Took<'_>) -> Option<String> {
             failed => format!("- and {} more, {failed} of which failed", more.len()),
         });
     }
-    // Nobody is to think that all of it passed.
-    let (_, hidden) = proof.left_out();
-    if hidden > 0 {
-        lines.push(format!(
-            "- {hidden} more failed, not named here because of what is in the command"
-        ));
-    }
+
     lines.push(String::new());
     lines.push(format!("Run remotely with [MachineStream]({SITE})."));
     Some(lines.join("\n"))
@@ -458,7 +471,7 @@ pub fn proof_markdown(proof: &Proof, took: Took<'_>) -> Option<String> {
 fn found_text(all: &[Found]) -> String {
     let each = all.iter().map(|one| {
         let command = command_text(&one.seen.command, &one.seen.cwd);
-        command + &one.notes(&|path| path_text(path))
+        command + &one.notes(false)
     });
     named(each, all.len(), "; ")
 }
@@ -497,7 +510,7 @@ pub fn proof_text(proof: &Proof, took: Took<'_>, reader: Reader, now: DateTime<U
                 command_text(&one.seen.command, &one.seen.cwd),
                 time.unwrap_or_default(),
                 age_text(&one.seen.at, now),
-                one.notes(&|path| path_text(path))
+                one.notes(false)
             )
         }));
         if proof.passed.len() > LISTED {
@@ -520,20 +533,12 @@ pub fn proof_text(proof: &Proof, took: Took<'_>, reader: Reader, now: DateTime<U
         lines.push("Different in the commit from the checkout:".to_string());
         lines.extend(different_lines(&proof.uncommitted));
     }
-    let markdown = proof_markdown(proof, took);
-    let is_told = markdown.is_some();
-    if let Some(markdown) = markdown {
+    if let Some(markdown) = proof_markdown(proof, took) {
         lines.push("\nFor the pull request's description:\n".to_string());
         lines.push(markdown);
         lines.push(String::new());
     }
-    let (passed, failed) = proof.left_out();
-    if is_told && passed + failed > 0 {
-        lines.push(format!(
-            "Not named in it, because of a place, a person or a secret in the command: {passed} that passed, {failed} that failed."
-        ));
-    }
-    lines.push(format!("Next: {}", proof.next_step(reader, is_told)));
+    lines.push(format!("Next: {}", proof.next_step(reader)));
     lines.join("\n")
 }
 
@@ -558,8 +563,6 @@ fn different_json(all: &[Different]) -> Value {
 
 /// The structured form of a proof.
 pub fn proof_structured(proof: &Proof, took: Took<'_>) -> Value {
-    let markdown = proof_markdown(proof, took);
-    let (passed, failed) = proof.left_out();
     json!({
         "commit": proof.commit.id,
         "subject": proof.commit.subject,
@@ -575,9 +578,8 @@ pub fn proof_structured(proof: &Proof, took: Took<'_>) -> Value {
         })).collect::<Vec<_>>(),
         "different_from_checkout": different_json(&proof.uncommitted),
         "is_checkout": proof.is_checkout,
-        "next_step": proof.next_step(Reader::Agent, markdown.is_some()),
-        "markdown": markdown,
-        "not_in_markdown": {"passed": passed, "failed": failed},
+        "next_step": proof.next_step(Reader::Agent),
+        "markdown": proof_markdown(proof, took),
     })
 }
 
@@ -604,7 +606,7 @@ pub fn proof_schema() -> Value {
             "commit": {"type": "string"},
             "subject": {"type": "string"},
             "tree": {"type": "string", "description": "The git tree id of the commit's files. A check counts when it ran on the same ones."},
-            "proven": {"type": "boolean", "description": "Some check passed on exactly the commit's files, and none failed."},
+            "proven": {"type": "boolean", "description": "Some check passed on exactly the commit's files, and none failed. with_ignored_files names what else a check had."},
             "passed": results,
             "failed": results,
             "passed_on_other_files": {"type": "array", "description": "What passed in the last day on this work, and not on exactly these files.", "items": {"type": "object", "properties": {
@@ -614,9 +616,7 @@ pub fn proof_schema() -> Value {
                 "is_checkout": {"type": "boolean", "description": "The checkout still holds the files that passed."}}}},
             "different_from_checkout": different,
             "is_checkout": nullable("boolean", "The checkout holds exactly the commit's files now."),
-            "markdown": nullable("string", "For a pull request's description; null when nothing passed on the commit that others may read."),
-            "not_in_markdown": {"type": "object", "description": "Results whose command names a place, a person or a secret.", "properties": {
-                "passed": {"type": "integer"}, "failed": {"type": "integer"}}},
+            "markdown": nullable("string", "For a pull request's description; null when nothing passed on the commit. A … in a command stands for a place, a person or a secret."),
             "next_step": {"type": "string"}
         },
         "required": ["commit", "tree", "proven", "passed", "failed", "passed_on_other_files", "next_step"]

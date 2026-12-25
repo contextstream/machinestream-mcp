@@ -114,7 +114,7 @@ impl Project {
         fs::write(full, text).unwrap();
     }
 
-    fn read(&self, path: &str) -> String {
+    pub fn read(&self, path: &str) -> String {
         fs::read_to_string(self.root.join(path)).unwrap()
     }
 
@@ -145,6 +145,7 @@ impl Project {
     pub async fn checks(&self, ran: &[(&str, i32)]) -> Vec<Option<LastPassed>> {
         let snapshot = CheckoutSnapshot::capture(&self.root).await.unwrap();
         let head = Head::read(&self.root).await;
+        let nothing = Beside::default();
         let ran: Vec<Ran<'_>> = ran
             .iter()
             .map(|(command, exit)| Ran {
@@ -152,7 +153,7 @@ impl Project {
                 cwd: "",
                 exit: *exit,
                 run_id: "20260101-000000-abcd",
-                beside: &[],
+                beside: &nothing,
             })
             .collect();
         self.store.record(&snapshot, &head, &ran).await
@@ -897,7 +898,7 @@ async fn a_linked_worktree_has_states_of_its_own() {
         cwd: "",
         exit: 0,
         run_id: "r",
-        beside: &[],
+        beside: &Beside::default(),
     };
     project.store.record(&snapshot, &head, &[ran]).await;
     fs::write(other.join("src/lib.rs"), "bad\n").unwrap();

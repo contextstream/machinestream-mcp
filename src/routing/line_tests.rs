@@ -325,6 +325,21 @@ fn what_the_reader_does_not_follow_it_says_nothing_about() {
     }
 }
 
+/// A bash forgets there that it could not open the file (`PIPESTATUS`), where an `if` stands for
+/// the check.
+#[test]
+fn a_status_that_a_shell_would_not_note_keeps_a_check_here() {
+    let folder = tempfile::tempdir().unwrap();
+    let stays = |line: &str| {
+        let found = checks(line, folder.path(), &takes).unwrap();
+        found[0].here == Some(Here::CountsOnIt)
+    };
+    assert!(stays("fixture a > logs/a.log 2>&1; echo ${PIPESTATUS[0]}"));
+    assert!(!stays("fixture a > logs/a.log 2>&1; echo $?"));
+    assert!(!stays("fixture a > a.log 2>&1; echo ${PIPESTATUS[0]}"));
+    assert!(!stays("fixture a 2>&1 | tail -3; echo ${PIPESTATUS[0]}"));
+}
+
 #[test]
 fn a_line_says_what_keeps_a_check_here() {
     let here = |line: &str| -> Vec<Option<Here>> {
@@ -814,6 +829,7 @@ mod random {
         "set -eo pipefail",
         "[ $? -eq 0 ] && touch after.txt",
         "echo \"status: $?\"",
+        "echo \"exit: ${PIPESTATUS[0]}\"",
     ];
     const ENDS: &[&str] = &[
         "",
@@ -826,6 +842,7 @@ mod random {
         " &> out.txt",
         " < /dev/null",
         " > only.txt",
+        " > nowhere/out.txt 2>&1",
         " 2>&1 | tail -2",
         " | tail -n 1",
         " | cat",

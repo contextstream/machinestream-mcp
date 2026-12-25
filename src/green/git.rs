@@ -253,17 +253,6 @@ impl Repo {
         })
     }
 
-    /// Whether git sees nothing in the checkout that the commit it stands on does not have.
-    pub async fn is_clean(&self) -> bool {
-        let shown = run(
-            &self.root,
-            &[],
-            None,
-            &["status", "--porcelain", "-z", "--untracked-files=all"],
-        );
-        shown.await.is_ok_and(|shown| shown.is_empty())
-    }
-
     /// The commits in the history of the one checked out, that one included.
     pub async fn history(&self) -> HashSet<String> {
         run(&self.root, &[], None, &["rev-list", HISTORY, "HEAD"])

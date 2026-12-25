@@ -110,14 +110,16 @@ impl Folders {
         claude: Option<PathBuf>,
         codex: Option<PathBuf>,
     ) -> Self {
-        // An older Claude Code had another name for the file, and a newer one still takes it.
+        // An older Claude Code had another name for the file, and a newer one still takes it. When
+        // there is nothing in it, it does not, and would leave its own file for what is written.
         let own = claude.clone().unwrap_or_else(|| home.join(".claude"));
         let older = own.join(".config.json");
+        let is_used = std::fs::metadata(&older).is_ok_and(|file| file.is_file() && file.len() > 0);
         let file = claude.as_deref().unwrap_or(home).join(".claude.json");
         Self {
             home: home.to_path_buf(),
             config: config.to_path_buf(),
-            claude: if older.is_file() { older } else { file },
+            claude: if is_used { older } else { file },
             codex: codex.unwrap_or_else(|| home.join(".codex")),
         }
     }
@@ -126,15 +128,31 @@ impl Folders {
     pub fn here() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let config = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
-        // What is not a whole path would mean another folder wherever this is started.
-        let told = |variable: &str| {
-            std::env::var_os(variable)
-                .map(PathBuf::from)
-                .filter(|folder| folder.is_absolute())
-        };
+        let told = |variable: &str| folder_in(variable).filter(|folder| folder.is_absolute());
         let (claude, codex) = (told(ENV_CLAUDE_FOLDER), told(ENV_CODEX_FOLDER));
         Self::new(&home, &config, claude, codex)
     }
+}
+
+fn folder_in(variable: &str) -> Option<PathBuf> {
+    let named = std::env::var_os(variable).filter(|named| !named.is_empty());
+    named.map(PathBuf::from)
+}
+
+/// What there is to say when `client` was told to use a folder that is another one wherever it is
+/// started, and that is passed over for it.
+pub fn passed_over(client: Client) -> Option<String> {
+    let variable = match client {
+        Client::ClaudeCode => ENV_CLAUDE_FOLDER,
+        Client::Codex => ENV_CODEX_FOLDER,
+        _ => return None,
+    };
+    let folder = folder_in(variable).filter(|folder| !folder.is_absolute())?;
+    Some(format!(
+        "{variable} is {}, which is another folder wherever {} is started. Give it a whole path, and run this again",
+        folder.display(),
+        client.label()
+    ))
 }
 
 /// Where a client's configuration goes.
@@ -550,6 +568,10 @@ mod tests {
         assert_eq!(path(Client::ClaudeCode), claude.join(".config.json"));
         let usual = Folders::new(home, config, None, None);
         assert_eq!(usual.claude, home.join(".claude/.config.json"));
+        // With nothing in it, it is passed over, there as here.
+        std::fs::write(home.join(".claude/.config.json"), "").unwrap();
+        let usual = Folders::new(home, config, None, None);
+        assert_eq!(usual.claude, home.join(".claude.json"));
         let told = told();
         let nothing = |_: &str| false;
         assert!(!detected(Client::Codex, &told, &nothing));

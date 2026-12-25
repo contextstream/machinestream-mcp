@@ -6,6 +6,7 @@ use chrono::Utc;
 
 use super::super::say::Reader;
 use super::super::tests::{set_executable, Project};
+use super::super::Beside;
 use super::*;
 
 impl Project {
@@ -254,30 +255,34 @@ async fn what_belongs_to_somebody_is_not_for_a_description() {
             ("npm test", 0),
             ("npx playwright test --base-url=http://10.1.2.3:8080", 0),
             ("cargo test --manifest-path /srv/me/project/Cargo.toml", 0),
+            ("npm test -- --cache /home/me/cache", 1),
         ])
         .await;
     project.commit("two");
     let proof = project.proof(None).await;
-    assert_eq!(proof.passed.len(), 3);
     let said = markdown(&proof).unwrap();
-    assert!(said.contains("- `npm test` passed"), "{said}");
-    assert!(
-        !said.contains("10.1.2.3") && !said.contains("/srv/me"),
-        "{said}"
-    );
-    assert!(
-        text(&proof).contains("Not named in it, because of a place, a person or a secret in the command: 2 that passed, 0 that failed."),
-        "{}",
-        text(&proof)
-    );
+    // What ran and how it ended is told all the same.
+    for line in [
+        "- `npm test -- --cache …` failed (exit 1)",
+        "- `cargo test --manifest-path …` passed in 1.2 s",
+        "- `npx playwright test --base-url=…` passed in 1.2 s",
+        "- `npm test` passed in 1.2 s",
+    ] {
+        assert!(said.lines().any(|one| one == line), "{line}\n{said}");
+    }
+    // Whoever asks reads it in full.
+    let said = text(&proof);
+    assert!(said.contains("--manifest-path /srv/me/project/Cargo.toml`"));
 
-    // With nothing left, there is no description.
     let project = Project::new();
     project.write("src/lib.rs", "two\n");
     project.check("npm test -- --cache /home/me/cache", 0).await;
     project.commit("two");
-    let proof = project.proof(None).await;
-    assert_eq!((proof.passed.len(), markdown(&proof)), (1, None));
+    let said = text(&project.proof(None).await);
+    assert!(
+        said.ends_with("Next: Put the Markdown into the pull request's description. A `…` in it stands for a place, a person or a secret in the command."),
+        "{said}"
+    );
 }
 
 #[tokio::test]
@@ -308,7 +313,10 @@ async fn many_checks_and_odd_ones_make_a_readable_list() {
 async fn files_that_git_ignores_are_named_with_the_check_that_had_them() {
     let project = Project::new();
     project.write("src/lib.rs", "two\n");
-    let beside = ["build/types/a.d.ts", "build/types/b.d.ts"].map(str::to_string);
+    let files = ["drafts/offer.ts", "build/types/a.d.ts"].map(str::to_string);
+    let config = ["build/types", "drafts", "elsewhere"].map(str::to_string);
+    let beside = Beside::new(files.to_vec(), &config);
+    let nothing = Beside::default();
     let snapshot = CheckoutSnapshot::capture(&project.root).await.unwrap();
     let head = Head::read(&project.root).await;
     let ran = |command, beside| super::super::Ran {
@@ -318,27 +326,77 @@ async fn files_that_git_ignores_are_named_with_the_check_that_had_them() {
         run_id: "20260101-000000-abcd",
         beside,
     };
-    let both = [ran("npx tsc --noEmit", &beside[..]), ran("npm test", &[])];
+    let both = [ran("npx tsc --noEmit", &beside), ran("npm test", &nothing)];
     project.store.record(&snapshot, &head, &both).await;
     project.commit("two");
     let proof = project.proof(None).await;
+    // Others read what the config calls them, and not what somebody calls a file of their own.
     let said = markdown(&proof).unwrap();
     assert!(
-        said.contains("\n- `npx tsc --noEmit` passed in 1.2 s, with files that git ignores: `build/types/a.d.ts` and 1 more\n"),
+        said.contains("\n- `npx tsc --noEmit` passed in 1.2 s, with files that git ignores: `build/types`, `drafts`\n"),
         "{said}"
     );
     assert!(said.contains("\n- `npm test` passed in 1.2 s\n"), "{said}");
-    assert!(text(&proof).contains(", with files that git ignores: build/types/a.d.ts and 1 more\n"));
+    let said = text(&proof);
+    assert!(
+        said.contains(", with files that git ignores: drafts/offer.ts, build/types/a.d.ts\n"),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(
+            " If somebody wrote one of the files that git ignores by hand, the commit lacks it."
+        ),
+        "{said}"
+    );
     let structured = proof_structured(&proof, &took);
     let with = |at: usize| structured["passed"][at]["with_ignored_files"].clone();
-    assert_eq!((with(0), with(1)), (json!([]), json!(beside)));
+    assert_eq!((with(0), with(1)), (json!([]), json!(files)));
+}
 
-    // An older version noted a type check without a word on them, and any other one in full.
-    let shelf = project.shelf();
-    let mut index = shelf.load();
-    index.seen.iter_mut().for_each(|seen| seen.beside = None);
-    shelf.save(&mut index).unwrap();
-    assert_eq!(commands(&project.proof(None).await.passed), ["npm test"]);
+/// An older version noted a type check without a word on the files that git ignores, and took them
+/// along for everything that was asked in the same call.
+#[tokio::test]
+async fn what_an_older_version_noted_is_told_as_far_as_it_is_known() {
+    let project = Project::new();
+    let older = |project: &Project| {
+        let shelf = project.shelf();
+        let mut index = shelf.load();
+        index.seen.iter_mut().for_each(|seen| seen.beside = None);
+        shelf.save(&mut index).unwrap();
+    };
+    project.write("src/lib.rs", "two\n");
+    project
+        .checks(&[("npx tsc --noEmit", 0), ("npm run lint", 0)])
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    project.check("npm test", 0).await;
+    older(&project);
+    project.commit("two");
+    let proof = project.proof(None).await;
+    assert_eq!(commands(&proof.passed), ["npm test"]);
+    // The commit has all of these files, so nothing in it is different.
+    assert!(proof.failed.is_empty() && proof.elsewhere.is_empty());
+
+    // That it failed is known.
+    let project = Project::new();
+    project.check("npm test", 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    project.check("npx tsc --noEmit", 2).await;
+    older(&project);
+    let proof = project.proof(None).await;
+    assert_eq!(commands(&proof.failed), ["npx tsc --noEmit"]);
+    assert!(!proof.is_proven());
+    // It passed after that, with nobody knows what: then it is not told either way.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    project.check("npx tsc --noEmit", 0).await;
+    older(&project);
+    let proof = project.proof(None).await;
+    assert_eq!(commands(&proof.passed), ["npm test"]);
+    assert!(proof.failed.is_empty());
+    // One that this version noted counts.
+    project.check("npx tsc --noEmit", 0).await;
+    let proof = project.proof(None).await;
+    assert_eq!(commands(&proof.passed), ["npx tsc --noEmit", "npm test"]);
 }
 
 /// Agents make the branch just before the commit.
@@ -408,20 +466,17 @@ async fn no_failure_is_left_out() {
         "{said}"
     );
 
-    // One whose command is not for others is counted.
+    // One with something in it that is not for others is told with the rest.
     project
         .checks(&[("npm test -- --cache /home/me/cache", 1)])
         .await;
     let proof = project.proof(None).await;
     assert!(!proof.is_proven());
     let said = markdown(&proof).unwrap();
-    assert!(!said.contains("/home/me"), "{said}");
     assert!(
-        said.contains("\n- 1 more failed, not named here because of what is in the command\n"),
+        said.contains(":**\n\n- `npm test -- --cache …` failed (exit 1)\n"),
         "{said}"
     );
-    let left_out = &proof_structured(&proof, &took)["not_in_markdown"];
-    assert_eq!(*left_out, json!({"passed": 0, "failed": 1}));
 
     // A long list does not hide it.
     let many: Vec<String> = (0..LISTED).map(|n| format!("cargo test case{n}")).collect();
@@ -433,7 +488,7 @@ async fn no_failure_is_left_out() {
         said.contains(":**\n\n- `npm run lint` failed (exit 2)\n"),
         "{said}"
     );
-    assert!(said.contains("\n- and 2 more passed\n"), "{said}");
+    assert!(said.contains("\n- and 3 more passed\n"), "{said}");
 }
 
 #[tokio::test]
@@ -475,7 +530,7 @@ async fn another_checkout_of_this_machine_counts() {
         cwd: "",
         exit: 0,
         run_id: "r",
-        beside: &[],
+        beside: &Beside::default(),
     };
     project.store.record(&snapshot, &head, &[ran]).await;
     for args in [&["add", "-A"][..], &["commit", "-q", "-m", "there"]] {
@@ -491,11 +546,11 @@ async fn another_checkout_of_this_machine_counts() {
     assert_eq!(commands(&proof.passed), ["cargo test"]);
 }
 
-/// Some settings have git overlook what a snapshot sees: whether a file can be run, or how its
-/// lines end. When git says that the checkout is the commit, it is.
+/// Some settings have git overlook what is on the disk: whether a file can be run, or how its lines
+/// end.
 #[cfg(unix)]
 #[tokio::test]
-async fn git_has_the_last_word_on_what_is_the_same() {
+async fn what_git_overlooks_is_no_difference() {
     let project = Project::new();
     project.git(&["config", "core.fileMode", "false"]);
     set_executable(&project.root.join("src/old.rs"), true);
@@ -550,6 +605,54 @@ async fn a_commit_is_what_everybody_has() {
         commands(&project.proof(Some(&good)).await.passed),
         ["cargo test"]
     );
+    // Also when it is the one that is checked out, and git shows the other's files in its place.
+    project.git(&["reset", "-q", "--hard", &bad]);
+    assert_eq!(project.read("src/lib.rs"), "good\n");
+    assert_eq!(project.git(&["status", "--porcelain"]), "");
+    project.check("cargo clippy", 0).await;
+    let proof = project.proof(None).await;
+    assert_eq!(
+        (proof.commit.id.as_str(), proof.is_head),
+        (bad.as_str(), true)
+    );
+    assert!(proof.passed.is_empty(), "{:?}", proof.passed);
+}
+
+/// With ids of the other kind the snapshot has no files, and so the same ones as any other that
+/// has none.
+#[tokio::test]
+async fn a_repository_with_other_ids_is_not_spoken_of() {
+    let project = Project::new();
+    project.git(&["rm", "-rq", "."]);
+    project.git(&["commit", "-q", "-m", "nothing in it"]);
+    project.check("cargo test", 0).await;
+    assert!(project.proof(None).await.is_proven());
+    let other = project.root.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        assert!(git
+            .args(args)
+            .current_dir(&other)
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q", "--object-format=sha256"]);
+    fs::write(other.join("a.txt"), "never checked\n").unwrap();
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t.example",
+        "commit",
+        "-q",
+        "-m",
+        "a",
+    ]);
+    let error = project.store.proof(&other, None).await.unwrap_err();
+    assert_eq!(error, OTHER_IDS);
 }
 
 #[tokio::test]
@@ -565,14 +668,8 @@ async fn the_next_step_leads_somewhere() {
     let proof = project.proof(Some("HEAD~1")).await;
     let command = format!("\nNext: Put it into the pull request. The Markdown alone: machinestream-mcp proof {} --markdown", proof.id());
     assert!(person(&proof).ends_with(&command), "{}", person(&proof));
-    // Where nothing can be shown, there is no Markdown to put anywhere.
     let project = Project::new();
-    project.check("npm test -- --cache /home/me/cache", 0).await;
-    let proof = project.proof(None).await;
-    assert_eq!(markdown(&proof), None);
-    for said in [text(&proof), person(&proof)] {
-        assert!(said.ends_with("so there is no Markdown."), "{said}");
-    }
+    project.check("npm test", 0).await;
     // A failure comes before all of that.
     project.check("cargo test", 1).await;
     let said = text(&project.proof(None).await);

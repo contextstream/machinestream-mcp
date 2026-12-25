@@ -30,7 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
 use crate::engine::Engine;
-use crate::green::{GreenStore, Head, LastPassed, Ran};
+use crate::green::{Beside, GreenStore, Head, LastPassed, Ran};
 use crate::own_programs;
 use crate::routing::purpose::{masked, secret_in};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
@@ -827,7 +827,8 @@ async fn remote_attempt(
         let head = head.await.unwrap_or_default();
         (snapshot.target_tree, _) = as_git_sees_it.clone();
         let beside = snapshot.overlay.split_off(as_git_sees_it.1);
-        let beside: Vec<String> = beside.into_iter().map(|entry| entry.path).collect();
+        let beside = beside.into_iter().map(|entry| entry.path).collect();
+        let beside = Beside::new(beside, &snapshot.exact);
         let (places, ran): (Vec<usize>, Vec<Ran<'_>>) = outcomes
             .iter()
             .enumerate()

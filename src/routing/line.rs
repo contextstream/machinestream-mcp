@@ -156,13 +156,51 @@ impl Reader {
                     here: if build.is_some_and(|build| index >= build) {
                         Some(Here::FilesWanted)
                     } else {
-                        own_state.then_some(Here::CountsOnIt)
+                        let loses_it = self.may_lose_its_status(line, piece, folder.as_deref());
+                        (*own_state || loses_it).then_some(Here::CountsOnIt)
                     },
                     told: self.told(line, piece),
                     quiet: self.would_be_read(line, piece),
                 })
                 .collect(),
         )
+    }
+}
+
+impl Reader {
+    /// Whether something behind `piece` asks for its status in the list that a shell keeps for
+    /// pipes, while there may be no place for the file it writes to. A bash does not note in that
+    /// list that a file could not be opened for a command that is made of others, and such a one
+    /// may stand for the piece.
+    fn may_lose_its_status(&self, line: &str, piece: &Piece, folder: Option<&Path>) -> bool {
+        let asks = |one: &Pipeline| {
+            let mut words = one
+                .commands
+                .iter()
+                .flat_map(|command| command.words_of(line));
+            words.any(|word| word.to_ascii_uppercase().contains("PIPESTATUS"))
+        };
+        let own = &self.pipelines[piece.first].commands[0];
+        !own.can_open(line, folder) && self.pipelines[piece.last + 1..].iter().any(asks)
+    }
+}
+
+impl Command {
+    /// Whether there is a folder now for each file that this command writes to.
+    fn can_open(&self, line: &str, folder: Option<&Path>) -> bool {
+        let opens = |target: &Range<usize>| {
+            let word = &line[target.clone()];
+            let file = folder
+                .zip(literal(word))
+                .map(|(from, name)| from.join(name));
+            let has_a_place =
+                |file: PathBuf| !file.is_dir() && file.parent().is_some_and(Path::is_dir);
+            word == "/dev/null" || file.is_some_and(has_a_place)
+        };
+        self.redirects.iter().all(|(_, redirect)| match redirect {
+            Redirect::Out { target, .. } | Redirect::Both { target } => opens(target),
+            _ => true,
+        })
     }
 }
 

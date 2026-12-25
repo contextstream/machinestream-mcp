@@ -270,7 +270,7 @@ For the pull request's description:
 Run remotely with [MachineStream](https://machinestream.io).
 ```
 
-A check runs on the files as they are, committed or not, and its result is kept with exactly those files. So a check that passed before you committed counts for the commit, when the commit holds everything the check saw. When it does not, the answer says what is different. Here the new file was never added:
+A check runs on the files as they are, committed or not, and its result is kept with exactly those files. So a check that passed before you committed counts for the commit, when the commit holds the same ones. When it does not, the answer says what is different. Here the new file was never added:
 
 ```text
 No check of MachineStream passed on exactly the files of commit 64c05e29ed (Add taxes).
@@ -281,8 +281,8 @@ Next: The checkout still holds exactly the files that passed. Commit the rest of
 
 - **It runs nothing.** It reads what is kept on your machine, so it answers at once and is free. Checks that ran on MachineStream from this machine count, from any checkout or worktree. Those that ran here do not. Over HTTP it is not offered.
 - **Failures are not left out.** What failed on the same files stands first in the Markdown. A check that failed there and then passed is told so.
-- **Files that git ignores are named.** A type check takes along the generated types that its config names (`.next/types`, for example). No commit has them, so its line says which it had.
-- **What is yours stays with you.** A command with an address, a folder of your machine or a secret in it is not in the Markdown. When it failed, the Markdown says that one more did.
+- **Files that git ignores are named.** A type check takes along the generated types that its config names (`.next/types`, for example). No commit has them, so its line says that it had them. And what earlier runs left on MachineStream, such as build output, is there for the next one, as in your own checkout.
+- **What is yours stays with you.** Where a command names an address, an account, a folder of your machine or a secret, the Markdown has a `…`: `npm test -- --host …`. The result is told all the same.
 - **It is your word.** The record is on your machine. Whoever reads the pull request trusts it as they trust the rest of the description.
 
 From a script, with nothing in the description when nothing passed:

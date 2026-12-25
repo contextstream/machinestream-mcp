@@ -316,6 +316,9 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                 );
             }
         }
+        if let Some(why) = install::passed_over(*client) {
+            step(false, &format!("{}: {why}", client.label()));
+        }
         if *client == Client::ClaudeDesktop && !in_checkout(root) {
             println!("       Claude Desktop needs to know your project: run `machinestream-mcp install claude-desktop` inside it.");
         }
