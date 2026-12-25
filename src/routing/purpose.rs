@@ -351,9 +351,11 @@ pub fn of(text: &str, folder: Option<&Path>) -> Option<Why> {
 /// Whether a command, or a script it runs, writes code that others are built from. What it
 /// writes is often ignored by git, and then only this machine has it.
 pub fn generates(words: &[&str], folder: Option<&Path>) -> bool {
-    runs_one(words, folder, &mut Vec::new(), &|words| {
+    let in_a_script = |words: &[&str]| {
         makes_code(words) || (of_files(words).is_some() && !is_check_or_build(words))
-    })
+    };
+    makes_code(words)
+        || (Script::read(words).is_some() && runs_one(words, folder, &mut Vec::new(), &in_a_script))
 }
 
 /// [`generates`] for a text with several commands.
@@ -559,11 +561,13 @@ fn secrets(text: &str) -> Vec<(Range<usize>, String)> {
             let whole = &text[word.clone()];
             let (name, value) = match whole.split_once('=') {
                 Some((name, value)) => (name, word.end - value.len()..word.end),
-                // `--token x`
-                None if at > 0 && text[words[at - 1].clone()].starts_with("--") => {
-                    (&text[words[at - 1].clone()], word.clone())
+                // `--token x`, and not what stands behind a bare `--`.
+                None => {
+                    let before = at.checked_sub(1).map_or("", |at| &text[words[at].clone()]);
+                    let is_option =
+                        before.starts_with("--") && before.len() > 2 && !before.contains('=');
+                    (if is_option { before } else { "" }, word.clone())
                 }
-                None => ("", word.clone()),
             };
             let telling = variables.contains(word) || name.starts_with("--");
             let secret = unquoted(&text[value.clone()]);
@@ -620,8 +624,10 @@ fn is_secret(name: &str, value: &str) -> bool {
         || name.contains("PASSWD")
         || has(&["PASS"])
         || (parts.len() > 1 && has(&["PWD"]));
-    let telling =
-        !env_name_forwardable(&name) || has(&["PAT", "DSN", "WEBHOOK", "CREDS", "BEARER", "JWT"]);
+    // What is no name at all is not forwarded either, and says nothing.
+    let is_a_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let telling = (is_a_name && !env_name_forwardable(&name))
+        || has(&["PAT", "DSN", "WEBHOOK", "CREDS", "BEARER", "JWT"]);
     password || (telling && value.len() >= 8)
 }
 

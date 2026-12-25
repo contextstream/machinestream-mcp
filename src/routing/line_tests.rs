@@ -114,6 +114,10 @@ fn a_check_is_found_wherever_it_stands() {
             "cat > a.txt <<'EOF'\nfixture not a command; (\nEOF\n[fixture pass]",
         ),
         (
+            "set -o pipefail; fixture pass 2>&1 | tail -3",
+            "set -o pipefail; [fixture pass 2>&1 | tail -3]",
+        ),
+        (
             "set -euo pipefail; fixture pass",
             "set -euo pipefail; [fixture pass]",
         ),
@@ -395,7 +399,8 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a 2>&1 | tail -n +3; ls",
         "fixture a 2>&1 | tail -c 30; ls",
         "fixture a > /dev/null 2>&1 && echo fine",
-        "fixture a 2>&1 | grep -q error && echo yes || echo no",
+        "fixture a 2>&1 | grep -q error && echo yes",
+        "fixture a 2>&1 | grep error || true",
         "if [ -d web ]; then fixture a 2>&1 | grep error; fi",
     ] {
         assert_eq!(told(line), [Told::Before], "{line}");
@@ -451,6 +456,11 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a; if [ $? -ne 0 ]; then git stash; fi",
         "fixture a; code=$?; ls; exit $code",
         "fixture a 2>&1 | tail -3; [ ${PIPESTATUS[0]} -eq 0 ] || git stash",
+        // The filter's status is good news, and so is what is said because of it.
+        "fixture a 2>&1 | grep error || echo 'No errors'",
+        "fixture a | grep error || echo 'No errors'",
+        "fixture a 2>&1 | grep -q error && echo yes || echo no",
+        "fixture a 2>&1 | grep -c error; [ $? -ne 0 ] && echo clean",
         // Taken for one that has nothing to say, with no place before the filter.
         "{ fixture a; } 2>&1 | grep error",
         "{ fixture a 2>&1 | grep x; } 2>&1 | grep error",

@@ -280,13 +280,21 @@ impl Reader {
                 || is_filter(command.name(line));
             one.commands.len() == 1 && !fails && (talks(command) || ends(command))
         };
-        if !self.pipelines[failure.instead].iter().all(may_run) {
+        let instead = &self.pipelines[failure.instead];
+        if !instead.iter().all(may_run) {
+            return Told::Never;
+        }
+        // Behind a filter the status is the filter's, and what is said because of it is often
+        // good news: `tsc | grep error || echo "No errors"`.
+        let filtered = !piece.whole && self.pipelines[piece.first].commands.len() > 1;
+        let says = |one: &Pipeline| matches!(one.commands[0].name(line), "echo" | "printf");
+        if filtered && instead.iter().any(says) {
             return Told::Never;
         }
         // Nothing may take its status for a check's later on (`if [ $? -ne 0 ]`).
         let after = &self.pipelines[piece.last + 1..];
         if let Some(at) = after.iter().position(|one| one.reads_a_status(line)) {
-            if after[at..].iter().any(misses) {
+            if filtered || after[at..].iter().any(misses) {
                 return Told::Never;
             }
         }

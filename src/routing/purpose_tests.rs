@@ -7,6 +7,19 @@ fn typed(command: &str) -> Option<Why> {
 #[test]
 fn a_plain_check_is_only_a_check() {
     for command in [
+        "npm run test:unit -- src/a.test.ts 2>&1 | tail -80",
+        "npm test -- --run src/a1.test.ts",
+        "npx vitest run --reporter=verbose src/Auth.test.ts",
+        "npx vitest run src/a.test.ts -t 'adds two numbers'",
+        "npx eslint src --ext .ts,.tsx",
+        "npx tsc --noEmit -p tsconfig.build.json --pretty false",
+        "npx playwright test tests/login.spec.ts --project=chromium",
+        "cargo test -p x some_test -- --nocapture",
+        "RUSTFLAGS='-D warnings' cargo check",
+        "NODE_OPTIONS=--max-old-space-size=4096 npm run build",
+        "uv run pytest tests/test_a.py::test_token -vv",
+        "go test ./pkg/... -run TestKey -v",
+        "timeout 300 npm test",
         "cargo test -p api",
         "cargo clippy --all-targets -- -D warnings",
         "npx tsc --noEmit",
@@ -546,6 +559,7 @@ fn installing_and_generating_are_told_from_checking() {
     }
     for text in [
         "npm run build",
+        "set -o pipefail",
         "npm test -- --generateCoverage",
         "node gen.js",
         // A word in a name says nothing.
