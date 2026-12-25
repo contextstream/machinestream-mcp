@@ -15,6 +15,8 @@ const KEEP_LEFT: usize = 5;
 const KEEP_COMMANDS: usize = 20;
 /// Results remembered beyond those on the kept states.
 const KEEP_SEEN: usize = 200;
+/// Results of checks on commits that were not checked out.
+const KEEP_ON_COMMITS: usize = 400;
 /// A state nothing was done with for this long goes.
 pub const KEEP_DAYS: i64 = 30;
 /// A command that failed counts as failing for this long, unless it passes again.
@@ -238,6 +240,10 @@ pub struct Index {
     pub states: Vec<State>,
     /// Oldest first.
     pub seen: Vec<Seen>,
+    /// How commands came out on a commit as it is, and not on the files of the checkout. They
+    /// say nothing of what fails in it now. Oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_commits: Vec<Seen>,
 }
 
 impl Index {
@@ -255,6 +261,20 @@ impl Index {
             old.tree != seen.tree || old.what() != seen.what() || old.passed != seen.passed
         });
         self.seen.push(seen);
+    }
+
+    /// Remember a result on a commit that was asked for.
+    pub fn add_result_on_a_commit(&mut self, seen: Seen) {
+        self.on_commits
+            .retain(|old| old.tree != seen.tree || old.what() != seen.what());
+        self.on_commits.push(seen);
+        let extra = self.on_commits.len().saturating_sub(KEEP_ON_COMMITS);
+        self.on_commits.drain(..extra);
+    }
+
+    /// Every result, wherever it was reached.
+    pub fn results(&self) -> impl Iterator<Item = &Seen> {
+        self.seen.iter().chain(&self.on_commits)
     }
 
     /// Remember that a check passed on `tree` at `head`. Whether the state is new.

@@ -8,6 +8,7 @@
 //! ContextStream MCP server. This crate is the small MCP surface and the CLI around them.
 
 pub mod billing;
+pub mod bisect;
 pub mod catalog;
 pub mod check;
 pub mod cli;

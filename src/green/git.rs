@@ -81,6 +81,30 @@ pub struct Commit {
     pub subject: String,
 }
 
+impl Commit {
+    /// The start of its id. GitHub makes a link of as many characters.
+    pub fn short(&self) -> &str {
+        self.id.get(..10).unwrap_or(&self.id)
+    }
+
+    /// Its id and what it is called. That is somebody's text, and none writes to a terminal.
+    pub fn text(&self) -> String {
+        let subject = crate::status::one_line(&self.subject, 100);
+        format!("{} ({})", self.short(), super::say::path_text(&subject))
+    }
+}
+
+/// What people know a commit by.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct About {
+    pub author: String,
+    /// RFC 3339: when it was written.
+    pub at: String,
+    /// The files that are different from the commit before it, the first ones.
+    pub files: Vec<String>,
+    pub files_count: usize,
+}
+
 /// The checkout's repository, for reading.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -250,6 +274,85 @@ impl Repo {
             tree,
             parents: parents.map(str::to_string).collect(),
             subject: subject.unwrap_or("no message").trim().to_string(),
+        })
+    }
+
+    /// A question about the history, answered as everybody else has it. Its lines.
+    async fn listed(&self, asked: &[&str]) -> Result<Vec<String>, String> {
+        let args: Vec<&str> = ["--no-replace-objects"]
+            .iter()
+            .chain(asked)
+            .copied()
+            .collect();
+        let out = run(&self.root, &[], None, &args).await?;
+        let lines = String::from_utf8_lossy(&out);
+        Ok(lines.lines().map(str::to_string).collect())
+    }
+
+    /// The newest commits in the history of `commit` and of none of the `good` ones, that one
+    /// first, each with the tree of its files.
+    pub async fn trees_in(
+        &self,
+        commit: &str,
+        good: &[String],
+        most: usize,
+    ) -> Result<Vec<(String, String)>, String> {
+        let most = format!("--max-count={most}");
+        let mut asked = vec!["rev-list", "--format=%T", &most, commit, "--not"];
+        asked.extend(good.iter().map(String::as_str));
+        let lines = self.listed(&asked).await?;
+        let pairs = lines.chunks(2).filter_map(|pair| match pair {
+            [commit, tree] => Some((commit.strip_prefix("commit ")?.to_string(), tree.clone())),
+            _ => None,
+        });
+        Ok(pairs.collect())
+    }
+
+    /// The commits up to `bad` that are in the history of none of the `good` ones: first the one
+    /// that cuts them best in two, last `bad` itself.
+    pub async fn halves(&self, bad: &str, good: &[String]) -> Result<Vec<String>, String> {
+        let mut asked = vec!["rev-list", "--bisect-all", bad, "--not"];
+        asked.extend(good.iter().map(String::as_str));
+        let lines = self.listed(&asked).await?;
+        // "<id> (dist=3)"
+        let id = |line: &String| line.split_whitespace().next().map(str::to_string);
+        Ok(lines.iter().filter_map(id).collect())
+    }
+
+    /// The first commit on the way of first parents that leads to `commit`.
+    pub async fn root_of(&self, commit: &str) -> Result<Option<String>, String> {
+        let asked = ["rev-list", "--first-parent", commit, "--"];
+        Ok(self.listed(&asked).await?.pop())
+    }
+
+    /// Whether `one` is `other`, or in its history.
+    pub async fn leads_to(&self, one: &str, other: &str) -> bool {
+        let asked = ["merge-base", "--is-ancestor", one, other];
+        self.listed(&asked).await.is_ok()
+    }
+
+    /// Who made a commit, when, and which files it changed.
+    pub async fn about(&self, commit: &Commit) -> Result<About, String> {
+        const NAMED: usize = 20;
+        let text = self.listed(&["cat-file", "commit", &commit.id]).await?;
+        // "author Name <mail> 1766600000 +0100"
+        let author = text.iter().find_map(|line| line.strip_prefix("author "));
+        let (author, when) = author.unwrap_or("").split_once(" <").unwrap_or_default();
+        let seconds = when.split_whitespace().rev().nth(1);
+        let seconds = seconds.and_then(|seconds| seconds.parse::<i64>().ok());
+        let at = seconds.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
+        let before = match commit.parents.first() {
+            Some(parent) => self.commit(parent).await?.tree,
+            None => EMPTY_TREE.to_string(),
+        };
+        let mut files = self.names_between(&before, &commit.tree).await?;
+        let files_count = files.len();
+        files.truncate(NAMED);
+        Ok(About {
+            author: author.trim().to_string(),
+            at: at.map(super::index::stamp).unwrap_or_default(),
+            files,
+            files_count,
         })
     }
 

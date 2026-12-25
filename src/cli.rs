@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use mcp_client::checkout_snapshot::CheckoutSnapshot;
 use mcp_client::command_hints;
 
+use crate::bisect;
 use crate::check::{self, CheckEvent, CheckResult, CheckSpec, RunOptions};
 use crate::config::{self, Settings};
 use crate::engine::{Engine, CHECK_TOOL};
@@ -16,6 +17,7 @@ use crate::format;
 use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
 use crate::newer;
+use crate::own_programs::checkout_of;
 use crate::ready;
 use crate::routing;
 use crate::runlog::RunStore;
@@ -130,6 +132,8 @@ pub async fn status(root: &Path, json: bool) -> i32 {
 pub struct RunArgs {
     pub command: String,
     pub cwd: Option<String>,
+    /// Run on exactly this commit, whatever the checkout holds.
+    pub commit: Option<String>,
     pub timeout_seconds: Option<u64>,
     pub fresh: bool,
     pub no_local: bool,
@@ -137,20 +141,33 @@ pub struct RunArgs {
 
 /// `run -- <command>`: run the command remotely with its output as it prints, and end with
 /// the command's own exit status. A command that is not run remotely runs here, unless
-/// `no_local`.
+/// `no_local`, or when it is about a commit: this machine holds other files.
 pub async fn run(root: &Path, args: RunArgs) -> i32 {
     let settings = Settings::resolve();
     let spec = CheckSpec {
         command: args.command.clone(),
         cwd: args.cwd.clone(),
     };
+    let at = match &args.commit {
+        None => None,
+        Some(name) => match green::commit_of(root, name).await {
+            Ok(commit) => Some(commit),
+            Err(error) => {
+                say(&format!("nothing ran: {error}"));
+                return EXIT_NOT_RUN;
+            }
+        },
+    };
     let here = |reason: Option<&str>| {
-        if args.no_local {
+        if args.no_local || at.is_some() {
+            let why = match &at {
+                Some(commit) => format!("the checkout is not commit {}", commit.short()),
+                None => "--no-local".to_string(),
+            };
+            let reason = reason.map(|reason| format!(" ({reason})"));
             say(&format!(
-                "not run remotely{}; not running it here (--no-local)",
-                reason
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default()
+                "not run remotely{}; not running it here ({why})",
+                reason.unwrap_or_default()
             ));
             return EXIT_NOT_RUN;
         }
@@ -172,6 +189,7 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         local_fallback: false,
         tool: "run",
         green: GreenStore::enabled(),
+        at: at.clone(),
         short_lived: true,
         sessions: true,
     };
@@ -181,13 +199,15 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         Ended::Stopped(status) => return status,
     };
     if result.ran {
-        routing::ran_there(
-            &local_folder(root, args.cwd.as_deref()),
-            &args.command,
-            started.elapsed(),
-            result.cached,
-            result.built && result.passed() == Some(true),
-        );
+        if at.is_none() {
+            routing::ran_there(
+                &local_folder(root, args.cwd.as_deref()),
+                &args.command,
+                started.elapsed(),
+                result.cached,
+                result.built && result.passed() == Some(true),
+            );
+        }
         if let Some(report) = &result.diagnostic_report {
             eprintln!("{report}");
         }
@@ -373,11 +393,20 @@ pub enum ProofForm {
 /// `proof`: which checks passed on exactly the files of a commit. Ends with 0 when some did and
 /// none failed, with 1 when not, and with 2 when nobody can say. Local: no account and no
 /// network.
-pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
+///
+/// `run`: first, what passed here in the last day runs on exactly the commit, where that is not
+/// known yet.
+pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm, run: bool) -> i32 {
     const NOBODY_KNOWS: i32 = 2;
     let Some(store) = kept_states() else {
         return NOBODY_KNOWS;
     };
+    if run {
+        if let Err(error) = prove(&store, root, commit).await {
+            eprintln!("Nothing ran: {error}.");
+            return NOBODY_KNOWS;
+        }
+    }
     let proof = match store.proof(root, commit).await {
         Ok(proof) => proof,
         Err(error) => {
@@ -402,6 +431,140 @@ pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
         ),
     }
     i32::from(!proof.is_proven())
+}
+
+/// Run on exactly `commit` what passed in this checkout lately and is not known of it.
+async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<(), String> {
+    const HOURS: i64 = 24;
+    /// As many as `check_parallel` takes.
+    const MOST: usize = 8;
+    let commit = green::commit_of(root, commit.unwrap_or("HEAD")).await?;
+    let top = checkout_of(root).unwrap_or(root);
+    let is_known = |one: &green::Passing| {
+        store
+            .outcomes(&one.cwd, &one.command)
+            .contains_key(&commit.tree)
+    };
+    let mut wanted = store.passing(top, Some(HOURS));
+    let passed_any = !wanted.is_empty();
+    wanted.retain(|one| !is_known(one));
+    wanted.truncate(MOST);
+    if wanted.is_empty() {
+        return match passed_any {
+            true => Ok(()),
+            false => Err(format!(
+                "no check passed in this checkout in the last day, so nobody knows which ones to run. Say one: machinestream-mcp run --commit {} -- npm test",
+                commit.short()
+            )),
+        };
+    }
+    let engine = Engine::connect(&Settings::resolve(), top).await;
+    let engine =
+        engine.ok_or("this machine is not signed in. Sign in with: machinestream-mcp login")?;
+    let named: Vec<String> = wanted
+        .iter()
+        .map(|one| format!("`{}`", status::one_line(&one.command, 80)))
+        .collect();
+    say(&format!(
+        "running on exactly commit {}: {}",
+        commit.text(),
+        named.join(", ")
+    ));
+    let specs: Vec<CheckSpec> = wanted
+        .into_iter()
+        .map(|one| CheckSpec {
+            command: one.command,
+            cwd: Some(one.cwd).filter(|cwd| !cwd.is_empty()),
+        })
+        .collect();
+    let options = RunOptions {
+        timeout_seconds: None,
+        fresh: false,
+        local_fallback: false,
+        tool: "proof",
+        green: Some(store.clone()),
+        at: Some(commit),
+        short_lived: true,
+        sessions: true,
+    };
+    let runs = RunStore::default();
+    let (stopper, stop) = mcp_client::frames::stop_switch();
+    let asked = asked_to_stop();
+    let run = check::run_checks_with_stop(&engine, &runs, &specs, &options, None, stop);
+    tokio::pin!(run);
+    let results = tokio::select! {
+        results = &mut run => results,
+        _ = asked => {
+            stopper.stop();
+            let _ = tokio::time::timeout(STOP_WAIT, &mut run).await;
+            return Err("it was interrupted".into());
+        }
+    };
+    for result in results.iter().filter(|result| !result.ran) {
+        say(&format!(
+            "`{}`: {}",
+            status::one_line(&result.command, 80),
+            format::status_line(result)
+        ));
+    }
+    match results.iter().any(|result| result.ran) {
+        true => Ok(()),
+        false => Err("the service ran none of them".into()),
+    }
+}
+
+/// `bisect`: find the commit that broke a check. Ends with 0 when one was found, with 1 when no
+/// commit did, and with 2 when it could not be looked for.
+pub async fn bisect(root: &Path, ask: bisect::Ask, json: bool) -> i32 {
+    const NOT_LOOKED_FOR: i32 = 2;
+    let Some(engine) = Engine::connect(&Settings::resolve(), root).await else {
+        eprintln!("This machine is not signed in. Sign in with: machinestream-mcp login");
+        return NOT_LOOKED_FOR;
+    };
+    if !json {
+        println!(
+            "Looking for the commit that broke `{}`. Your checkout stays as it is.\n",
+            status::one_line(&ask.command, 120)
+        );
+    }
+    let hears = |looked: &bisect::Looked, left: Option<usize>| {
+        if !json {
+            let left = left.map(|left| format!("  [{left} left]"));
+            println!("  {}{}", looked.line(), left.unwrap_or_default());
+        }
+    };
+    let runs = RunStore::default();
+    let (stopper, stop) = mcp_client::frames::stop_switch();
+    let asked = asked_to_stop();
+    let green = GreenStore::enabled();
+    let search = bisect::find(&engine, &runs, green, true, &ask, &hears, stop);
+    tokio::pin!(search);
+    let found = tokio::select! {
+        found = &mut search => found,
+        status = asked => {
+            stopper.stop();
+            let _ = tokio::time::timeout(STOP_WAIT, &mut search).await;
+            say("interrupted. The same command goes on where it was");
+            return status;
+        }
+    };
+    let report = match found {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("It could not be looked for: {}.", engine.redact(&error));
+            return NOT_LOOKED_FOR;
+        }
+    };
+    if json {
+        let structured = report.structured();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&structured).unwrap_or_default()
+        );
+    } else {
+        println!("\n{}", report.text(Reader::Person, chrono::Utc::now()));
+    }
+    i32::from(!report.is_found())
 }
 
 /// `last-green`: the last state that passed, what changed since, and the way back to it.

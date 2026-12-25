@@ -450,9 +450,12 @@ impl Status {
                     .seconds
                     .map(|seconds| format!(" in {}", seconds_text(seconds)))
                     .unwrap_or_default();
+                let commit = run.commit.as_deref();
+                let of = commit.map(|id| format!(" on commit {}", id.get(..10).unwrap_or(id)));
                 lines.push(format!(
-                    "- {}: {}{timing}{}, {} (run {})",
+                    "- {}{}: {}{timing}{}, {} (run {})",
                     one_line(&run.command, 80),
+                    of.unwrap_or_default(),
                     run.result_word(),
                     if run.cached { ", from cache" } else { "" },
                     age_text(&run.started_at, now),
@@ -740,6 +743,7 @@ mod tests {
             exit_code: Some(101),
             seconds: Some(3.94),
             cached: false,
+            commit: None,
             reason: None,
             lines: 10,
             bytes: 100,

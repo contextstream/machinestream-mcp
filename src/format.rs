@@ -161,7 +161,9 @@ pub fn status_line(result: &CheckResult) -> String {
                 },
                 (_, false) => "ran remotely".to_string(),
             };
-            format!("{verdict}{timing}, {place}.")
+            let commit = result.commit.as_ref();
+            let of = commit.map(|commit| format!(", on exactly commit {}", commit.text()));
+            format!("{verdict}{timing}, {place}{}.", of.unwrap_or_default())
         }
     }
 }
@@ -301,9 +303,10 @@ pub fn structured_check(result: &CheckResult, truncated: bool) -> Value {
         "truncated": truncated,
         "failures": result.failures,
         "tree": result.tree,
+        "commit": result.commit.as_ref().map(|commit| &commit.id),
         "reason": result.reason,
         "reason_code": result.reason_code,
-        "run_locally": (!result.ran).then(|| result.command.clone()),
+        "run_locally": (!result.ran && result.commit.is_none()).then(|| result.command.clone()),
         "withheld": result.withheld,
         "last_passed": result.last_passed,
         "billing": result.billing,
@@ -330,9 +333,10 @@ pub fn check_output_schema() -> Value {
             "truncated": {"type": "boolean", "description": "The text result shows only part of the output."},
             "failures": {"type": "array", "items": {"type": "object"}, "description": "Failures the service extracted (file, line, col, code, message), when it has them."},
             "tree": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The git tree id of the snapshot the command was sent with."},
+            "commit": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The commit it was asked for on. Null: the files of the checkout as they were."},
             "reason": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Why it was not run remotely."},
             "reason_code": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-            "run_locally": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The command to run on this machine when ran is false."},
+            "run_locally": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The command to run on this machine when ran is false. Null for a check of a commit: this machine holds other files."},
             "withheld": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "reason": {"type": "string"}}}, "description": "Paths left on this machine and not sent."},
             "last_passed": {"anyOf": [{"type": "object", "properties": {
                 "state": {"type": "string", "description": "The id of the kept state it passed on."},
@@ -606,6 +610,7 @@ mod tests {
             failures: Vec::new(),
             diagnostic_report: None,
             withheld: Vec::new(),
+            commit: None,
             last_passed: None,
             billing: billing::estimate(
                 Usage::Remote { seconds: 4.21 },

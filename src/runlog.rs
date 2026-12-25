@@ -44,6 +44,9 @@ pub struct RunRecord {
     pub cached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The commit it was asked for on, when that was not the checkout as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     #[serde(default)]
     pub lines: u64,
     #[serde(default)]
@@ -391,6 +394,7 @@ mod tests {
             exit_code: Some(0),
             seconds: Some(1.5),
             cached: false,
+            commit: None,
             reason: None,
             lines: 1,
             bytes: 6,

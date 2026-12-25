@@ -76,6 +76,8 @@ pub struct FakeState {
     /// Sessions that were opened, and calls that came on them.
     pub sessions_opened: AtomicU64,
     pub session_calls: AtomicU64,
+    /// Trees on which `fixture gate` fails, whatever is sent on top of them.
+    pub broken_trees: Mutex<HashSet<String>>,
     seen: Mutex<HashSet<(String, String)>>,
     tokens: Mutex<HashMap<String, String>>,
     counter: AtomicU64,
@@ -698,7 +700,8 @@ where
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|row| row[2].as_str().is_some_and(|path| path.contains("broken")));
+                .any(|row| row[2].as_str().is_some_and(|path| path.contains("broken")))
+                || state.broken_trees.lock().unwrap().contains(&tree);
             let said: &[u8] = if broken { b"broken\n" } else { b"fine\n" };
             send_frame(&mut sink, b'O', said).await;
             let cache = if repeat { "hit" } else { "miss" };
@@ -761,6 +764,7 @@ impl Fake {
             grants: Mutex::default(),
             sessions_opened: AtomicU64::new(0),
             session_calls: AtomicU64::new(0),
+            broken_trees: Mutex::default(),
             seen: Mutex::default(),
             tokens: Mutex::default(),
             counter: AtomicU64::new(1),

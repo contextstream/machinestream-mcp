@@ -185,6 +185,7 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
         local_fallback: false,
         tool: "check",
         green: GreenStore::enabled(),
+        at: None,
         short_lived: true,
         sessions: true,
     };

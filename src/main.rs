@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use machinestream_mcp::bisect;
 use machinestream_mcp::cli;
 use machinestream_mcp::config::{self, Settings};
 use machinestream_mcp::engine::Engine;
@@ -78,6 +79,11 @@ enum Command {
         /// Stop the command after this many seconds.
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: Option<u64>,
+        /// Run on exactly the files of this commit, and leave the checkout as it is.
+        ///
+        /// An id, a branch or a tag. Such a command never runs here.
+        #[arg(long, value_name = "COMMIT")]
+        commit: Option<String>,
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
         fresh: bool,
@@ -157,6 +163,40 @@ enum Command {
         /// Print the structured form.
         #[arg(long)]
         json: bool,
+        /// First run on exactly the commit what passed here in the last day, where that is not
+        /// known. The checkout is not touched.
+        #[arg(long)]
+        run: bool,
+    },
+    /// Find the commit that broke a check, without touching the checkout.
+    ///
+    /// The command runs remotely on one commit after another, each with exactly its files. Ends
+    /// with 0 when the commit was found, with 1 when no commit broke it, and with 2 when it could
+    /// not be looked for.
+    Bisect {
+        /// A commit it passed on. Without one, it is looked for.
+        #[arg(long, value_name = "COMMIT")]
+        good: Option<String>,
+        /// A commit it fails on, when that is not the one that is checked out.
+        #[arg(long, value_name = "COMMIT")]
+        bad: Option<String>,
+        /// A folder inside the repository to run in.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        /// Stop the command after this many seconds on each commit. That counts as a failure.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: Option<u64>,
+        /// Print the structured form.
+        #[arg(long)]
+        json: bool,
+        /// The command that fails.
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
     },
     /// Check git, credentials, the service and the catalog.
     Doctor {
@@ -387,6 +427,7 @@ fn main() -> anyhow::Result<()> {
             Some(Command::Status { json }) => cli::status(&root, json).await,
             Some(Command::Run {
                 cwd,
+                commit,
                 timeout_seconds,
                 fresh,
                 no_local,
@@ -397,6 +438,7 @@ fn main() -> anyhow::Result<()> {
                     cli::RunArgs {
                         command: join_command(&command),
                         cwd,
+                        commit,
                         timeout_seconds,
                         fresh,
                         no_local,
@@ -469,17 +511,35 @@ fn main() -> anyhow::Result<()> {
                 };
                 cli::last_green(&root, action, json).await
             }
+            Some(Command::Bisect {
+                good,
+                bad,
+                cwd,
+                timeout_seconds,
+                json,
+                command,
+            }) => {
+                let ask = bisect::Ask {
+                    command: join_command(&command),
+                    cwd,
+                    good,
+                    bad,
+                    timeout_seconds,
+                };
+                cli::bisect(&root, ask, json).await
+            }
             Some(Command::Proof {
                 commit,
                 markdown,
                 json,
+                run,
             }) => {
                 let form = match (markdown, json) {
                     (true, _) => cli::ProofForm::Markdown,
                     (_, true) => cli::ProofForm::Json,
                     _ => cli::ProofForm::Text,
                 };
-                cli::proof(&root, commit.as_deref(), form).await
+                cli::proof(&root, commit.as_deref(), form, run).await
             }
             Some(Command::Doctor { explain_upload }) => cli::doctor(&root, explain_upload).await,
             Some(Command::Install {

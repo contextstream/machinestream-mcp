@@ -30,7 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
 use crate::engine::Engine;
-use crate::green::{Beside, GreenStore, Head, LastPassed, Ran};
+use crate::green::{Beside, Commit, GreenStore, Head, LastPassed, Ran};
 use crate::own_programs;
 use crate::routing::purpose::{masked, secret_in};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
@@ -56,6 +56,9 @@ pub struct RunOptions {
     pub tool: &'static str,
     /// Where the files of a passing check are kept, to go back to. `None` keeps none.
     pub green: Option<GreenStore>,
+    /// Run on exactly the files of this commit, whatever the checkout holds. Nothing of it can
+    /// run on this machine then.
+    pub at: Option<Commit>,
     /// This process runs this and ends. It goes by the list of commands kept on this machine
     /// while that is fresh, and spares the service the question.
     pub short_lived: bool,
@@ -147,6 +150,8 @@ pub struct CheckResult {
     /// The engine's compact failure report, when the command failed and it has one.
     pub diagnostic_report: Option<String>,
     pub withheld: Vec<WithheldPath>,
+    /// The commit it was asked for on. `None`: the files of the checkout.
+    pub commit: Option<Commit>,
     /// For a command that failed: when it last passed here, and what is different since.
     pub last_passed: Option<LastPassed>,
     pub billing: Billing,
@@ -163,6 +168,12 @@ impl CheckResult {
 
     /// The instruction for a command that was not run.
     pub fn local_instruction(&self) -> String {
+        if let Some(commit) = &self.commit {
+            return format!(
+                "Nothing was run on commit {}. It is about that commit's files, so running it here is no answer.",
+                commit.short()
+            );
+        }
         if self.cwd.is_empty() {
             format!("Run this command locally: {}", self.command)
         } else {
@@ -558,7 +569,9 @@ pub(crate) async fn run_checks_with_stop(
             tree.as_deref(),
         );
         result.last_passed = last_passed[index].take();
-        if !result.ran && options.local_fallback && result.reason_code != Some("invalid_cwd") {
+        result.commit = options.at.clone();
+        let can_run_here = options.at.is_none() && result.reason_code != Some("invalid_cwd");
+        if !result.ran && options.local_fallback && can_run_here {
             run_locally(engine, store, &mut result, options, index, events.as_ref()).await;
         }
         record(
@@ -746,6 +759,14 @@ async fn remote_attempt(
             TurnedAway::new("no_snapshot", status::OTHER_IDS.to_string()),
         );
     }
+    if let Some(commit) = &options.at {
+        // The service asks for what it lacks of a tree, and every commit's are at hand here.
+        snapshot.base_tree = commit.tree.clone();
+        snapshot.target_tree = commit.tree.clone();
+        snapshot.overlay.clear();
+        snapshot.deletes.clear();
+        snapshot.withheld.clear();
+    }
     // The checkout as git sees it, which is what is kept when a check passes.
     let as_git_sees_it = (snapshot.target_tree.clone(), snapshot.overlay.len());
     let mut carried = Vec::with_capacity(issued.len());
@@ -846,6 +867,9 @@ async fn remote_attempt(
                 _ => None,
             })
             .unzip();
+        if let Some(commit) = &options.at {
+            return green.record_on(&snapshot.root, commit, &ran).await;
+        }
         let answers = green.record(&snapshot, &head, &ran).await;
         for (index, answer) in places.into_iter().zip(answers) {
             last_passed[index] = answer;
@@ -1047,6 +1071,7 @@ fn finish(
                 },
                 diagnostic_report,
                 withheld: withheld.to_vec(),
+                commit: None,
                 last_passed: None,
                 billing: billing::estimate(usage, price),
                 output,
@@ -1082,6 +1107,7 @@ fn finish(
                 failures: Vec::new(),
                 diagnostic_report: None,
                 withheld: withheld.to_vec(),
+                commit: None,
                 last_passed: None,
                 billing: billing::estimate(Usage::NotRun, price),
                 output,
@@ -1112,6 +1138,7 @@ fn record(
         seconds: result.seconds,
         cached: result.cached,
         reason: result.reason.clone(),
+        commit: result.commit.as_ref().map(|commit| commit.id.clone()),
         lines: result.output_lines,
         bytes: result.output_bytes,
     });
@@ -1305,6 +1332,7 @@ pub fn not_signed_in(spec: &CheckSpec) -> CheckResult {
         failures: Vec::new(),
         diagnostic_report: None,
         withheld: Vec::new(),
+        commit: None,
         last_passed: None,
         billing: Billing::free("not_run_remotely"),
         output: String::new(),
@@ -1342,6 +1370,7 @@ mod tests {
             local_fallback: false,
             tool: "check",
             green: None,
+            at: None,
             short_lived: false,
             sessions: false,
         }

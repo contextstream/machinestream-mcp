@@ -35,8 +35,7 @@ const FILES_NAMED: usize = 10;
 /// Commands named one a line, and characters of each.
 const LISTED: usize = 20;
 const COMMAND_CHARS: usize = 200;
-/// Characters of a commit's id that are shown. GitHub makes a link of as many.
-const SHORT_COMMIT: usize = 10;
+
 const SITE: &str = "https://machinestream.io";
 
 /// What the checks say of a commit.
@@ -192,7 +191,7 @@ impl GreenStore {
 fn results_on(all: &[Index], tree: &str) -> Vec<Found> {
     let mut seen: Vec<&Seen> = all
         .iter()
-        .flat_map(|index| &index.seen)
+        .flat_map(Index::results)
         .filter(|seen| seen.tree == tree)
         .collect();
     // An older version did not note what went along with a type check, and so with all that was
@@ -367,8 +366,7 @@ impl Found {
 
 impl Proof {
     fn id(&self) -> &str {
-        let id = &self.commit.id;
-        id.get(..SHORT_COMMIT).unwrap_or(id)
+        self.commit.short()
     }
 
     /// Whether the checks speak for the commit: some passed on its files, and none failed.
@@ -494,8 +492,7 @@ fn different_lines(all: &[Different]) -> Vec<String> {
 
 /// A proof as text.
 pub fn proof_text(proof: &Proof, took: Took<'_>, reader: Reader, now: DateTime<Utc>) -> String {
-    let subject = path_text(&one_line(&proof.commit.subject, 100));
-    let commit = format!("{} ({subject})", proof.id());
+    let commit = proof.commit.text();
     let mut lines = Vec::new();
     if proof.passed.is_empty() {
         lines.push(format!(

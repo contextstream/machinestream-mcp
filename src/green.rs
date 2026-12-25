@@ -35,7 +35,7 @@ mod swap;
 mod tests;
 
 pub use compare::{Change, Left, What};
-pub use git::Head;
+pub use git::{About, Commit, Head, Repo};
 pub use index::{without_tail, Ask, Beside, Choice, Failing, Seen, State};
 pub use proof::{proof_markdown, proof_schema, proof_structured, proof_text, Elsewhere, Proof};
 pub use say::{
@@ -44,7 +44,7 @@ pub use say::{
 };
 
 use compare::{differences, plan, Difference};
-use git::{Blob, Repo};
+use git::Blob;
 use index::{short, stamp, Index, Line};
 use shelf::{forget_old_checkouts, shelf_for, Files, Shelf, KEEP_BYTES};
 use swap::{Moves, Place, Swapped};
@@ -65,6 +65,13 @@ const COPY_LIMITS: Limits = Limits {
     total_bytes: 512 << 20,
     file_bytes: 256 << 20,
 };
+
+/// The commit that `name` stands for in the repository `folder` is in.
+pub async fn commit_of(folder: &Path, name: &str) -> Result<Commit, String> {
+    let repo = Repo::open(folder).await;
+    let repo = repo.map_err(|_| "this folder is not inside a git repository".to_string())?;
+    repo.commit(name).await
+}
 
 /// A finished check, for the record.
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +181,60 @@ impl GreenStore {
                 tracing::debug!(%error, "the state of a check was not kept");
                 ran.iter().map(|_| None).collect()
             })
+    }
+
+    /// Remember how checks came out on the files of `commit`, which somebody asked for whatever
+    /// the checkout at `root` holds. Nothing of it is kept but the results: the files are in the
+    /// repository.
+    pub async fn record_on(&self, root: &Path, commit: &Commit, ran: &[Ran<'_>]) {
+        let shelf = shelf_for(&self.dir, root);
+        let recording = async {
+            let _held = shelf.hold(LOCK_WAIT).await?;
+            let mut index = shelf.load();
+            let at = stamp(Utc::now());
+            for run in ran {
+                index.add_result_on_a_commit(Seen {
+                    tree: commit.tree.clone(),
+                    command: run.command.to_string(),
+                    cwd: run.cwd.to_string(),
+                    passed: run.exit == 0,
+                    exit: run.exit,
+                    at: at.clone(),
+                    run_id: run.run_id.to_string(),
+                    head: Head {
+                        branch: None,
+                        commit: Some(commit.id.clone()),
+                    },
+                    clean: true,
+                    beside: Some(run.beside.clone()),
+                });
+            }
+            shelf.save(&mut index)
+        };
+        let done: Result<(), String> = recording.await;
+        if let Err(error) = done {
+            tracing::debug!(%error, "the result on a commit was not kept");
+        }
+    }
+
+    /// How `command`, run in the folder `cwd`, last came out on the files of each tree, in every
+    /// checkout of this machine. One that had other files with it says nothing of the tree.
+    pub fn outcomes(&self, cwd: &str, command: &str) -> HashMap<String, Seen> {
+        let what = index::what_of(cwd, command);
+        let mut known: HashMap<String, Seen> = HashMap::new();
+        for index in shelf::indexes(&self.dir) {
+            let is_about_it = |seen: &&Seen| {
+                let had_nothing_else = seen.beside.as_ref().is_some_and(|it| it.files.is_empty());
+                seen.what() == what && had_nothing_else
+            };
+            for seen in index.results().filter(is_about_it) {
+                let is_newer = |old: &Seen| old.at < seen.at;
+                if known.get(&seen.tree).is_none_or(is_newer) {
+                    known.insert(seen.tree.clone(), seen.clone());
+                }
+            }
+        }
+        known
     }
 
     async fn try_record(
@@ -288,11 +349,14 @@ impl GreenStore {
         Ok(look)
     }
 
-    /// The commands whose last result in the checkout at `root` was a pass, the newest first.
-    pub fn passing(&self, root: &Path) -> Vec<Passing> {
+    /// The commands whose last result in the checkout at `root` was a pass, the newest first: of
+    /// all that are known, or of the last `hours`.
+    pub fn passing(&self, root: &Path, hours: Option<i64>) -> Vec<Passing> {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let index = shelf_for(&self.dir, &root).load();
-        let mut seen: Vec<&Seen> = index.seen.iter().collect();
+        let since = hours.map(|hours| stamp(Utc::now() - chrono::Duration::hours(hours)));
+        let is_late = |seen: &&Seen| since.as_ref().is_none_or(|since| seen.at >= *since);
+        let mut seen: Vec<&Seen> = index.seen.iter().filter(is_late).collect();
         seen.sort_by(|a, b| b.at.cmp(&a.at));
         let mut known = HashSet::new();
         seen.into_iter()
