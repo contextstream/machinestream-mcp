@@ -359,7 +359,7 @@ It checks one commit after another until the first one that fails is known. This
 It passes on dbbb8181cd (Offer gift wrap). Run again on both, it came out the same.
 ```
 
-- **Your checkout is not touched.** `git bisect` needs it for itself, and a clean one. This does not, so you and your agent go on working there.
+- **Your checkout is not touched.** `git bisect` checks out one commit after another in the folder it is started in. This checks out nothing, so you and your agent go on working there.
 - **A new test finds an old bug.** Write one that shows it, and look with that. No commit has its file yet, so it goes onto each of them as it is in your checkout. `with` takes other files along.
 - **It looks for this failure, not for any.** On an old commit the test may not exist yet, or the code it is about, or the suite was red for another reason. None of that counts, and the answer says so. When the check had begun to fail earlier in another way, it names that commit too.
 - **It makes sure.** The check runs once more on the commit it found and on the one before it. One that passes and fails on the same files blames nobody, and the answer says that instead.

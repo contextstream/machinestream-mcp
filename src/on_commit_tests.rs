@@ -233,7 +233,7 @@ fn what_a_command_names_is_found() {
         (
             "cd web && npx jest 'src/tax.test.ts' -t \"adds tax\"",
             "",
-            &["web/adds tax", "web/jest", "web/src/tax.test.ts"],
+            &["web", "web/adds tax", "web/jest", "web/src/tax.test.ts"],
         ),
         (
             "pytest tests/test_tax.py::TestTax::test_total ../lib",
@@ -360,6 +360,10 @@ async fn what_a_commit_lacks_for_a_command_is_named() {
     assert_eq!(
         lacking("HEAD", &[], "", "fixture --cache mine.local").await,
         none
+    );
+    assert_eq!(
+        lacking("HEAD~1", &[], "", "cd tests && fixture gate").await,
+        some("tests")
     );
     assert_eq!(
         lacking("HEAD", &[], "", "fixture --out=made/report.txt gate").await,

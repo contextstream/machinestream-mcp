@@ -450,6 +450,22 @@ impl Repo {
         })
     }
 
+    /// What a commit changed, as a patch: against its first parent, or nothing at all.
+    pub async fn changes_of(&self, commit: &Commit) -> Result<String, String> {
+        let before = commit.parents.first().map_or(EMPTY_TREE, String::as_str);
+        let asked = [
+            "diff-tree",
+            "-p",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            before,
+            &commit.id,
+        ];
+        Ok(self.listed(&asked).await?.join("\n"))
+    }
+
     /// The commits in the history of the one checked out, that one included.
     pub async fn history(&self) -> HashSet<String> {
         run(&self.root, &[], None, &["rev-list", HISTORY, "HEAD"])

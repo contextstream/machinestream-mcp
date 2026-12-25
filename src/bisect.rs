@@ -44,8 +44,9 @@ const FARTHEST: usize = 1024;
 const BEYOND: usize = 2;
 /// Commits on which it could not run, before the search ends.
 const MOST_UNKNOWN: usize = 8;
-/// Lines shown of how it fails on the commit that was found.
+/// Lines shown of how it fails on the commit that was found, and of what that one changed.
 const OUTPUT_LINES: usize = 20;
+const PATCH_LINES: usize = 100;
 /// Characters of how it fails on a commit, or of what is not there.
 const WHY_CHARS: usize = 200;
 /// Commits named that may be the first as well.
@@ -177,6 +178,8 @@ pub struct Report {
     pub end: End,
     /// What the run on the commit that matters said of its failure, and how many lines it has.
     pub output: Option<(String, usize)>,
+    /// What the commit that was found changed, and how many lines of patch that is.
+    pub patch: Option<(String, usize)>,
     /// Files that the command names and that are not in the checkout as they are in the commit.
     pub changed: Vec<String>,
     /// New tests of the checkout that did not go along.
@@ -582,7 +585,10 @@ impl There<'_> {
             (Some(_), Some(_)) => (Verdict::Fails, None),
             (Some(why), None) if matches!(exit, 126 | 127) => (Verdict::Unknown, Some(why)),
             (Some(why), None) => (Verdict::Nothing, Some(why)),
-            (None, Some(_)) => (Verdict::FailsOtherwise, here.signs.first),
+            (None, Some(_)) => {
+                let how = here.signs.first.unwrap_or(format!("exit {exit}"));
+                (Verdict::FailsOtherwise, Some(how))
+            }
             (None, None) if here.signs.is_another(&looked_for.signs) => {
                 (Verdict::FailsOtherwise, here.signs.first)
             }
@@ -760,6 +766,7 @@ pub async fn find(
         again: search.again,
         end,
         output: None,
+        patch: None,
         changed: Vec::new(),
         new_tests,
         nothing: search.judge.looked_for.and_then(|failure| failure.nothing),
@@ -772,6 +779,13 @@ pub async fn find(
             let part = failing_part(&text, OUTPUT_LINES);
             (part.text, text.lines().count())
         });
+    }
+    if let End::Broke { first, .. } = &report.end {
+        let patch = repo.changes_of(first).await.unwrap_or_default();
+        let lines = patch.lines().count();
+        let shown = patch.lines().take(PATCH_LINES).map(format::cut_line);
+        let shown: Vec<String> = shown.collect();
+        report.patch = (lines > 0).then(|| (shown.join("\n"), lines));
     }
     if let End::Passes(commit) = &report.end {
         let named: Vec<String> = there.into_iter().collect();
@@ -844,10 +858,13 @@ impl Report {
     fn next_step(&self, reader: Reader) -> String {
         match &self.end {
             End::Broke { first, .. } => match reader {
-                Reader::Agent => format!(
-                    "Read what it changed with `git show {}`, fix it in the files as they are now, and run the check again.",
-                    first.short()
-                ),
+                Reader::Agent => {
+                    let read = match &self.patch {
+                        Some((shown, lines)) if shown.lines().count() == *lines => String::new(),
+                        _ => format!("Read all that it changed with `git show {}`. ", first.short()),
+                    };
+                    format!("{read}Fix it in the files as they are now, and run the check again.")
+                }
                 Reader::Person => format!("git show {}", first.short()),
             },
             End::Passes(_) if !self.changed.is_empty() => {
@@ -956,6 +973,15 @@ impl Report {
                     ));
                 }
                 lines.extend(self.how_it_ends(first));
+                if let Some((patch, all)) = self.patch.as_ref().filter(|_| reader == Reader::Agent) {
+                    let shown = patch.lines().count();
+                    let of = match *all > shown {
+                        true => format!(" ({shown} of {})", format::lines_text(*all)),
+                        false => String::new(),
+                    };
+                    lines.push(format!("What it changed{of}:"));
+                    lines.push(format!("{patch}\n"));
+                }
             }
             End::Passes(commit) => lines.push(format!(
                 "{what} passes on {}, so no commit broke it.",
@@ -1092,6 +1118,8 @@ impl Report {
             let result = looked.and_then(|one| one.result.as_deref());
             json!({"commit": commit.id, "subject": commit.subject, "author": about.author,
                 "at": about.at, "files": about.files, "files_count": about.files_count,
+                "patch": self.patch.as_ref().map(|(patch, _)| patch),
+                "patch_lines": self.patch.as_ref().map(|(_, lines)| lines),
                 "run_id": looked.and_then(|one| one.run_id.as_deref()),
                 "failures": result.map(|result| &result.failures)})
         });
@@ -1149,6 +1177,8 @@ pub fn schema() -> Value {
                 "author": {"type": "string"}, "at": {"type": "string"},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Files it changed, the first ones."},
                 "files_count": {"type": "integer"},
+                "patch": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "What it changed: the first lines of the patch."},
+                "patch_lines": {"anyOf": [{"type": "integer"}, {"type": "null"}], "description": "Lines of the whole patch."},
                 "run_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Pass to run_output to read how it fails there."},
                 "failures": {"anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}]}}}), "The commit that broke it."),
             "last_passing": or_null(commit.clone(), "The commit before it, or the nearest one that was looked at."),
