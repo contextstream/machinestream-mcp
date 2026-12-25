@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use crate::check::{self, CheckResult, CheckSpec, RunOptions};
 use crate::engine::Engine;
 use crate::format::{self, age_text, seconds_text};
-use crate::green::{About, Commit, GreenStore, Reader, Repo, Seen};
+use crate::green::{About, Blob, Commit, GreenStore, Reader, Repo, Seen};
 use crate::how_it_fails::{failing_part, Signs};
 use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At};
@@ -107,6 +107,8 @@ pub struct Looked {
     /// fails, what is not there, or why it could not run.
     pub why: Option<String>,
     pub run_id: Option<String>,
+    /// The exit status of that run.
+    pub exit: Option<i32>,
     /// `None`: nothing had to run.
     pub result: Option<Box<CheckResult>>,
 }
@@ -195,6 +197,20 @@ pub struct Known {
     pub verdict: Verdict,
     pub why: Option<String>,
     pub run_id: String,
+    pub exit: i32,
+}
+
+impl Known {
+    fn of(self, commit: &Commit) -> Looked {
+        Looked {
+            commit: commit.clone(),
+            verdict: self.verdict,
+            why: self.why,
+            run_id: Some(self.run_id),
+            exit: Some(self.exit),
+            result: None,
+        }
+    }
 }
 
 /// Who says how the check comes out on a commit.
@@ -254,13 +270,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             return Ok(before.verdict);
         }
         let looked = match self.judge.known(&commit.tree) {
-            Some(known) => Looked {
-                commit: commit.clone(),
-                verdict: known.verdict,
-                why: known.why,
-                run_id: Some(known.run_id),
-                result: None,
-            },
+            Some(known) => known.of(commit),
             None => self.judge.judge(commit).await?,
         };
         (self.hears)(&looked, left);
@@ -527,7 +537,10 @@ struct There<'a> {
     /// The folder it runs in, from the repository's top.
     folder: String,
     with: Vec<String>,
+    /// The files that are, as they are now.
+    going: Vec<(String, Blob)>,
     timeout_seconds: Option<u64>,
+    /// How it came out on the files of a tree.
     known: HashMap<String, Seen>,
     /// The service has run it, so it is one that can be run.
     has_run: bool,
@@ -549,6 +562,17 @@ impl There<'_> {
             commit: commit.clone(),
             with: self.with.clone(),
         }
+    }
+
+    fn known_of(&self, tree: &str) -> Option<Known> {
+        let seen = self.known.get(tree)?;
+        let (verdict, why) = self.reads(seen.exit, &seen.run_id)?;
+        Some(Known {
+            verdict,
+            why,
+            run_id: seen.run_id.clone(),
+            exit: seen.exit,
+        })
     }
 
     async fn run_on(&self, commit: &Commit, fresh: bool) -> CheckResult {
@@ -623,6 +647,7 @@ impl There<'_> {
             verdict,
             why,
             run_id: Some(result.run_id.clone()),
+            exit: result.exit_code,
             result: Some(Box::new(result)),
         }
     }
@@ -630,13 +655,8 @@ impl There<'_> {
 
 impl Judge for There<'_> {
     fn known(&self, tree: &str) -> Option<Known> {
-        let seen = self.known.get(tree)?;
-        let (verdict, why) = self.reads(seen.exit, &seen.run_id)?;
-        Some(Known {
-            verdict,
-            why,
-            run_id: seen.run_id.clone(),
-        })
+        // With more files on it than the commit has, that is another tree.
+        self.with.is_empty().then(|| self.known_of(tree))?
     }
 
     async fn judge(&mut self, commit: &Commit) -> Result<Looked, String> {
@@ -659,8 +679,16 @@ impl Judge for There<'_> {
                 verdict: Verdict::Nothing,
                 why: Some(format!("it has no {}", one_line(&path, 200))),
                 run_id: None,
+                exit: None,
                 result: None,
             });
+        }
+        if !self.going.is_empty() && !self.known.is_empty() {
+            let tree = on_commit::tree_of(self.repo, commit, &self.going).await;
+            if let Some(known) = tree.ok().and_then(|tree| self.known_of(&tree)) {
+                self.has_run = true;
+                return Ok(known.of(commit));
+            }
         }
         let result = self.run_on(commit, false).await;
         if self.stop.is_set() {
@@ -685,11 +713,7 @@ impl Judge for There<'_> {
     }
 
     fn begins_with(&mut self, looked: &Looked) {
-        let exit = match &looked.result {
-            Some(result) => result.exit_code,
-            None => self.known.get(&looked.commit.tree).map(|seen| seen.exit),
-        };
-        let run = exit.zip(looked.run_id.as_deref());
+        let run = looked.exit.zip(looked.run_id.as_deref());
         // Without its output any failure is this one.
         self.looked_for = run.and_then(|(exit, run_id)| self.failure(exit, run_id));
     }
@@ -736,8 +760,12 @@ pub async fn find(
     with.sort();
     with.dedup();
     new_tests.retain(|path| !with.iter().any(|one| on_commit::is_below(path, one)));
-    let known = green.as_ref().filter(|_| with.is_empty());
+    let known = green.as_ref();
     let known = known.map(|green| green.outcomes(&cwd, &ask.command));
+    let going = match with.is_empty() {
+        true => Vec::new(),
+        false => on_commit::here(&repo, &with).await?,
+    };
     let judge = There {
         engine,
         store,
@@ -750,6 +778,7 @@ pub async fn find(
         },
         folder: cwd.clone(),
         with: with.clone(),
+        going,
         timeout_seconds: ask.timeout_seconds,
         known: known.unwrap_or_default(),
         has_run: false,
@@ -793,7 +822,7 @@ pub async fn find(
         let paths: Vec<String> = before.iter().map(|(path, _)| path.clone()).collect();
         let now = repo.ids_on_disk(&paths).await;
         let is_other = |(path, blob): &(String, _)| {
-            let blob: &crate::green::Blob = blob;
+            let blob: &Blob = blob;
             now.get(path).is_some_and(|id| *id != blob.oid)
         };
         let changed = before.into_iter().filter(is_other).map(|(path, _)| path);

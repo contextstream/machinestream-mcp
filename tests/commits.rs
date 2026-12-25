@@ -540,6 +540,19 @@ async fn a_new_test_goes_onto_each_commit_of_a_search() {
             .all(|hello| hello["overlay"][0][2] == "src/new.rs"),
         "{hellos:?}"
     );
+    // It is remembered with the test on it, and forgotten when the test is another one.
+    let again = cli(&sandbox, &fake, &args).await;
+    let again: Value = serde_json::from_str(&again.out).unwrap();
+    assert_eq!(again["first_failing"]["commit"], commits[3], "{again}");
+    assert_eq!(
+        (&again["runs"], fake.hellos().len()),
+        (&json!(0), hellos.len())
+    );
+    write(&sandbox, "src/new.rs", "another test\n");
+    let other = cli(&sandbox, &fake, &args).await;
+    let other: Value = serde_json::from_str(&other.out).unwrap();
+    assert_eq!(other["runs"], found["runs"], "{other}");
+    write(&sandbox, "src/new.rs", "a new test\n");
     assert_eq!(checkout(&sandbox), before);
 
     // One that is committed and was changed since goes along only when somebody says so.

@@ -87,6 +87,7 @@ impl<F: Fn(&str) -> Verdict + Send> Rule<F> {
             why: (!matches!(verdict, Verdict::Passes | Verdict::Fails))
                 .then(|| "it has none".into()),
             run_id: Some(format!("run-{}", self.asked)),
+            exit: None,
             result: Some(Box::new(check::not_signed_in(&spec))),
         }
     }
@@ -242,6 +243,7 @@ async fn what_is_known_already_is_not_asked_again() {
         verdict,
         why: None,
         run_id: "before".to_string(),
+        exit: 1,
     };
     judge.known.insert(tree(63), known(Verdict::Fails));
     judge.known.insert(tree(48), known(Verdict::Passes));
@@ -554,6 +556,7 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
         verdict,
         why: None,
         run_id: Some("20260101-000000-abcd".to_string()),
+        exit: None,
         result: None,
     };
     let now = Utc::now();

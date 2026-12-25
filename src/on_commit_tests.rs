@@ -100,6 +100,13 @@ async fn files_of_the_checkout_go_onto_it() {
             project.tree_with(name, files),
             "{name} {with:?}"
         );
+        // Known beforehand, without a snapshot.
+        let repo = Repo::open(&project.root).await.unwrap();
+        let with: Vec<String> = with.iter().map(|path| path.replace("./", "")).collect();
+        let files = here(&repo, &with).await.unwrap();
+        let commit = repo.commit(name).await.unwrap();
+        let tree = tree_of(&repo, &commit, &files).await.unwrap();
+        assert_eq!(tree, snapshot.target_tree, "{name} {with:?}");
     }
     let snapshot = project.placed("HEAD", &["src/new.rs"]).await.unwrap();
     assert_eq!(snapshot.target_tree, project.id("HEAD^{tree}"));

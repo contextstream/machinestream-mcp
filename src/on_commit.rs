@@ -142,6 +142,62 @@ pub async fn place(snapshot: &mut CheckoutSnapshot, at: &At) -> Result<(), Strin
     Ok(())
 }
 
+/// The files of the checkout that `with` names, as they are now. A second way to the same files
+/// as [`place`], for whoever wants to know their ids before anything is sent.
+pub async fn here(repo: &Repo, with: &[String]) -> Result<Vec<(String, Blob)>, String> {
+    let head = repo.commit("HEAD").await?;
+    let committed = repo.files_below(&head.tree, with).await?;
+    let mut modes: Vec<(String, String)> = committed
+        .into_iter()
+        .map(|(path, blob)| (path, blob.mode))
+        .collect();
+    let new = repo.new_files().await;
+    let is_named = |file: &String| with.iter().any(|path| is_below(file, path));
+    modes.extend(
+        new.into_iter()
+            .filter(is_named)
+            .map(|file| (file, String::new())),
+    );
+    let paths: Vec<String> = modes.iter().map(|(path, _)| path.clone()).collect();
+    let mut ids = repo.ids_on_disk(&paths).await;
+    let file = |(path, before): (String, String)| {
+        let oid = ids.remove(&path)?;
+        let mode = mode_of(&repo.root.join(&path)).unwrap_or(before);
+        Some((path, Blob { mode, oid }))
+    };
+    Ok(modes.into_iter().filter_map(file).collect())
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mode = match meta.permissions().mode() & 0o111 {
+        _ if meta.file_type().is_symlink() => "120000",
+        0 => "100644",
+        _ => "100755",
+    };
+    Some(mode.to_string())
+}
+
+#[cfg(not(unix))]
+fn mode_of(_path: &Path) -> Option<String> {
+    Some("100644".to_string())
+}
+
+/// The tree of `commit` with `files` on it.
+pub async fn tree_of(
+    repo: &Repo,
+    commit: &Commit,
+    files: &[(String, Blob)],
+) -> Result<String, String> {
+    let paths: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
+    let there = repo.files_at(&commit.tree, &paths).await?;
+    let mut other = files.to_vec();
+    other.retain(|(path, blob)| there.get(path) != Some(blob));
+    repo.tree_with(&commit.tree, &other).await
+}
+
 /// The folders a path is in, from the top.
 fn above(path: &str) -> impl Iterator<Item = String> + '_ {
     path.match_indices('/')
