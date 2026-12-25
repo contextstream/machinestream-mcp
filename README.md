@@ -326,20 +326,21 @@ A test fails, and nobody knows since when. Which commit broke it?
 It checks one commit after another until the first one that fails is known. This is a real run, with a file in the checkout that was not committed:
 
 ```text
-  fails   d35f4a5fee (Ask about the newsletter), 0.7 s
-  fails   31d1c50943 (Collect points), 0.5 s
-  fails   2ec05a547c (Check the address), 0.5 s
-  fails   858f903363 (Show the ratings), 0.5 s
-  fails   6737a0a5e2 (Number the invoices), 0.5 s
-  passes  fae9d3fc12 (Add taxes), 0.4 s
-  passes  d424531017 (Say what is in stock), 0.4 s  [7 left]
-  passes  dbbb8181cd (Offer gift wrap), 0.4 s  [3 left]
-  fails   1de27cd0ce (Keep the deposit out of the total), 0.4 s  [1 left]
+  fails   52b978c1e4 (Ask about the newsletter), 0.7 s
+  fails   d6cc66473f (Collect points), 0.4 s
+  fails   ca32267537 (Check the address), 0.4 s
+  fails   796dc9645c (Show the ratings), 0.4 s
+  fails   afb5abf6a5 (Number the invoices), 0.4 s
+  passes  e5be5ac4b0 (Add taxes), 0.3 s
+  passes  07197ae4a6 (Say what is in stock), 0.3 s  [7 left]
+  passes  9e5fec792e (Offer gift wrap), 0.3 s  [3 left]
+  fails   364b78d55e (Keep the deposit out of the total), 0.4 s  [1 left]
+  Once more on both sides of it, to make sure.
 
-1de27cd0ce (Keep the deposit out of the total) is the first commit on which it fails.
+364b78d55e (Keep the deposit out of the total) is the first commit on which it fails.
   Jane Doe, 20 d ago
   src/cart.rs
-It passes on dbbb8181cd (Offer gift wrap). Run again on both, it came out the same.
+It passes on 9e5fec792e (Offer gift wrap). Run again on both, it came out the same.
 ```
 
 - **Your checkout is not touched.** `git bisect` checks out one commit after another in the folder it is started in. This checks out nothing, so you and your agent go on working there.
