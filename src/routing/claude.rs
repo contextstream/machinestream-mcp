@@ -19,9 +19,6 @@ use super::{Changed, Machine, Memory, Session, Stays, Switch, PROGRAM};
 use crate::config::Settings;
 use crate::ready;
 
-/// Where Claude Code keeps its user-wide files, when that is not `~/.claude`.
-const ENV_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
-
 /// The words after the program that make it answer a hook call.
 const HOOK: &str = "hook claude-code";
 
@@ -34,7 +31,7 @@ const HOOKS: [(&str, bool, u32); 3] = [
 
 /// `~/.claude`, or the folder Claude Code was told to use instead.
 pub fn config_dir(home: &Path) -> PathBuf {
-    std::env::var_os(ENV_CONFIG_DIR)
+    std::env::var_os(crate::install::ENV_CLAUDE_FOLDER)
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| home.join(".claude"), PathBuf::from)
 }

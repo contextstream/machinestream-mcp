@@ -3,6 +3,7 @@
 ## 0.5.0
 
 - **`proof` says which checks passed on exactly the files of a commit,** as a tool for your agent and as `machinestream-mcp proof`, with a few lines of Markdown for the pull request. A check that passed before you committed counts, when the commit holds everything it saw. When it does not, the answer names what is different, such as a new file that was never added. It runs nothing and is free.
+- Setup connects Claude Code and Codex where they keep their files, also when `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names another folder. Before, it wrote to the usual place, which they do not read then.
 
 ## 0.4.0
 

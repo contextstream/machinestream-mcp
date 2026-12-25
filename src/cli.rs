@@ -892,8 +892,6 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
 
 /// `install <client>`: write, or print, the client's MCP configuration.
 pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool) -> i32 {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
     let base = match (npx, std::env::current_exe()) {
         (false, Ok(binary)) if std::env::var_os(config::ENV_LAUNCHER).is_none() => {
             Launch::binary(&binary)
@@ -901,7 +899,7 @@ pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool
         _ => Launch::npx(),
     };
     let launch = install::launch_for(client, base, root);
-    let target = install::target(client, root, &home, &config_dir, global);
+    let target = install::target(client, root, &install::Folders::here(), global);
     if print {
         println!("# {}: add to {}", client.label(), target.path.display());
         println!("{}", install::snippet(&target, &launch));

@@ -688,6 +688,36 @@ async fn setup_offers_to_run_a_check_of_the_project() {
     assert!(!ran.stdout.contains("Once more"), "{}", ran.stdout);
 }
 
+/// Claude Code and Codex can be told to keep their files elsewhere, and read them only there.
+#[tokio::test]
+async fn setup_connects_a_client_where_it_keeps_its_files() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let elsewhere = sandbox.home.join("elsewhere");
+    let mut command = sandbox.command(&fake, Some(KEY));
+    command
+        .env("CLAUDE_CONFIG_DIR", elsewhere.join("claude"))
+        .env("CODEX_HOME", elsewhere.join("codex"))
+        .args(["setup", "--client", "claude-code,codex", "--skip-login"]);
+    let output = command.stdin(Stdio::null()).output().await.unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    for wanted in [
+        "[ok] Claude Code: connected (~/elsewhere/claude/.claude.json)",
+        "[ok] Codex: connected (~/elsewhere/codex/config.toml)",
+    ] {
+        assert!(said.contains(wanted), "{said}");
+    }
+    let program = env!("CARGO_BIN_EXE_machinestream-mcp");
+    assert_eq!(
+        entry_command(&elsewhere.join("claude/.claude.json")),
+        program
+    );
+    let codex = std::fs::read_to_string(elsewhere.join("codex/config.toml")).unwrap();
+    assert!(codex.contains("[mcp_servers.machinestream]"), "{codex}");
+    assert!(!sandbox.home.join(".claude.json").exists());
+    assert!(!sandbox.home.join(".codex").exists());
+}
+
 fn entry_command(path: &std::path::Path) -> Value {
     let config: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     config["mcpServers"]["machinestream"]["command"].clone()

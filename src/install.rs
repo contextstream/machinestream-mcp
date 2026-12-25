@@ -13,6 +13,11 @@ use serde_json::{json, Map, Value};
 /// The name this server is registered under in a client.
 pub const ENTRY_NAME: &str = "machinestream";
 
+/// The folder Claude Code was told to use, when that is not the home folder and `~/.claude`.
+pub const ENV_CLAUDE_FOLDER: &str = "CLAUDE_CONFIG_DIR";
+/// The folder Codex was told to use, when that is not `~/.codex`.
+pub const ENV_CODEX_FOLDER: &str = "CODEX_HOME";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Client {
     ClaudeCode,
@@ -84,6 +89,47 @@ pub enum Shape {
     CodexToml,
 }
 
+/// The folders on this machine that clients keep their files in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folders {
+    pub home: PathBuf,
+    /// Where programs keep their settings, such as `~/.config`.
+    pub config: PathBuf,
+    /// Where Claude Code has its `.claude.json`.
+    pub claude: PathBuf,
+    /// Codex's own.
+    pub codex: PathBuf,
+}
+
+impl Folders {
+    /// Where they are unless a person says otherwise.
+    pub fn usual(home: &Path, config: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+            config: config.to_path_buf(),
+            claude: home.to_path_buf(),
+            codex: home.join(".codex"),
+        }
+    }
+
+    /// Where they are here. Claude Code and Codex can be told to use another folder.
+    pub fn here() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let config = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+        let told = |variable: &str| {
+            std::env::var_os(variable)
+                .filter(|folder| !folder.is_empty())
+                .map(PathBuf::from)
+        };
+        let usual = Self::usual(&home, &config);
+        Self {
+            claude: told(ENV_CLAUDE_FOLDER).unwrap_or(usual.claude),
+            codex: told(ENV_CODEX_FOLDER).unwrap_or(usual.codex),
+            ..usual
+        }
+    }
+}
+
 /// Where a client's configuration goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -122,18 +168,17 @@ impl Launch {
     }
 }
 
-/// The file `client` reads, for a project at `project` and a home folder at `home`.
-/// `global` asks for the user-wide file where the client also has a project one.
-pub fn target(
-    client: Client,
-    project: &Path,
-    home: &Path,
-    config_dir: &Path,
-    global: bool,
-) -> Target {
+/// The file `client` reads, for a project at `project`. `global` asks for the user-wide file
+/// where the client also has a project one.
+pub fn target(client: Client, project: &Path, folders: &Folders, global: bool) -> Target {
+    let Folders { home, config, .. } = folders;
     let (path, shape, project_scoped) = match (client, global) {
         (Client::ClaudeCode, false) => (project.join(".mcp.json"), Shape::McpServers, true),
-        (Client::ClaudeCode, true) => (home.join(".claude.json"), Shape::McpServers, false),
+        (Client::ClaudeCode, true) => (
+            folders.claude.join(".claude.json"),
+            Shape::McpServers,
+            false,
+        ),
         (Client::Cursor, false) => (
             project.join(".cursor").join("mcp.json"),
             Shape::McpServers,
@@ -150,7 +195,7 @@ pub fn target(
             true,
         ),
         (Client::Vscode, true) => (
-            config_dir.join("Code").join("User").join("mcp.json"),
+            config.join("Code").join("User").join("mcp.json"),
             Shape::VscodeServers,
             false,
         ),
@@ -164,11 +209,7 @@ pub fn target(
             Shape::McpServers,
             false,
         ),
-        (Client::Codex, _) => (
-            home.join(".codex").join("config.toml"),
-            Shape::CodexToml,
-            false,
-        ),
+        (Client::Codex, _) => (folders.codex.join("config.toml"), Shape::CodexToml, false),
         (Client::Windsurf, _) => (
             home.join(".codeium")
                 .join("windsurf")
@@ -177,7 +218,7 @@ pub fn target(
             false,
         ),
         (Client::ClaudeDesktop, _) => (
-            config_dir.join("Claude").join("claude_desktop_config.json"),
+            config.join("Claude").join("claude_desktop_config.json"),
             Shape::McpServers,
             false,
         ),
@@ -192,24 +233,22 @@ pub fn target(
 
 /// Whether `client` looks installed on this machine: its own folder or file is there, or
 /// its command is on the PATH (`on_path`).
-pub fn detected(
-    client: Client,
-    home: &Path,
-    config_dir: &Path,
-    on_path: &dyn Fn(&str) -> bool,
-) -> bool {
+pub fn detected(client: Client, folders: &Folders, on_path: &dyn Fn(&str) -> bool) -> bool {
+    let Folders { home, config, .. } = folders;
     match client {
         Client::ClaudeCode => {
-            home.join(".claude.json").exists() || home.join(".claude").is_dir() || on_path("claude")
+            folders.claude.join(".claude.json").exists()
+                || home.join(".claude").is_dir()
+                || on_path("claude")
         }
         Client::Cursor => home.join(".cursor").is_dir() || on_path("cursor"),
-        Client::Codex => home.join(".codex").is_dir() || on_path("codex"),
-        Client::Vscode => config_dir.join("Code").join("User").is_dir() || on_path("code"),
+        Client::Codex => folders.codex.is_dir() || on_path("codex"),
+        Client::Vscode => config.join("Code").join("User").is_dir() || on_path("code"),
         Client::Windsurf => home.join(".codeium").join("windsurf").is_dir() || on_path("windsurf"),
         Client::GeminiCli => {
             home.join(".gemini").join("settings.json").exists() || on_path("gemini")
         }
-        Client::ClaudeDesktop => config_dir.join("Claude").is_dir(),
+        Client::ClaudeDesktop => config.join("Claude").is_dir(),
     }
 }
 
@@ -452,19 +491,20 @@ pub fn install(target: &Target, launch: &Launch) -> std::io::Result<Outcome> {
 mod tests {
     use super::*;
 
-    fn paths() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    fn paths() -> (tempfile::TempDir, PathBuf, Folders) {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         let home = dir.path().join("home");
         let config = home.join(".config");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&config).unwrap();
-        (dir, project, home, config)
+        (dir, project, Folders::usual(&home, &config))
     }
 
     #[test]
     fn every_client_has_a_target() {
-        let (_dir, project, home, config) = paths();
+        let (_dir, project, folders) = paths();
+        let Folders { home, config, .. } = &folders;
         let expect = [
             (Client::ClaudeCode, false, project.join(".mcp.json")),
             (Client::ClaudeCode, true, home.join(".claude.json")),
@@ -491,17 +531,32 @@ mod tests {
             ),
         ];
         for (client, global, path) in expect {
-            assert_eq!(target(client, &project, &home, &config, global).path, path);
+            assert_eq!(target(client, &project, &folders, global).path, path);
         }
         assert_eq!(Client::ALL.len(), 7);
+        // Two of them can be told to keep their files elsewhere.
+        let told = Folders {
+            claude: home.join("claude"),
+            codex: home.join("codex"),
+            ..folders.clone()
+        };
+        let path = |client| target(client, &project, &told, true).path;
+        assert_eq!(path(Client::ClaudeCode), home.join("claude/.claude.json"));
+        assert_eq!(path(Client::Codex), home.join("codex/config.toml"));
+        assert_eq!(path(Client::Cursor), home.join(".cursor/mcp.json"));
+        let nothing = |_: &str| false;
+        assert!(!detected(Client::Codex, &told, &nothing));
+        std::fs::create_dir(home.join("codex")).unwrap();
+        assert!(detected(Client::Codex, &told, &nothing));
     }
 
     #[test]
     fn clients_are_found_by_their_folders_or_their_commands() {
-        let (_dir, _project, home, config) = paths();
+        let (_dir, _project, folders) = paths();
+        let Folders { home, config, .. } = &folders;
         let nothing = |_: &str| false;
         for client in Client::ALL {
-            assert!(!detected(client, &home, &config, &nothing), "{client:?}");
+            assert!(!detected(client, &folders, &nothing), "{client:?}");
         }
         std::fs::create_dir_all(home.join(".cursor")).unwrap();
         std::fs::create_dir_all(home.join(".codeium/windsurf")).unwrap();
@@ -509,7 +564,7 @@ mod tests {
         std::fs::write(home.join(".claude.json"), "{}").unwrap();
         let found: Vec<Client> = Client::ALL
             .into_iter()
-            .filter(|client| detected(*client, &home, &config, &nothing))
+            .filter(|client| detected(*client, &folders, &nothing))
             .collect();
         assert_eq!(
             found,
@@ -521,14 +576,14 @@ mod tests {
             ]
         );
         let codex_only = |name: &str| name == "codex";
-        assert!(detected(Client::Codex, &home, &config, &codex_only));
-        assert!(!detected(Client::GeminiCli, &home, &config, &codex_only));
+        assert!(detected(Client::Codex, &folders, &codex_only));
+        assert!(!detected(Client::GeminiCli, &folders, &codex_only));
     }
 
     #[test]
     fn a_new_json_file_holds_just_the_server() {
-        let (_dir, project, home, config) = paths();
-        let target = target(Client::ClaudeCode, &project, &home, &config, false);
+        let (_dir, project, folders) = paths();
+        let target = target(Client::ClaudeCode, &project, &folders, false);
         assert_eq!(
             install(&target, &Launch::npx()).unwrap(),
             Outcome::Written(project.join(".mcp.json"))
@@ -548,8 +603,8 @@ mod tests {
 
     #[test]
     fn other_servers_and_settings_are_kept() {
-        let (_dir, project, home, config) = paths();
-        let target = target(Client::GeminiCli, &project, &home, &config, true);
+        let (_dir, project, folders) = paths();
+        let target = target(Client::GeminiCli, &project, &folders, true);
         std::fs::create_dir_all(target.path.parent().unwrap()).unwrap();
         std::fs::write(
             &target.path,
@@ -566,8 +621,8 @@ mod tests {
 
     #[test]
     fn vs_code_uses_servers_and_a_type() {
-        let (_dir, project, home, config) = paths();
-        let target = target(Client::Vscode, &project, &home, &config, false);
+        let (_dir, project, folders) = paths();
+        let target = target(Client::Vscode, &project, &folders, false);
         install(&target, &Launch::npx()).unwrap();
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&target.path).unwrap()).unwrap();
@@ -579,8 +634,8 @@ mod tests {
 
     #[test]
     fn codex_gets_a_toml_table_and_keeps_the_rest() {
-        let (_dir, project, home, config) = paths();
-        let target = target(Client::Codex, &project, &home, &config, false);
+        let (_dir, project, folders) = paths();
+        let target = target(Client::Codex, &project, &folders, false);
         std::fs::create_dir_all(target.path.parent().unwrap()).unwrap();
         std::fs::write(
             &target.path,
@@ -617,8 +672,8 @@ mod tests {
 
     #[test]
     fn claude_desktop_is_told_the_project_folder() {
-        let (_dir, project, home, config) = paths();
-        let target = target(Client::ClaudeDesktop, &project, &home, &config, false);
+        let (_dir, project, folders) = paths();
+        let target = target(Client::ClaudeDesktop, &project, &folders, false);
         let launch = launch_for(Client::ClaudeDesktop, Launch::npx(), &project);
         install(&target, &launch).unwrap();
         let written: Value =
@@ -634,8 +689,8 @@ mod tests {
 
     #[test]
     fn a_file_with_comments_is_left_alone_and_the_entry_printed() {
-        let (_dir, project, home, config) = paths();
-        let target = target(Client::Cursor, &project, &home, &config, false);
+        let (_dir, project, folders) = paths();
+        let target = target(Client::Cursor, &project, &folders, false);
         std::fs::create_dir_all(target.path.parent().unwrap()).unwrap();
         let original = "{\n  // my servers\n  \"mcpServers\": {}\n}\n";
         std::fs::write(&target.path, original).unwrap();
@@ -653,9 +708,9 @@ mod tests {
 
     #[test]
     fn a_snippet_is_what_a_new_file_would_hold() {
-        let (_dir, project, home, config) = paths();
+        let (_dir, project, folders) = paths();
         for client in Client::ALL {
-            let target = target(client, &project, &home, &config, false);
+            let target = target(client, &project, &folders, false);
             let launch = launch_for(
                 client,
                 Launch::binary(Path::new("/opt/bin/machinestream-mcp")),
