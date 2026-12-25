@@ -582,7 +582,10 @@ impl There<'_> {
             (Some(_), Some(_)) => (Verdict::Fails, None),
             (Some(why), None) if matches!(exit, 126 | 127) => (Verdict::Unknown, Some(why)),
             (Some(why), None) => (Verdict::Nothing, Some(why)),
-            (None, Some(_)) => (Verdict::FailsOtherwise, here.signs.first),
+            (None, Some(_)) => {
+                let how = here.signs.first.unwrap_or(format!("exit {exit}"));
+                (Verdict::FailsOtherwise, Some(how))
+            }
             (None, None) if here.signs.is_another(&looked_for.signs) => {
                 (Verdict::FailsOtherwise, here.signs.first)
             }

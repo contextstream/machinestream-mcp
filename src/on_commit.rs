@@ -308,6 +308,7 @@ pub fn named_in(command: &str, cwd: &str) -> Vec<String> {
     for words in line::commands(command) {
         if let ["cd", to] = words[..] {
             folder = resolve_cwd(&folder, Some(unquoted(to))).unwrap_or(folder);
+            named.extend((!folder.is_empty()).then(|| folder.clone()));
             continue;
         }
         for (at, word) in words.iter().enumerate() {
