@@ -71,6 +71,14 @@ impl Head {
     }
 }
 
+/// A commit: its id, the tree of its files, and the first line of its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    pub tree: String,
+    pub subject: String,
+}
+
 /// The checkout's repository, for reading.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -199,6 +207,43 @@ impl Repo {
         Ok(Self {
             root: root.to_path_buf(),
             objects: PathBuf::from(String::from_utf8_lossy(&out).trim()),
+        })
+    }
+
+    /// The commit that `name` stands for: an id or the start of one, a branch, a tag, `HEAD~1`.
+    pub async fn commit(&self, name: &str) -> Result<Commit, String> {
+        let shown = crate::status::one_line(name, 64);
+        let unknown = || match name {
+            "HEAD" => "there is no commit yet".to_string(),
+            _ => format!("no commit is called {shown}"),
+        };
+        // What starts like an option is no name.
+        if name.starts_with('-') {
+            return Err(unknown());
+        }
+        let asked = format!("{name}^{{commit}}");
+        let id = run(
+            &self.root,
+            &[],
+            None,
+            &["rev-parse", "-q", "--verify", &asked],
+        )
+        .await
+        .map_err(|_| unknown())?;
+        let id = String::from_utf8_lossy(&id).trim().to_string();
+        let text = run(&self.root, &[], None, &["cat-file", "commit", &id]).await?;
+        let text = String::from_utf8_lossy(&text);
+        let (head, message) = text.split_once("\n\n").unwrap_or((&text, ""));
+        let tree = head
+            .lines()
+            .find_map(|line| line.strip_prefix("tree "))
+            .ok_or_else(unknown)?
+            .to_string();
+        let subject = message.lines().find(|line| !line.trim().is_empty());
+        Ok(Commit {
+            id,
+            tree,
+            subject: subject.unwrap_or("no message").trim().to_string(),
         })
     }
 

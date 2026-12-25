@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- **`proof` says which checks passed on exactly the files of a commit,** as a tool for your agent and as `machinestream-mcp proof`, with a few lines of Markdown for the pull request. A check that passed before you committed counts, when the commit holds everything it saw. When it does not, the answer names what is different, such as a new file that was never added. It runs nothing and is free.
+
 ## 0.4.0
 
 - The first check of a session does not wait for the machine any more. When a client starts a session, or Claude Code types a command after a break, the machine wakes, takes the project over and installs its packages in the background. Only in checkouts whose checks ran remotely in the last week and may still do so, once at most between two checks, and for nothing. `MACHINESTREAM_PREPARE=off` never does it.

@@ -17,7 +17,7 @@ async fn signed_in() -> (Fake, Sandbox, McpClient) {
 }
 
 /// What this server lists itself, before the catalog's tools.
-const OWN_TOOLS: [&str; 7] = [
+const OWN_TOOLS: [&str; 8] = [
     "check",
     "check_parallel",
     "status",
@@ -25,6 +25,7 @@ const OWN_TOOLS: [&str; 7] = [
     "run_output",
     "last_green",
     "restore_last_green",
+    "proof",
 ];
 
 fn tool_names(list: &Value) -> Vec<String> {

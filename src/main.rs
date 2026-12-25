@@ -144,6 +144,20 @@ enum Command {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Say which checks passed on exactly the files of a commit, with Markdown for a pull request.
+    ///
+    /// Ends with 0 when one passed, and with 1 when none did.
+    Proof {
+        /// The commit, when it is not the one that is checked out.
+        #[arg(value_name = "COMMIT")]
+        commit: Option<String>,
+        /// Print the Markdown alone. When no check passed there is none, and the reason goes to stderr.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
+        /// Print the structured form.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check git, credentials, the service and the catalog.
     Doctor {
         /// Show what a snapshot of this checkout would send, without sending it.
@@ -454,6 +468,18 @@ fn main() -> anyhow::Result<()> {
                     Some(LastGreen::List) => cli::GreenAction::List,
                 };
                 cli::last_green(&root, action, json).await
+            }
+            Some(Command::Proof {
+                commit,
+                markdown,
+                json,
+            }) => {
+                let form = match (markdown, json) {
+                    (true, _) => cli::ProofForm::Markdown,
+                    (_, true) => cli::ProofForm::Json,
+                    _ => cli::ProofForm::Text,
+                };
+                cli::proof(&root, commit.as_deref(), form).await
             }
             Some(Command::Doctor { explain_upload }) => cli::doctor(&root, explain_upload).await,
             Some(Command::Install {

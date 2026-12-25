@@ -8,10 +8,10 @@ use super::index::{FAILING_HOURS, KEEP_DAYS, KEEP_STATES};
 use super::shelf::FORGET_DAYS;
 use super::*;
 
-struct Project {
+pub struct Project {
     dir: tempfile::TempDir,
-    root: PathBuf,
-    store: GreenStore,
+    pub root: PathBuf,
+    pub store: GreenStore,
 }
 
 /// Every file below `dir` but git's own: its content (a link's target) and whether it is executable.
@@ -65,7 +65,7 @@ fn set_executable(path: &Path, on: bool) {
 fn set_executable(_path: &Path, _on: bool) {}
 
 impl Project {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         fs::create_dir(&root).unwrap();
@@ -89,7 +89,7 @@ impl Project {
         project
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub fn git(&self, args: &[&str]) -> String {
         let output = std::process::Command::new("git")
             .args(args)
             .current_dir(&self.root)
@@ -103,12 +103,12 @@ impl Project {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
-    fn commit(&self, message: &str) {
+    pub fn commit(&self, message: &str) {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", message]);
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub fn write(&self, path: &str, text: &str) {
         let full = self.root.join(path);
         fs::create_dir_all(full.parent().unwrap()).unwrap();
         fs::write(full, text).unwrap();
@@ -127,7 +127,7 @@ impl Project {
     }
 
     /// Everything a person has in the repository apart from the files.
-    fn repository(&self) -> (Vec<u8>, String, usize, String, String) {
+    pub fn repository(&self) -> (Vec<u8>, String, usize, String, String) {
         (
             fs::read(self.root.join(".git/index")).unwrap(),
             self.git(&["for-each-ref"]),
@@ -138,11 +138,11 @@ impl Project {
     }
 
     /// A check of the files as they are now that comes out with `exit`.
-    async fn check(&self, command: &str, exit: i32) -> Option<LastPassed> {
+    pub async fn check(&self, command: &str, exit: i32) -> Option<LastPassed> {
         self.checks(&[(command, exit)]).await.remove(0)
     }
 
-    async fn checks(&self, ran: &[(&str, i32)]) -> Vec<Option<LastPassed>> {
+    pub async fn checks(&self, ran: &[(&str, i32)]) -> Vec<Option<LastPassed>> {
         let snapshot = CheckoutSnapshot::capture(&self.root).await.unwrap();
         let head = Head::read(&self.root).await;
         let ran: Vec<Ran<'_>> = ran
@@ -1570,10 +1570,10 @@ async fn it_works_from_a_folder_of_the_checkout_and_keeps_that_folder() {
 }
 
 /// A small repeatable source of numbers.
-struct Dice(u64);
+pub struct Dice(pub u64);
 
 impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
+    pub fn roll(&mut self, sides: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;

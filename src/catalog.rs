@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use crate::engine::Engine;
 
 /// The tools this server defines itself. A catalog tool never shadows one.
-pub const BUILTIN: [&str; 7] = [
+pub const BUILTIN: [&str; 8] = [
     "check",
     "check_parallel",
     "status",
@@ -24,6 +24,7 @@ pub const BUILTIN: [&str; 7] = [
     "run_output",
     "last_green",
     "restore_last_green",
+    "proof",
 ];
 
 /// How long a read of the catalog may take in the background.

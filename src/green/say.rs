@@ -37,7 +37,7 @@ fn named(names: impl IntoIterator<Item = String>, count: usize, separator: &str)
 }
 
 /// A path as text. A file may have any name, and none may write to a terminal by it.
-fn path_text(path: &str) -> String {
+pub(super) fn path_text(path: &str) -> String {
     path.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
@@ -54,7 +54,7 @@ fn left_text(left: &[Left]) -> String {
     named(each, left.len(), "; ")
 }
 
-fn command_text(command: &str, cwd: &str) -> String {
+pub(super) fn command_text(command: &str, cwd: &str) -> String {
     let command = one_line(command, 120);
     match cwd {
         "" => format!("`{command}`"),
@@ -62,7 +62,7 @@ fn command_text(command: &str, cwd: &str) -> String {
     }
 }
 
-fn commands_text(seen: &[Seen]) -> String {
+pub(super) fn commands_text(seen: &[Seen]) -> String {
     let each = seen
         .iter()
         .map(|seen| command_text(&seen.command, &seen.cwd));
@@ -152,8 +152,12 @@ fn state_lines(look: &Look, choice: &Choice, now: DateTime<Utc>) -> Vec<String> 
     lines
 }
 
-/// The files that differ, one a line, each after the word `word` has for it.
-fn change_lines(changes: &[Change], word: fn(What) -> &'static str) -> Vec<String> {
+/// The files that differ, at most `most` of them, one a line, each after the word `word` has for it.
+pub(super) fn change_lines(
+    changes: &[Change],
+    most: usize,
+    word: fn(What) -> &'static str,
+) -> Vec<String> {
     let width = [What::Modified, What::Added, What::Deleted]
         .map(|what| word(what).len())
         .into_iter()
@@ -161,11 +165,11 @@ fn change_lines(changes: &[Change], word: fn(What) -> &'static str) -> Vec<Strin
         .unwrap_or(0);
     let mut lines: Vec<String> = changes
         .iter()
-        .take(FILES_SHOWN)
+        .take(most)
         .map(|item| format!("  {:<width$}  {}", word(item.change), path_text(&item.path)))
         .collect();
-    if changes.len() > FILES_SHOWN {
-        lines.push(format!("  and {} more", changes.len() - FILES_SHOWN));
+    if changes.len() > most {
+        lines.push(format!("  and {} more", changes.len() - most));
     }
     lines
 }
@@ -208,11 +212,15 @@ pub fn look_text(look: &Look, reader: Reader, now: DateTime<Utc>, max_lines: usi
         1 => "1 file is different now:".to_string(),
         count => format!("{count} files are different now:"),
     });
-    lines.extend(change_lines(&look.changes, |what| match what {
-        What::Modified => "modified",
-        What::Added => "new",
-        What::Deleted => "deleted",
-    }));
+    lines.extend(change_lines(
+        &look.changes,
+        FILES_SHOWN,
+        |what| match what {
+            What::Modified => "modified",
+            What::Added => "new",
+            What::Deleted => "deleted",
+        },
+    ));
     lines.extend(not_kept_line(
         &look.not_kept,
         "are not compared or put back",
@@ -261,11 +269,15 @@ pub fn before_restore_text(look: &Look, now: DateTime<Utc>) -> String {
     };
     let mut lines = state_lines(look, choice, now);
     lines.push("Going back will:".to_string());
-    lines.extend(change_lines(&look.changes, |what| match what {
-        What::Modified => "change back",
-        What::Added => "take out",
-        What::Deleted => "bring back",
-    }));
+    lines.extend(change_lines(
+        &look.changes,
+        FILES_SHOWN,
+        |what| match what {
+            What::Modified => "change back",
+            What::Added => "take out",
+            What::Deleted => "bring back",
+        },
+    ));
     lines.extend(not_kept_line(&look.not_kept, "stay as they are"));
     lines.push(
         "What is there now is kept first, and machinestream-mcp last-green undo brings it back."
@@ -450,18 +462,22 @@ pub fn restored_structured(done: &Restored) -> Value {
     })
 }
 
-fn nullable(kind: &str, description: &str) -> Value {
+pub(super) fn nullable(kind: &str, description: &str) -> Value {
     json!({"anyOf": [{"type": kind}, {"type": "null"}], "description": description})
 }
 
-fn state_schema() -> Value {
-    let results = json!({"type": "array", "items": {"type": "object", "properties": {
+/// The schema of a list of results.
+pub(super) fn results_schema() -> Value {
+    json!({"type": "array", "items": {"type": "object", "properties": {
         "command": {"type": "string"},
         "cwd": {"type": "string"},
         "at": {"type": "string"},
         "exit_code": {"type": "integer"},
         "run_id": {"type": "string", "description": "Pass to run_output to read that run."}
-    }}});
+    }}})
+}
+
+fn state_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
@@ -470,8 +486,8 @@ fn state_schema() -> Value {
             "at": {"type": "string", "description": "When a check last passed on it."},
             "branch": nullable("string", "The branch that was checked out."),
             "commit": nullable("string", "The commit it stood on."),
-            "passed": results,
-            "failed": results,
+            "passed": results_schema(),
+            "failed": results_schema(),
         }
     })
 }

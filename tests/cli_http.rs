@@ -475,7 +475,8 @@ async fn http_serves_several_accounts_and_keeps_their_runs_apart() {
     let listed = list["result"]["tools"].to_string();
     assert!(listed.contains("run_output"), "{listed}");
     assert!(!listed.contains("last_green"), "{listed}");
-    for tool in ["last_green", "restore_last_green"] {
+    assert!(!listed.contains("\"proof\""), "{listed}");
+    for tool in ["last_green", "restore_last_green", "proof"] {
         let refused = server.call(&alpha, Some(KEY), None, tool, json!({})).await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
     }

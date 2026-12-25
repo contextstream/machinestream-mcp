@@ -302,7 +302,7 @@ impl Index {
     }
 
     /// The newest result of each command on `tree`, newest first.
-    fn results_on(&self, tree: &str) -> Vec<&Seen> {
+    pub fn results_on(&self, tree: &str) -> Vec<&Seen> {
         let mut known = HashSet::new();
         self.seen
             .iter()
