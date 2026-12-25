@@ -67,6 +67,7 @@ async fn a_commit_is_checked_while_the_checkout_holds_something_else() {
     // The checkout fails, and both commits pass.
     let own = cli(&sandbox, &fake, &["run", "--", "fixture", "gate"]).await;
     assert_eq!(own.code, 1, "{}", own.err);
+    assert!(!own.err.contains("as it was committed"), "{}", own.err);
     for (name, subject) in [("HEAD", "Add two"), ("HEAD~1", "A fixture project")] {
         let args = ["run", "--commit", name, "--", "fixture", "gate"];
         let ran = cli(&sandbox, &fake, &args).await;
@@ -521,6 +522,14 @@ async fn an_agent_finds_the_commit_that_broke_it() {
         "{}",
         client.instructions
     );
+    // It is pointed to where it helps: the checkout holds nothing that is not committed.
+    let hint = " The checkout is as it was committed: if this passed once, `bisect` finds";
+    let own = json!({"command": "fixture gate"});
+    let failed = client.call("check", own.clone()).await;
+    assert!(text_of(&failed).contains(hint), "{failed}");
+    write(&sandbox, "src/new.rs", "not committed\n");
+    let failed = client.call("check", own).await;
+    assert!(!text_of(&failed).contains(hint), "{failed}");
     let asked = json!({"command": "fixture gate", "good": "HEAD~9"});
     let found = client.call("bisect", asked).await;
     let structured = &found["structuredContent"];

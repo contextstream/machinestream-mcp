@@ -211,6 +211,11 @@ pub fn status_line(result: &CheckResult) -> String {
     }
 }
 
+/// What to type when `command` fails on what is committed.
+pub fn how_to_find_the_commit(command: &str) -> String {
+    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: machinestream-mcp bisect {command}")
+}
+
 /// How many output lines to show for `result` when the caller asked for `asked`.
 fn line_budget(result: &CheckResult, asked: Option<usize>, parallel: bool) -> usize {
     if let Some(asked) = asked {
@@ -317,7 +322,10 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
             )),
             (_, _, false) => Some("Next: fix the failures and run the check again.".to_string()),
         };
-        if let Some(next) = next {
+        if let Some(mut next) = next {
+            if result.fails_as_committed() {
+                next.push_str(" The checkout is as it was committed: if this passed once, `bisect` finds the commit that broke it.");
+            }
             lines.push(String::new());
             lines.push(next);
         }
@@ -657,6 +665,7 @@ mod tests {
             withheld: Vec::new(),
             at: None,
             last_passed: None,
+            as_committed: false,
             billing: billing::estimate(
                 Usage::Remote { seconds: 4.21 },
                 Some(Price {

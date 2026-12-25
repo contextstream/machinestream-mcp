@@ -296,7 +296,7 @@ async fn a_failing_check_is_a_result_with_failures_not_a_tool_error() {
     let output = text.find("Output:").unwrap();
     assert!(failures < report && report < output, "{text}");
     assert!(text.contains("error[E0001]: the fixture is broken"));
-    assert!(text.ends_with("Next: fix the failures and run the check again."));
+    assert!(text.contains("\n\nNext: fix the failures and run the check again. The checkout is as"));
     client.stop().await;
 }
 
@@ -1007,6 +1007,12 @@ async fn the_prompt_and_the_handshake_are_served() {
     let (_fake, _sandbox, mut client) = signed_in().await;
     let prompts = client.request("prompts/list", json!({})).await;
     assert_eq!(prompts["result"]["prompts"][0]["name"], "verify-changes");
+    assert_eq!(prompts["result"]["prompts"][1]["name"], "what-broke-it");
+    let asked = json!({"name": "what-broke-it", "arguments": {"check": "fixture gate"}});
+    let prompt = client.request("prompts/get", asked).await;
+    let text = &prompt["result"]["messages"][0]["content"]["text"];
+    let text = text.as_str().unwrap();
+    assert!(text.contains("The check is `fixture gate`."), "{text}");
     let prompt = client
         .request(
             "prompts/get",

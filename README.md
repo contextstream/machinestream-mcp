@@ -362,7 +362,7 @@ Then commit it and turn the repository on in the [console](https://console.machi
 
 ### Also in the box
 
-- **A prompt, `verify-changes`.** It finds the project's checks, runs them with `check_parallel`, and summarises failures with file and line.
+- **Two prompts,** which Claude Code offers as slash commands. `verify-changes` finds the project's checks, runs them with `check_parallel`, and summarises failures with file and line. `what-broke-it` finds out whether an uncommitted change or a commit broke a check, which one, and why.
 - **Instructions for the model**, sent when the client connects: use `check` instead of the shell for builds, tests, lints and type checks; run locally when a result says so; never send commands that deploy, publish or need secrets.
 - **Tools your account's catalog defines.** If the service defines more tools for your account, they are listed beside these exactly as the service describes them.
 

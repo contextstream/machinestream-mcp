@@ -1913,7 +1913,10 @@ impl ServerHandler for MachineStream {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
-        Ok(ListPromptsResult::with_all_items(vec![verify_prompt()]))
+        Ok(ListPromptsResult::with_all_items(vec![
+            verify_prompt(),
+            broke_prompt(),
+        ]))
     }
 
     async fn get_prompt(
@@ -1921,31 +1924,32 @@ impl ServerHandler for MachineStream {
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, McpError> {
-        if request.name != VERIFY_PROMPT {
-            return Err(McpError::invalid_params(
-                format!(
-                    "Unknown prompt {}. This server has: {VERIFY_PROMPT}.",
-                    request.name
-                ),
-                None,
-            ));
-        }
-        let scope = request
-            .arguments
-            .as_ref()
-            .and_then(|arguments| arguments.get("scope"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-            .map(|scope| status::one_line(scope, 300));
-        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-            Role::User,
-            verify_prompt_text(scope.as_deref()),
-        )])
-        .with_description(
-            "Find this project's checks, run them remotely at once, and summarise the failures.",
-        )
-        .into())
+        let argument = |name: &str| {
+            let given = request.arguments.as_ref()?.get(name)?.as_str()?.trim();
+            (!given.is_empty()).then(|| status::one_line(given, 300))
+        };
+        let (text, about) = match request.name.as_str() {
+            VERIFY_PROMPT => (
+                verify_prompt_text(argument("scope").as_deref()),
+                "Find this project's checks, run them remotely at once, and summarise the failures.",
+            ),
+            BROKE_PROMPT => (
+                broke_prompt_text(argument("check").as_deref()),
+                "Find out whether an uncommitted change or a commit broke a check, and which one.",
+            ),
+            other => {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "Unknown prompt {other}. This server has: {VERIFY_PROMPT}, {BROKE_PROMPT}."
+                    ),
+                    None,
+                ))
+            }
+        };
+        let message = PromptMessage::new_text(Role::User, text);
+        Ok(GetPromptResult::new(vec![message])
+            .with_description(about)
+            .into())
     }
 }
 
@@ -1961,6 +1965,36 @@ fn verify_prompt() -> Prompt {
             .with_required(false)]),
     )
     .with_title("Verify my changes")
+}
+
+pub const BROKE_PROMPT: &str = "what-broke-it";
+
+fn broke_prompt() -> Prompt {
+    Prompt::new(
+        BROKE_PROMPT,
+        Some("Find out what broke a check: a change that is not committed, or a commit, and which one."),
+        Some(vec![PromptArgument::new("check")
+            .with_title("Check")
+            .with_description("The command that fails (for example: npm test). Without it, the failing checks of the project are looked for.")
+            .with_required(false)]),
+    )
+    .with_title("What broke it?")
+}
+
+pub fn broke_prompt_text(check: Option<&str>) -> String {
+    let check = match check {
+        Some(check) => format!("The check is `{check}`. Run it with the `check` tool."),
+        None => "Find this project's checks (its build files and any CI configuration name them) and run them in one call with the `check_parallel` tool. Go on with the ones that fail.".to_string(),
+    };
+    format!(
+        "Find out what broke a check in this repository, with MachineStream. Nobody has to check out anything for it, so leave the files, branches and stashes as they are.\n\
+         1. {check} If it passes, say so and stop. If it comes back as not run remotely, say why and stop.\n\
+         2. When the result names the files that changed since it last passed, look there first: `last_green` with `diff: true` shows the changes.\n\
+         3. When there are uncommitted changes, run it once more with `commit: \"HEAD\"`. If it passes there, one of them broke it: `git diff HEAD` and `git status` show them.\n\
+         4. If it fails there too, a commit broke it. Call `bisect` with the command, as narrow as it goes: the one test file rather than the whole suite. Then read the commit it finds with `git show`.\n\
+         5. Say what broke it: the commit, who made it and when, or the uncommitted change; the lines that matter; why the check fails with them; and the fix you propose. When the check comes out differently on the same files, say that instead of blaming anybody.\n\
+         Do not change any code until you have said it."
+    )
 }
 
 pub fn verify_prompt_text(scope: Option<&str>) -> String {
@@ -2244,5 +2278,12 @@ mod tests {
         assert!(text.contains("file and line"));
         assert!(text.ends_with("Scope: only the api package"));
         assert!(!verify_prompt_text(None).contains("Scope:"));
+
+        let text = broke_prompt_text(Some("npm test"));
+        assert!(text.contains("1. The check is `npm test`."), "{text}");
+        for tool in ["`check`", "`last_green`", "`bisect`"] {
+            assert!(text.contains(tool), "{tool}");
+        }
+        assert!(broke_prompt_text(None).contains("`check_parallel`"));
     }
 }

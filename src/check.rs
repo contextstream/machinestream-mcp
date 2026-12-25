@@ -155,6 +155,8 @@ pub struct CheckResult {
     pub at: Option<At>,
     /// For a command that failed: when it last passed here, and what is different since.
     pub last_passed: Option<LastPassed>,
+    /// The checkout held exactly what is committed.
+    pub as_committed: bool,
     pub billing: Billing,
     /// The newest part of the output (all of it unless it was very long).
     pub output: String,
@@ -165,6 +167,20 @@ pub struct CheckResult {
 impl CheckResult {
     pub fn passed(&self) -> Option<bool> {
         self.ran.then(|| self.exit_code == Some(0))
+    }
+
+    /// Whether it failed on what is committed and on nothing else, and never passed on the same
+    /// files: if it passed once, some commit broke it.
+    pub fn fails_as_committed(&self) -> bool {
+        let is_chance = self
+            .last_passed
+            .as_ref()
+            .is_some_and(|last| last.same_files);
+        let is_of_the_checkout = self.at.is_none() && self.as_committed;
+        self.place == Place::Remote
+            && self.passed() == Some(false)
+            && is_of_the_checkout
+            && !is_chance
     }
 
     /// The instruction for a command that was not run.
@@ -528,33 +544,23 @@ pub(crate) async fn run_checks_with_stop(
 ) -> Vec<CheckResult> {
     let ids: Vec<String> = specs.iter().map(|_| runlog::new_id()).collect();
     let started_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let mut outcomes: Vec<Option<Outcome>> = specs.iter().map(|_| None).collect();
-    let mut folders: Vec<String> = specs.iter().map(|_| String::new()).collect();
-    let mut repo_name = String::new();
-    let mut withheld = Vec::new();
-    let mut tree = None;
-    let mut last_passed: Vec<Option<LastPassed>> = specs.iter().map(|_| None).collect();
+    let mut attempt = Attempt {
+        outcomes: specs.iter().map(|_| None).collect(),
+        folders: vec![String::new(); specs.len()],
+        repo_name: String::new(),
+        withheld: Vec::new(),
+        tree: None,
+        last_passed: specs.iter().map(|_| None).collect(),
+        as_committed: false,
+    };
     let price = engine.price();
-    let remote = remote_attempt(
-        engine,
-        store,
-        specs,
-        &ids,
-        options,
-        events.as_ref(),
-        &mut outcomes,
-        &mut folders,
-        &mut repo_name,
-        &mut withheld,
-        &mut tree,
-        &mut last_passed,
-        stop,
-    );
+    let asked = (specs, ids.as_slice(), options);
+    let remote = remote_attempt(engine, store, asked, events.as_ref(), &mut attempt, stop);
     let (price, ()) = tokio::join!(price, remote);
 
     let mut results = Vec::with_capacity(specs.len());
     for (index, spec) in specs.iter().enumerate() {
-        let outcome = outcomes[index]
+        let outcome = attempt.outcomes[index]
             .take()
             .unwrap_or_else(|| Outcome::TurnedAway {
                 turned: TurnedAway::new("service_unreachable", "the run did not start"),
@@ -562,14 +568,15 @@ pub(crate) async fn run_checks_with_stop(
             });
         let mut result = finish(
             spec,
-            &folders[index],
+            &attempt.folders[index],
             &ids[index],
             outcome,
             price,
-            &withheld,
-            tree.as_deref(),
+            &attempt.withheld,
+            attempt.tree.as_deref(),
         );
-        result.last_passed = last_passed[index].take();
+        result.last_passed = attempt.last_passed[index].take();
+        result.as_committed = attempt.as_committed;
         result.at = options.at.clone();
         let can_run_here = options.at.is_none() && result.reason_code != Some("invalid_cwd");
         if !result.ran && options.local_fallback && can_run_here {
@@ -580,7 +587,7 @@ pub(crate) async fn run_checks_with_stop(
             store,
             &result,
             options.tool,
-            &repo_name,
+            &attempt.repo_name,
             &started_at,
         );
         results.push(result);
@@ -618,23 +625,37 @@ async fn why_not_there(root: &Path, at: &At, spec: &CheckSpec) -> Option<TurnedA
     Some(TurnedAway::new("not_in_commit", why).with_next(next))
 }
 
-/// Try every command remotely, filling `outcomes`.
-#[allow(clippy::too_many_arguments)]
+/// What came of trying a call's commands remotely; what is a list has one of each command.
+struct Attempt {
+    outcomes: Vec<Option<Outcome>>,
+    folders: Vec<String>,
+    repo_name: String,
+    withheld: Vec<WithheldPath>,
+    tree: Option<String>,
+    last_passed: Vec<Option<LastPassed>>,
+    /// The checkout held exactly what is committed.
+    as_committed: bool,
+}
+
+/// Try every command remotely, filling `attempt`. Asked for are the commands, their runs' ids and
+/// what applies to all of them.
 async fn remote_attempt(
     engine: &Arc<Engine>,
     store: &RunStore,
-    specs: &[CheckSpec],
-    ids: &[String],
-    options: &RunOptions,
+    (specs, ids, options): (&[CheckSpec], &[String], &RunOptions),
     events: Option<&UnboundedSender<CheckEvent>>,
-    outcomes: &mut [Option<Outcome>],
-    folders: &mut [String],
-    repo_name: &mut String,
-    withheld: &mut Vec<WithheldPath>,
-    tree: &mut Option<String>,
-    last_passed: &mut [Option<LastPassed>],
+    attempt: &mut Attempt,
     stop: frames::Stop,
 ) {
+    let Attempt {
+        outcomes,
+        folders,
+        repo_name,
+        withheld,
+        tree,
+        last_passed,
+        as_committed,
+    } = attempt;
     let all = |outcomes: &mut [Option<Outcome>], away: TurnedAway| {
         for outcome in outcomes.iter_mut().filter(|outcome| outcome.is_none()) {
             *outcome = turned(away.clone());
@@ -786,6 +807,7 @@ async fn remote_attempt(
     }
     // The checkout as git sees it, which is what is kept when a check passes.
     let as_git_sees_it = (snapshot.target_tree.clone(), snapshot.overlay.len());
+    *as_committed = snapshot.target_tree == snapshot.base_tree && snapshot.withheld.is_empty();
     let mut carried = Vec::with_capacity(issued.len());
     for call in issued {
         let command = &specs[call.index].command;
@@ -1100,6 +1122,7 @@ fn finish(
                 withheld: withheld.to_vec(),
                 at: None,
                 last_passed: None,
+                as_committed: false,
                 billing: billing::estimate(usage, price),
                 output,
             }
@@ -1136,6 +1159,7 @@ fn finish(
                 withheld: withheld.to_vec(),
                 at: None,
                 last_passed: None,
+                as_committed: false,
                 billing: billing::estimate(Usage::NotRun, price),
                 output,
             }
@@ -1366,6 +1390,7 @@ pub fn not_signed_in(spec: &CheckSpec) -> CheckResult {
         withheld: Vec::new(),
         at: None,
         last_passed: None,
+        as_committed: false,
         billing: Billing::free("not_run_remotely"),
         output: String::new(),
         output_lines: 0,

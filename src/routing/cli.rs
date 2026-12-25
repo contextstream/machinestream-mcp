@@ -260,6 +260,9 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
             "If it needs something only this machine has (a service, a database, a build made here), run it here: {ENV_SWITCH}=off {command}"
         ));
     }
+    if result.fails_as_committed() {
+        lines.push(format::how_to_find_the_commit(command));
+    }
     if let Some(build) = build.filter(|_| result.passed() == Some(false)) {
         lines.push(format!(
             "If files of the last build are missing, run both on one line: {build} && {command}"

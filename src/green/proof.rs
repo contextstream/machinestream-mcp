@@ -397,18 +397,20 @@ impl Proof {
             return "Fix what failed on exactly these files, or run it again when it was chance. Until then the commit is not a tested one. When the command itself was a slip, say so beside the Markdown.".into();
         }
         if !self.passed.is_empty() && self.elsewhere.is_empty() {
-            let step = match reader {
-                Reader::Agent => "Put the Markdown into the pull request's description.".into(),
+            let about = self.about_the_markdown();
+            return match reader {
+                Reader::Agent => {
+                    format!("Put the Markdown into the pull request's description.{about}")
+                }
                 Reader::Person => {
                     let which = if self.is_head { "" } else { self.id() };
                     let command = format!("machinestream-mcp proof {which} --markdown");
                     format!(
-                        "Put it into the pull request. The Markdown alone: {}",
+                        "Put it into the pull request.{about} The Markdown alone: {}",
                         command.replace("  ", " ")
                     )
                 }
             };
-            return step + &self.about_the_markdown();
         }
         if self.elsewhere.iter().any(|other| other.is_checkout) {
             return "The checkout still holds exactly the files that passed. Commit the rest of them, and those checks count without another run. When one of them belongs in no commit, have git ignore it and check again.".into();
