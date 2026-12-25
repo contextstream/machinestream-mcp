@@ -19,6 +19,7 @@ pub mod green;
 pub mod http;
 pub mod install;
 pub mod peer;
+pub mod routing;
 pub mod runlog;
 pub mod server;
 pub mod setup;

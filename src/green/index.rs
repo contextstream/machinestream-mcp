@@ -83,8 +83,32 @@ pub struct Seen {
 impl Seen {
     /// The folder and the command: what makes two results comparable.
     pub fn what(&self) -> (&str, &str) {
-        (&self.cwd, &self.command)
+        what_of(&self.cwd, &self.command)
     }
+}
+
+/// What is checked, and where. How the output is shown (`2>&1 | tail -20`) has no part in it.
+pub fn what_of<'a>(cwd: &'a str, command: &'a str) -> (&'a str, &'a str) {
+    let command = command.trim();
+    let shown = match command.rsplit_once('|') {
+        Some((before, last)) if !before.ends_with('|') && is_plain_tail(last) => before.trim_end(),
+        _ => command,
+    };
+    let bare = shown.strip_suffix("2>&1").map_or(shown, str::trim_end);
+    (cwd, bare)
+}
+
+/// Whether `text` is a `tail` that says at most how many lines it shows.
+fn is_plain_tail(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next() == Some("tail")
+        && words.all(|word| {
+            let number = ["--lines=", "-n", "-"]
+                .iter()
+                .find_map(|option| word.strip_prefix(option))
+                .unwrap_or(word);
+            word == "--lines" || number.chars().all(|c| c.is_ascii_digit())
+        })
 }
 
 /// A command that fails now, and how it did on the state that was chosen.
@@ -381,7 +405,7 @@ impl Index {
         } else if let Some(command) = &ask.command {
             let command = command.trim();
             let (_, state) = self
-                .last_pass(line, |seen| seen.command == command)
+                .last_pass(line, |seen| seen.what().1 == what_of("", command).1)
                 .ok_or_else(|| {
                     format!(
                         "no kept state of this branch passed `{}`",

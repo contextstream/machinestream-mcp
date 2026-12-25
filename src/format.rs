@@ -590,6 +590,8 @@ mod tests {
             reason: None,
             reason_code: None,
             next_step: None,
+            lasting: false,
+            built: false,
             failures: Vec::new(),
             diagnostic_report: None,
             withheld: Vec::new(),

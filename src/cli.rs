@@ -4,18 +4,18 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mcp_client::checkout_snapshot::CheckoutSnapshot;
 use mcp_client::command_hints;
-use mcp_tools::domains::hosted_tools::command_hints_for_run;
 
-use crate::check::{self, CheckEvent, CheckSpec, RunOptions};
+use crate::check::{self, CheckEvent, CheckResult, CheckSpec, RunOptions};
 use crate::config::{self, Settings};
 use crate::engine::{Engine, CHECK_TOOL};
 use crate::format;
 use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
+use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
@@ -23,7 +23,7 @@ use crate::status::{self, Status};
 /// The exit status of a command that was handed back and not run (`--no-local`).
 pub const EXIT_NOT_RUN: i32 = 75;
 
-fn say(line: &str) {
+pub(crate) fn say(line: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "machinestream: {line}");
 }
@@ -102,7 +102,11 @@ pub fn logout() -> i32 {
 pub async fn status(root: &Path, json: bool) -> i32 {
     let settings = Settings::resolve();
     let engine = Engine::connect(&settings, root).await;
-    let status = Status::gather(&settings, engine.as_deref(), root, &RunStore::default()).await;
+    let mut status = Status::gather(&settings, engine.as_deref(), root, &RunStore::default()).await;
+    status.sends_checks = routing::claude::sends_checks();
+    if status.ready() {
+        routing::ready_again();
+    }
     if json {
         println!(
             "{}",
@@ -160,46 +164,21 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         local_fallback: false,
         tool: "run",
         green: GreenStore::enabled(),
+        kept_list: true,
     };
-    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
-    let printer = tokio::spawn(async move {
-        let mut wrote = false;
-        while let Some(event) = inbox.recv().await {
-            match event {
-                CheckEvent::Output { bytes, .. } => {
-                    if !wrote {
-                        say("running remotely on MachineStream (output as it prints)");
-                        wrote = true;
-                    }
-                    let mut stdout = std::io::stdout().lock();
-                    // A reader that went away is no reason to stop the run.
-                    let _ = stdout.write_all(&bytes).and_then(|()| stdout.flush());
-                }
-                CheckEvent::Stage { message, .. } | CheckEvent::Notice { message, .. } => {
-                    say(&message)
-                }
-                CheckEvent::Heartbeat { .. } | CheckEvent::LocalFallback { .. } => {}
-            }
-        }
-    });
-    let store = RunStore::default();
-    let specs = [spec];
-    let (stopper, stop) = mcp_client::frames::stop_switch();
-    let run = check::run_checks_with_stop(&engine, &store, &specs, &options, Some(events), stop);
-    tokio::pin!(run);
-    let mut results = tokio::select! {
-        results = &mut run => results,
-        _ = tokio::signal::ctrl_c() => {
-            stopper.stop();
-            // Give an open stream time to send the service its normal stop frame.
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut run).await;
-            say("interrupted");
-            return 130;
-        }
+    let started = Instant::now();
+    let result = match run_there(&engine, spec, &options, Voice::Person).await {
+        Ended::Done { result, .. } => result,
+        Ended::Stopped(status) => return status,
     };
-    let _ = printer.await;
-    let result = results.remove(0);
     if result.ran {
+        routing::ran_there(
+            &local_folder(root, args.cwd.as_deref()),
+            &args.command,
+            started.elapsed(),
+            result.cached,
+            result.built,
+        );
         if let Some(report) = &result.diagnostic_report {
             eprintln!("{report}");
         }
@@ -218,6 +197,113 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         say(next);
     }
     here(result.reason.as_deref())
+}
+
+/// How a run on the service came out for this process.
+pub(crate) enum Ended {
+    Done {
+        result: Box<CheckResult>,
+        /// Some output of it was printed.
+        printed: bool,
+    },
+    /// A signal asked this process to end, so the run was stopped. The status to end with.
+    Stopped(i32),
+}
+
+/// Who hears what is said about a run beside its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Voice {
+    /// Somebody at a terminal: where it runs, and what happens on the way.
+    Person,
+    /// An agent, after the fact: what happens on the way, and how it ended.
+    Agent,
+    /// Something reads the errors with the output, so every word more is in its way.
+    Pipe,
+}
+
+/// Run one command remotely, with its output on standard output as it comes.
+pub(crate) async fn run_there(
+    engine: &Arc<Engine>,
+    spec: CheckSpec,
+    options: &RunOptions,
+    voice: Voice,
+) -> Ended {
+    // Watched before anything is started, so that no signal finds a run nobody stops.
+    let asked_to_stop = asked_to_stop();
+    let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let printer = tokio::spawn(async move {
+        let mut last = None;
+        while let Some(event) = inbox.recv().await {
+            match event {
+                CheckEvent::Output { bytes, .. } => {
+                    if last.is_none() && voice == Voice::Person {
+                        say("running remotely on MachineStream (output as it prints)");
+                    }
+                    last = bytes.last().copied().or(last);
+                    let mut stdout = std::io::stdout().lock();
+                    // A reader that went away is no reason to stop the run.
+                    let _ = stdout.write_all(&bytes).and_then(|()| stdout.flush());
+                }
+                CheckEvent::Stage { message, .. } | CheckEvent::Notice { message, .. }
+                    if voice != Voice::Pipe =>
+                {
+                    say(&message)
+                }
+                _ => {}
+            }
+        }
+        // What is said next starts on a line of its own.
+        if last.is_some_and(|byte| byte != b'\n') {
+            let _ = writeln!(std::io::stderr().lock());
+        }
+        last.is_some()
+    });
+    let store = RunStore::default();
+    let specs = [spec];
+    let (stopper, stop) = mcp_client::frames::stop_switch();
+    let run = check::run_checks_with_stop(engine, &store, &specs, options, Some(events), stop);
+    tokio::pin!(run);
+    let mut results = tokio::select! {
+        results = &mut run => results,
+        status = asked_to_stop => {
+            stopper.stop();
+            // Give an open stream time to send the service its normal stop frame.
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut run).await;
+            say("interrupted");
+            return Ended::Stopped(status);
+        }
+    };
+    Ended::Done {
+        printed: printer.await.unwrap_or(false),
+        result: Box::new(results.remove(0)),
+    }
+}
+
+/// Wait until somebody asks this process to end: Ctrl-C, a caller's time limit, a terminal
+/// that closes. The status a process ended that way has.
+#[cfg(unix)]
+fn asked_to_stop() -> impl std::future::Future<Output = i32> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut watched: Vec<_> = [
+        (SignalKind::interrupt(), 130),
+        (SignalKind::terminate(), 143),
+        (SignalKind::hangup(), 129),
+    ]
+    .into_iter()
+    .filter_map(|(kind, status)| Some((signal(kind).ok()?, status)))
+    .collect();
+    async move {
+        let waiting = watched
+            .iter_mut()
+            .map(|(signal, status)| Box::pin(async move { signal.recv().await.map(|()| *status) }));
+        futures::future::select_all(waiting).await.0.unwrap_or(130)
+    }
+}
+
+#[cfg(not(unix))]
+async fn asked_to_stop() -> i32 {
+    let _ = tokio::signal::ctrl_c().await;
+    130
 }
 
 /// What `last-green` is to do.
@@ -346,23 +432,14 @@ async fn takes_command(engine: &Arc<Engine>, command: &str) -> bool {
     if command_hints::switched_off(std::env::var(command_hints::ENV_SWITCH).ok().as_deref()) {
         return false;
     }
-    let config = engine.client.config().await;
-    let Some(key) = config.api_key.as_deref() else {
-        return false;
-    };
-    let identity = command_hints::local_identity(key);
-    command_hints_for_run(
-        &engine.client,
-        &engine.session,
-        &identity,
-        Duration::from_millis(2500),
-    )
-    .await
-    .is_some_and(|cache| {
-        cache
-            .tool_for(command)
-            .is_some_and(|tool| tool.name == CHECK_TOOL)
-    })
+    engine
+        .command_hints(Duration::from_millis(2500))
+        .await
+        .is_some_and(|hints| {
+            hints
+                .tool_for(command)
+                .is_some_and(|tool| tool.name == CHECK_TOOL)
+        })
 }
 
 fn local_folder(root: &Path, cwd: Option<&str>) -> PathBuf {
@@ -555,6 +632,23 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         ),
         None => println!("       last green: off ({}=off)", config::ENV_LAST_GREEN),
     }
+    let blocked = routing::claude::on()
+        .then(|| routing::cli::in_the_way(root))
+        .flatten();
+    match (blocked, routing::claude::sends_checks()) {
+        (Some(problem), _) => line(
+            false,
+            format!(
+                "Claude Code: sends its checks by itself, but none goes from here now: {problem}"
+            ),
+        ),
+        (None, Some(true)) => println!("       Claude Code: sends the checks it types by itself"),
+        (None, Some(false)) => println!(
+            "       Claude Code: runs the checks it types here (have them sent with: {})",
+            routing::cli::turn_on_command()
+        ),
+        (None, None) => {}
+    }
     if command_hints::switched_off(std::env::var(command_hints::ENV_SWITCH).ok().as_deref()) {
         line(
             false,
@@ -713,7 +807,7 @@ pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
     let base = match (npx, std::env::current_exe()) {
-        (false, Ok(binary)) if std::env::var_os("MACHINESTREAM_MCP_LAUNCHER").is_none() => {
+        (false, Ok(binary)) if std::env::var_os(config::ENV_LAUNCHER).is_none() => {
             Launch::binary(&binary)
         }
         _ => Launch::npx(),

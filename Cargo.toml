@@ -49,6 +49,8 @@ futures = "0.3"
 async-trait = "0.1"
 url = "2"
 toml_edit = "0.25"
+# Edits a settings file in place: comments, order and layout stay as they are.
+jsonc-parser = { version = "0.34", default-features = false, features = ["cst", "serde_json"] }
 open = "5.0"
 
 [dev-dependencies]

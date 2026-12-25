@@ -22,7 +22,7 @@ npm test
 ## Rules for what goes in
 
 - No credentials, account names, private host names or internal paths, in code, tests, docs or commit messages. Tests use generic fixtures.
-- Nothing about a command or an address is hard-coded: tool definitions, command patterns and stream addresses come from the API at run time.
+- Nothing about a command or an address is hard-coded: tool definitions, command patterns and stream addresses come from the API at run time. The one exception is `src/routing/purpose.rs`. It lists the options that make a check a thing of this machine (it fixes, watches or writes a report), and all they can do is keep a command here.
 - Describe the service only as its public documentation at [machinestream.io](https://machinestream.io) does.
 - Plain, precise English.
 - A tool description says when to use the tool and when not to. A result leads with the answer and says the next step.

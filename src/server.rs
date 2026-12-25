@@ -32,6 +32,7 @@ use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
 use crate::green::{self, Ask, GreenStore, Reader};
+use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
@@ -53,14 +54,19 @@ MachineStream runs builds, tests, lints and type checks remotely, on the exact s
 const LAST_GREEN_INSTRUCTIONS: &str = "
 - When a command fails that passed before, the result names the files changed since. `last_green` shows those changes, and `restore_last_green` puts the files back: ask the user first.";
 
-/// What a client is told about this server, with `last_green` or without it.
-pub fn instructions(last_green: bool) -> String {
-    let more = if last_green {
-        LAST_GREEN_INSTRUCTIONS
-    } else {
-        ""
-    };
-    format!("{INSTRUCTIONS}{more}")
+/// Said too where the client sends the checks it types by itself.
+const ROUTING_INSTRUCTIONS: &str = "
+- Checks you type in the shell go there by themselves here (a hook makes `machinestream-mcp check '...'` of them), so either way is right. `MACHINESTREAM=off` in front of a command keeps it on this machine.";
+
+/// What a client is told about this server, with `last_green` or without it, and whether the
+/// client `sends_checks` by itself.
+pub fn instructions(last_green: bool, sends_checks: bool) -> String {
+    let when = |on: bool, text: &'static str| if on { text } else { "" };
+    format!(
+        "{INSTRUCTIONS}{}{}",
+        when(sends_checks, ROUTING_INSTRUCTIONS),
+        when(last_green, LAST_GREEN_INSTRUCTIONS)
+    )
 }
 
 /// How a session's working folder is chosen.
@@ -690,6 +696,11 @@ impl MachineStream {
         Some(engine)
     }
 
+    /// Whether Claude Code on this machine started this server for itself.
+    fn is_claude_codes_own(&self) -> bool {
+        matches!(self.core.roots, Roots::Fixed(_)) && routing::claude::started_us()
+    }
+
     /// Where the files of passing checks are kept. Nowhere over HTTP: several accounts may
     /// share a folder there, and none is to put another state of its files in place.
     fn green(&self) -> Option<GreenStore> {
@@ -881,6 +892,7 @@ impl MachineStream {
             local_fallback: config::local_fallback_enabled() && !scope.http,
             tool: "check",
             green: scope.green.clone(),
+            kept_list: false,
         };
         let specs = [arguments.spec];
         let Some(mut results) = self
@@ -917,6 +929,7 @@ impl MachineStream {
                     local_fallback: config::local_fallback_enabled() && !scope.http,
                     tool: "check_parallel",
                     green: scope.green.clone(),
+                    kept_list: false,
                 };
                 match self
                     .run_with_progress(&engine, &scope.store, &arguments.specs, &options, context)
@@ -939,13 +952,19 @@ impl MachineStream {
         if let Err(error) = known_arguments(&args, &[]) {
             return tool_error(format!("status takes no arguments ({error})."));
         }
-        let status = Status::gather(
+        let mut status = Status::gather(
             &scope.settings,
             scope.engine.as_deref(),
             &scope.root,
             &scope.store,
         )
         .await;
+        if self.is_claude_codes_own() {
+            status.sends_checks = routing::claude::sends_checks();
+        }
+        if !scope.http && status.ready() {
+            routing::ready_again();
+        }
         structured_result(status.text(), status.structured())
     }
 
@@ -1144,6 +1163,9 @@ impl MachineStream {
                 "Remote checks are still off: the service did not apply the change. Try again shortly.",
             );
         }
+        if !scope.http {
+            routing::ready_again();
+        }
         let checkout = status::Checkout::inspect(&scope.root).await;
         let mut lines = said;
         let ready = checkout.snapshot;
@@ -1166,6 +1188,12 @@ impl MachineStream {
             lines.push(format!(
                 "Extra languages are off ({}). Call setup with enable_more_languages: true to add them.",
                 extra_names.join(", ")
+            ));
+        }
+        if self.is_claude_codes_own() && routing::claude::sends_checks() == Some(false) {
+            lines.push(format!(
+                "Claude Code can send the checks it types there by itself, without a permission question. Tell the user: they turn it on with `{}` in a terminal.",
+                routing::cli::turn_on_command()
             ));
         }
         let next = if ready {
@@ -1449,7 +1477,10 @@ impl ServerHandler for MachineStream {
                     "Remote builds, tests, lints and type checks for AI coding agents.",
                 ),
         )
-        .with_instructions(instructions(self.green().is_some()))
+        .with_instructions(instructions(
+            self.green().is_some(),
+            self.is_claude_codes_own() && routing::claude::on(),
+        ))
     }
 
     async fn list_tools(
@@ -1906,7 +1937,7 @@ mod tests {
 
     #[test]
     fn the_instructions_are_short_and_say_the_rules() {
-        let whole = instructions(true);
+        let whole = instructions(true, true);
         assert!(whole.len() < 1200);
         for phrase in [
             "`check`",
@@ -1919,7 +1950,9 @@ mod tests {
         }
         assert!(whole.contains("`restore_last_green` puts the files back: ask the user first"));
         assert!(!whole.contains('\u{2014}'));
-        assert!(!instructions(false).contains("last_green"));
+        assert!(whole.contains("MACHINESTREAM=off"));
+        assert!(!instructions(false, true).contains("last_green"));
+        assert!(!instructions(true, false).contains("MACHINESTREAM=off"));
     }
 
     #[test]

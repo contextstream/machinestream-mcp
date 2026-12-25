@@ -33,7 +33,7 @@ curl -fsSL https://machinestream.io/install.sh | sh
 irm https://machinestream.io/install.ps1 | iex
 ```
 
-The installer puts one binary on your machine, connects the MCP clients you pick, signs you in, and shows the price before anything is turned on. Then say to your agent: **"Run my tests with MachineStream."**
+The installer puts one binary on your machine, connects the MCP clients you pick, signs you in, and shows the price before anything is turned on. In Claude Code you then work as usual: [the checks it types run remotely by themselves](#claude-code-checks-go-there-by-themselves). In any other agent, say: **"Run my tests with MachineStream."**
 
 <br>
 
@@ -68,6 +68,7 @@ Next: fix the failures and run the check again.
 That is a real result: an uncommitted edit, checked remotely, with the compiler errors extracted as structured failures.
 
 - **Exact.** A check sees your working tree as it is now, not your last commit.
+- **By itself.** Claude Code goes on typing `npm test`. A small hook sends it there, with no tool to remember and no permission question.
 - **Honest.** When the service cannot run a command faithfully it says so, and the command runs on your machine as it always did.
 - **Free to repeat.** The same command on unchanged files comes back from the cache at no cost.
 - **A way back.** The files of each passing check are kept on your machine, uncommitted work included. When something fails that passed before, the result names the files changed since, and [one step puts them back](#last_green).
@@ -78,7 +79,7 @@ The two commands at the top are all most people need. Each one:
 
 1. downloads the binary for your machine from this repository's [releases](https://github.com/contextstream/machinestream-mcp/releases) and checks it against the release's SHA-256 checksums;
 2. installs it for your user, without `sudo` or administrator rights (`~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\MachineStream\bin` on Windows);
-3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes.
+3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself.
 
 Run either command again to upgrade. You need git, and a ContextStream account (free to start; MachineStream runs through it).
 
@@ -119,6 +120,35 @@ Run either command again to upgrade. You need git, and a ContextStream account (
 </details>
 
 If you already use the ContextStream MCP on this machine you are signed in: both read the same saved login.
+
+## Claude Code: checks go there by themselves
+
+A tool only helps when the agent picks it, and in the shell habits win: it types `npm test`. So on macOS and Linux, `setup` offers to let Claude Code hand such commands over. From then on it types what it always typed, and reads the answer it always read:
+
+```text
+> npm test
+
+# tests 1
+# pass 1
+# fail 0
+machinestream: Passed (exit 0) in 0.5 s, ran remotely. (run 20261225-022027-6ea2)
+```
+
+- **Only the check moves.** In `cd web && npm test 2>&1 | tail -20; git status` the rest of the line runs on your machine as typed, and the exit status is the check's own.
+- **No permission question.** The hook makes `machinestream-mcp check 'npm test'` of a check, and that command runs it on MachineStream or not at all, never on your machine. Your own deny and ask rules still count: a line one of them may mean stays as typed.
+- **What belongs here stays here.** That is a command that changes files (`eslint --fix`, `jest -u`), watches them, writes a report you asked for, or needs something only your machine has, such as a script that starts a container. So does a build whose files the rest of the line uses. A script in `package.json` is read for what it really runs.
+- **Small checks stay too.** A check goes there the first time. After that it runs where it was quicker.
+- **It never gets in the way.** When the service does not run a command, the answer says so, and the same command typed again runs on your machine.
+
+```sh
+machinestream-mcp routing                    # on or off, and what keeps checks here right now
+machinestream-mcp routing why 'npm test'     # where a command would run, and why
+machinestream-mcp routing on                 # turn it on yourself
+machinestream-mcp routing off                # take it out again
+MACHINESTREAM=off npm test                   # keep one command here
+```
+
+It adds three hooks and one permission to `~/.claude/settings.json` and changes nothing else in that file, comments included. A check it sends costs what any check costs. If you use the ContextStream MCP, its own hook already does this, and `setup` leaves it to that one.
 
 ## The tools
 
@@ -229,6 +259,7 @@ They use the same account and the same service. Pick by how much you want.
 | --- | --- | --- |
 | What it is | Remote checks, and the way back to the last state that passed | The context platform for AI agents. It includes MachineStream |
 | Remote builds, tests, lints and type checks | Yes | Yes |
+| Claude Code's checks go there by themselves | Yes, when you say so | Yes |
 | Names what changed since a check last passed, and goes back to it | Yes | No |
 | Finds the right files and recalls saved decisions | No | Yes |
 | Tools your agent sees | Seven | The full ContextStream set |
@@ -253,6 +284,7 @@ machinestream-mcp doctor --explain-upload
 - Your checkout as git sees it on top of its last commit: the commit's tree id, the checkout's tree id, and for each changed, added or deleted path its name, mode and content hash. The contents of changed and added files go with the call.
 - The checkout's absolute path, so paths in the output name your files.
 - A description of the machine: operating system and CPU architecture, the number of CPUs, whether the process runs as root, the time zone's name, and for each tool the command uses the first line of its `--version` (user name, home folder name and host name removed, path-like words left out).
+- With a plain TypeScript check (`tsc --noEmit`), the generated files its config includes although git ignores them, for example `.next/types`. Without them it could not give your machine's answer.
 - Environment variables the service names for the command's language (for example `RUSTFLAGS`, `NODE_ENV`, `CI`), only when your session sets them. A variable whose name looks like a credential (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like) is never sent, nor is a value that holds a URL with a login in it.
 
 **Sent only when the service asks**
@@ -265,7 +297,7 @@ machinestream-mcp doctor --explain-upload
 
 **Never sent**
 
-- Anything `.gitignore` leaves out, untracked `node_modules` folders, and Cargo's `target` folder.
+- Anything else `.gitignore` leaves out, untracked `node_modules` folders, and Cargo's `target` folder.
 - A changed or new file that looks like a credential: `.env` files, SSH and other private keys, service-account JSON, `.npmrc`, `.pypirc`, `.netrc` and similar. Those paths are withheld, and the result names them. Paths listed in `.contextignore` or `.contextstream/ignore` are withheld too.
 - Your API key. It authenticates to the API only. The stream a check runs on gets a token for that one call.
 
@@ -281,6 +313,8 @@ Files that are already committed are not withheld: if the service asks for the l
 
 - The full output of each run, in `~/.cache/machinestream/runs` (readable by you only; the newest 50 runs, at most 200 MB).
 - The changed and new files of the states that passed, in `~/.cache/machinestream/green`, so that you can go back to them (readable by you only; about 20 states and 200 MB for each checkout, for 30 days). They are never sent, and the files a check withholds are not among them. `MACHINESTREAM_LAST_GREEN=off` keeps none.
+
+- Where your checks ran and how long they took, in `~/.contextstream/check-times.json` and `~/.cache/machinestream/routing.json`: command lines and checkout folders, no output.
 
 More on how checks are kept apart on the service: [machinestream.io/security](https://machinestream.io/security). The public description of what a check sends: [machinestream.io/docs#data](https://machinestream.io/docs#data).
 
@@ -310,6 +344,8 @@ machinestream-mcp                      # the MCP server on stdin and stdout
 machinestream-mcp setup                # connect your clients, sign in, get ready
 machinestream-mcp status [--json]      # ready or not, price, balance, recent runs (exit 0 when ready)
 machinestream-mcp run -- cargo test    # run remotely, stream the output, exit with the command's status
+machinestream-mcp check 'cargo test'   # the same, but never on this machine
+machinestream-mcp routing [on|off]     # let Claude Code send the checks it types by itself
 machinestream-mcp last-green           # the last state that passed, and the files changed since
 machinestream-mcp last-green diff      # the changes themselves, as a patch
 machinestream-mcp last-green restore   # go back to it (it asks first; undo brings your files back)
@@ -321,9 +357,9 @@ machinestream-mcp logout               # forget the saved login
 machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 ```
 
-`run` falls back to this machine when the command is not run remotely, as the shell would have run it. `--no-local` exits with status 75 instead.
+`run` falls back to this machine when the command is not run remotely, as the shell would have run it. `--no-local` exits with status 75 instead, and so does `check`, which is about the folder it is called in and takes no other.
 
-`setup` takes `--yes` (connect every client found, never turn on anything that costs), `--client a,b`, `--enable-remote-checks`, `--more-engines` (turn on the extra languages), `--skip-login` and `--no-browser` for scripts. If the folder uses one of the extra languages, turning remote checks on turns those languages on too.
+`setup` takes `--yes` (connect every client found, never turn on anything that costs), `--client a,b`, `--enable-remote-checks`, `--more-engines` (turn on the extra languages), `--route-checks` (let Claude Code send its checks by itself), `--skip-login` and `--no-browser` for scripts. If the folder uses one of the extra languages, turning remote checks on turns those languages on too.
 
 ## Configuration
 
@@ -331,6 +367,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | --- | --- |
 | `MACHINESTREAM_API_KEY` | Your account's API key. `CONTEXTSTREAM_API_KEY` works too. Without either, the saved login is used. |
 | `MACHINESTREAM_API_URL` | API base URL (default `https://api.contextstream.io`). `CONTEXTSTREAM_API_URL` works too. |
+| `MACHINESTREAM` | `off` keeps the checks Claude Code types on this machine, `on` sends them however quick they were here. In the environment, or in front of one command. |
 | `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
 | `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green` and `restore_last_green`. |
@@ -359,11 +396,13 @@ The key is never printed. Logs and error messages show a short fingerprint of it
 
 **Can this server run commands on my machine?** Not unless you set `MACHINESTREAM_LOCAL_FALLBACK=1`.
 
+**Do Codex, Cursor and the others send checks by themselves too?** Not yet: this is for Claude Code on macOS and Linux. In the others the agent calls the `check` tool.
+
 **Can it change my files?** A remote check never does. Only `restore_last_green` and `machinestream-mcp last-green restore` do, to go back to a state that passed, and they keep the files that are there first.
 
 **Where do checks run?** On Linux, in an isolated environment of your account's own. A project that needs macOS or Windows to build or test should run those checks locally.
 
-**How do I upgrade or remove it?** Run the install command again to upgrade. To remove it, delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login. What it kept is in `~/.cache/machinestream`.
+**How do I upgrade or remove it?** Run the install command again to upgrade. To remove it, run `machinestream-mcp routing off`, then delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login. What it kept is in `~/.cache/machinestream`.
 
 ## Development
 

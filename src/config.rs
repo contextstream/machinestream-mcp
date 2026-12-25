@@ -25,6 +25,9 @@ pub const ENV_CACHE_DIR: &str = "MACHINESTREAM_CACHE_DIR";
 /// `off` keeps no states that passed.
 pub const ENV_LAST_GREEN: &str = "MACHINESTREAM_LAST_GREEN";
 
+/// Set by the npm launcher for the program it starts.
+pub const ENV_LAUNCHER: &str = "MACHINESTREAM_MCP_LAUNCHER";
+
 /// The engine reads these two itself.
 const ENGINE_DEVICE_PORTAL: &str = "CONTEXTSTREAM_DEVICE_PORTAL";
 

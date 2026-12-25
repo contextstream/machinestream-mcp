@@ -840,3 +840,98 @@ async fn setup_asks_on_the_terminal_signs_in_and_enables_after_a_yes() {
     );
     assert!(fake.state.settings_changes.lock().unwrap().is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_offers_to_let_claude_code_send_its_checks() {
+    const QUESTION: &str = "Let Claude Code do that? [Y/n]";
+    let fake = Fake::start().await;
+    let with_claude_code = || {
+        let sandbox = Sandbox::new();
+        std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
+        let settings = sandbox.home.join(".claude/settings.json");
+        (sandbox, settings)
+    };
+
+    // Enter is a yes to a question that says what it means.
+    let (sandbox, settings) = with_claude_code();
+    let agreed = run_setup(&sandbox, &fake, Some(KEY), &[], Some("\n\n")).await;
+    assert_eq!(agreed.code, 0, "{}{}", agreed.stdout, agreed.stderr);
+    assert!(agreed.stdout.contains(QUESTION), "{}", agreed.stdout);
+    assert!(
+        agreed
+            .stdout
+            .contains("[ok] Claude Code: sends the checks it types to MachineStream by itself"),
+        "{}",
+        agreed.stdout
+    );
+    assert!(
+        agreed
+            .stdout
+            .contains("Ready. Restart Claude Code and work as usual"),
+        "{}",
+        agreed.stdout
+    );
+    let written: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    let hook = &written["hooks"]["PreToolUse"][0]["hooks"][0]["command"];
+    assert!(hook.as_str().unwrap().ends_with(" hook claude-code"));
+    let rule = written["permissions"]["allow"][0].as_str().unwrap();
+    assert!(rule.ends_with("machinestream-mcp check *)"), "{rule}");
+    // Asked once: the next setup finds it on.
+    let again = run_setup(&sandbox, &fake, Some(KEY), &[], Some("\n")).await;
+    assert_eq!(again.code, 0, "{}", again.stdout);
+    assert!(!again.stdout.contains(QUESTION), "{}", again.stdout);
+
+    // A no, nobody to ask, and a scripted setup leave the settings alone.
+    for (args, answers) in [
+        (&[][..], Some("\nn\n")),
+        (&[][..], Some("\n")),
+        (&["--yes"][..], None),
+        (&["--client", "claude-code"][..], None),
+    ] {
+        let (sandbox, settings) = with_claude_code();
+        let ran = run_setup(&sandbox, &fake, Some(KEY), args, answers).await;
+        assert_eq!(ran.code, 0, "{args:?}: {}", ran.stdout);
+        assert!(!settings.exists(), "{args:?}: {}", ran.stdout);
+        assert!(
+            ran.stdout.contains("machinestream-mcp routing on"),
+            "{args:?}: {}",
+            ran.stdout
+        );
+        assert_eq!(ran.stdout.contains(QUESTION), args.is_empty());
+    }
+
+    // Asked for by name.
+    let (sandbox, settings) = with_claude_code();
+    let flagged = run_setup(
+        &sandbox,
+        &fake,
+        Some(KEY),
+        &["--yes", "--route-checks"],
+        None,
+    )
+    .await;
+    assert_eq!(flagged.code, 0, "{}", flagged.stdout);
+    assert!(settings.is_file());
+
+    // Not while remote checks are off: there is nowhere to send them.
+    let off = Fake::start().await;
+    off.state
+        .enabled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (sandbox, settings) = with_claude_code();
+    let early = run_setup(
+        &sandbox,
+        &off,
+        Some(KEY),
+        &["--yes", "--route-checks"],
+        None,
+    )
+    .await;
+    assert!(!settings.exists(), "{}", early.stdout);
+    assert!(
+        early.stdout.contains("while remote checks are off"),
+        "{}",
+        early.stdout
+    );
+}

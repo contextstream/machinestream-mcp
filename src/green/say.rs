@@ -83,7 +83,7 @@ pub fn last_passed_text(last: &LastPassed, reader: Reader, now: DateTime<Utc>) -
     let age = age_text(&last.at, now);
     if last.same_files {
         return format!(
-            "This command passed on exactly these files {age}, so no change in them explains the failure. It may depend on time, order or chance."
+            "This command passed on exactly these files {age}, so no change in them explains the failure. It may depend on files git ignores, or on time, order or chance."
         );
     }
     let changed = last.changed.iter().map(|path| path_text(path));

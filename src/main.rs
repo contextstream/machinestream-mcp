@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -7,6 +8,7 @@ use machinestream_mcp::config;
 use machinestream_mcp::green::Ask;
 use machinestream_mcp::http::{self, HttpOptions};
 use machinestream_mcp::install::Client;
+use machinestream_mcp::routing;
 use machinestream_mcp::server::{MachineStream, Roots};
 use machinestream_mcp::setup_cli;
 use rmcp::ServiceExt;
@@ -45,6 +47,9 @@ enum Command {
         /// Print the sign-in link without opening a browser.
         #[arg(long)]
         no_browser: bool,
+        /// Let Claude Code send the checks it types by itself, without asking (see `routing`).
+        #[arg(long)]
+        route_checks: bool,
     },
     /// Sign in through the browser and save the login.
     Login {
@@ -79,6 +84,34 @@ enum Command {
         /// The command, after `--`.
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
+    },
+    /// Run one check remotely, or not at all: nothing runs on this machine.
+    ///
+    /// Claude Code hands the checks it types to this command (see `routing`). It ends with the
+    /// check's own exit status, or with 75 when the service did not run it.
+    Check {
+        /// Run again even if the same command already ran on exactly these files.
+        #[arg(long)]
+        fresh: bool,
+        /// The command.
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
+    },
+    /// Let Claude Code send the checks it types to MachineStream by itself, or stop it.
+    Routing {
+        #[command(subcommand)]
+        action: Option<Routing>,
+    },
+    /// Answer an editor's hook, or read the list of commands for it.
+    #[command(hide = true)]
+    Hook {
+        #[arg(value_enum)]
+        call: HookCall,
     },
     /// Show the last state that passed its checks and what changed since, or go back to it.
     ///
@@ -122,6 +155,30 @@ enum Command {
         #[arg(long)]
         any_host: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum Routing {
+    /// Turn it on in Claude Code's user settings.
+    On,
+    /// Turn it off, and take everything it added out of the settings.
+    Off,
+    /// Say what would become of a command typed in this folder, and why.
+    Why {
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum HookCall {
+    ClaudeCode,
+    Refresh,
 }
 
 /// Which kept state is meant: without either, the last one that passed.
@@ -168,6 +225,9 @@ enum LastGreen {
     /// List every state that is kept for this checkout.
     List,
 }
+
+/// A hook call longer than this is cut, and so not understood. It holds a command's output.
+const MAX_HOOK_CALL: u64 = 32 * 1024 * 1024;
 
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
@@ -219,8 +279,30 @@ fn join_command(words: &[String]) -> String {
         .join(" ")
 }
 
+/// Answer one hook call from standard input. It comes before every shell command, so nothing
+/// is set up for it that it does not need.
+fn answer_hook() {
+    let mut call = String::new();
+    let read = std::io::stdin()
+        .take(MAX_HOOK_CALL)
+        .read_to_string(&mut call);
+    if let Some(answer) = read.ok().and_then(|_| routing::claude::answer(&call)) {
+        println!("{answer}");
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::Hook {
+        call: HookCall::ClaudeCode,
+    }) = cli.command
+    {
+        if config::debug_logging() {
+            init_logging();
+        }
+        answer_hook();
+        return Ok(());
+    }
     // Before any thread starts: the engine reads its API address from the environment.
     config::export_for_engine();
     init_logging();
@@ -241,6 +323,7 @@ fn main() -> anyhow::Result<()> {
                 more_engines,
                 skip_login,
                 no_browser,
+                route_checks,
             }) => {
                 setup_cli::run(
                     &root,
@@ -251,6 +334,7 @@ fn main() -> anyhow::Result<()> {
                         enable_more_engines: more_engines,
                         skip_login,
                         no_browser,
+                        route_checks,
                     },
                 )
                 .await
@@ -276,6 +360,31 @@ fn main() -> anyhow::Result<()> {
                     },
                 )
                 .await
+            }
+            Some(Command::Check { fresh, command }) => {
+                if cli.root.is_empty() {
+                    routing::cli::check(&join_command(&command), fresh).await
+                } else {
+                    eprintln!(
+                        "check is about the folder it is run in: --root does not go with it."
+                    );
+                    2
+                }
+            }
+            Some(Command::Routing { action }) => {
+                let action = match action {
+                    None => routing::cli::Action::Show,
+                    Some(Routing::On) => routing::cli::Action::On,
+                    Some(Routing::Off) => routing::cli::Action::Off,
+                    Some(Routing::Why { command }) => {
+                        routing::cli::Action::Why(join_command(&command))
+                    }
+                };
+                routing::cli::routing(&root, action).await
+            }
+            Some(Command::Hook { .. }) => {
+                routing::cli::refresh_hints().await;
+                0
             }
             Some(Command::LastGreen { action, json }) => {
                 let action = match action {

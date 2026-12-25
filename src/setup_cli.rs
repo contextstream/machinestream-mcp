@@ -2,8 +2,9 @@
 //!
 //! It finds the MCP clients on this machine, connects the ones the person picks to this
 //! binary, signs in through the browser, shows the price and the balance, and turns remote
-//! checks on only after a yes. Answers are read from the terminal even when the command's
-//! own input is a pipe (as when an install script runs it).
+//! checks on only after a yes. Then it offers to let Claude Code send its checks by itself.
+//! Answers are read from the terminal even when the command's own input is a pipe (as when an
+//! install script runs it).
 
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::install::{self, Client, Launch, Outcome};
+use crate::routing;
 use crate::setup::{self, Login, LoginState};
 use crate::status;
 
@@ -32,6 +34,8 @@ pub struct SetupArgs {
     pub skip_login: bool,
     /// Print the sign-in link without opening a browser.
     pub no_browser: bool,
+    /// Let Claude Code send the checks it types by itself, without asking.
+    pub route_checks: bool,
 }
 
 /// Where answers come from.
@@ -141,6 +145,11 @@ pub fn pick(found: &[Client], answer: &str) -> Result<Vec<Client>, String> {
 
 fn yes(answer: Option<String>) -> bool {
     answer.is_some_and(|answer| matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// The same for a question whose answer is yes when somebody just presses Enter.
+fn yes_or_enter(answer: Option<String>) -> bool {
+    answer.as_deref() == Some("") || yes(answer)
 }
 
 /// `path` with the home folder written as `~`.
@@ -469,11 +478,43 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         }
     }
 
+    // 5. Let Claude Code send its checks by itself (only after a yes).
+    let mut sends_checks = false;
+    if ready {
+        routing::ready_again();
+        if args.route_checks || chosen.contains(&Client::ClaudeCode) {
+            let (on, said) = routing::cli::offer(args.route_checks, || {
+                !scripted
+                    && {
+                        println!("  Claude Code can send the checks it types (tests, builds, lints, type checks) to MachineStream by itself.");
+                        println!("       They run without a permission question, because they cannot touch this machine, at the price above.");
+                        yes_or_enter(
+                            asker
+                                .as_mut()
+                                .and_then(|asker| asker.ask("  Let Claude Code do that? [Y/n] ")),
+                        )
+                    }
+            });
+            step(on, &said);
+            if on {
+                routing::cli::refresh_hints().await;
+            }
+            sends_checks = on;
+        }
+    } else if args.route_checks {
+        step(false, &format!("Claude Code: runs its checks here while remote checks are off. Have them sent later with: {} routing on", routing::PROGRAM));
+    }
+
     println!();
     if let Some(proof) = repo_proof {
         println!("{proof}");
     }
-    if ready && !chosen.is_empty() {
+    if sends_checks {
+        println!("Ready. Restart Claude Code and work as usual: the checks it types run on MachineStream.");
+        if chosen.iter().any(|client| *client != Client::ClaudeCode) {
+            println!("In your other agents, say: \"Run my tests with MachineStream.\"");
+        }
+    } else if ready && !chosen.is_empty() {
         println!("Ready. Restart your agent, open a project and say: \"Run my tests with MachineStream.\"");
     } else if ready {
         println!("Ready. Connect a client with `machinestream-mcp install <client>`, then say to your agent: \"Run my tests with MachineStream.\"");
@@ -543,6 +584,11 @@ mod tests {
         assert!(!yes(Some(String::new())));
         assert!(!yes(Some("maybe".into())));
         assert!(!yes(None));
+        assert!(yes_or_enter(Some(String::new())));
+        assert!(yes_or_enter(Some("Yes".into())));
+        assert!(!yes_or_enter(Some("n".into())));
+        assert!(!yes_or_enter(Some("maybe".into())));
+        assert!(!yes_or_enter(None), "nobody answered");
     }
 
     #[test]

@@ -52,6 +52,9 @@ pub struct RunOptions {
     pub tool: &'static str,
     /// Where the files of a passing check are kept, to go back to. `None` keeps none.
     pub green: Option<GreenStore>,
+    /// Go by the list of commands kept on this machine while it is fresh, and spare the
+    /// service the question. For a process that runs one check and ends.
+    pub kept_list: bool,
 }
 
 /// What a running check says on the way.
@@ -127,6 +130,10 @@ pub struct CheckResult {
     pub reason_code: Option<&'static str>,
     /// What to do about `reason`, when there is something beyond running it locally.
     pub next_step: Option<String>,
+    /// It was turned away for what it is, so the next try would be too.
+    pub lasting: bool,
+    /// The service ran it as a build: the files it wrote are there.
+    pub built: bool,
     /// The failures the service extracted, as it describes them.
     pub failures: Vec<Value>,
     /// The engine's compact failure report, when the command failed and it has one.
@@ -165,6 +172,7 @@ struct TurnedAway {
     code: &'static str,
     reason: String,
     next_step: Option<String>,
+    lasting: bool,
 }
 
 impl TurnedAway {
@@ -173,7 +181,14 @@ impl TurnedAway {
             code,
             reason: reason.into(),
             next_step: None,
+            lasting: false,
         }
+    }
+
+    /// The next try would be turned away as well.
+    fn lasting(mut self, lasting: bool) -> Self {
+        self.lasting = lasting;
+        self
     }
 
     fn with_next(mut self, next_step: impl Into<String>) -> Self {
@@ -284,6 +299,9 @@ fn takes(tool: &HostedTool, name: &str) -> bool {
         .is_some()
 }
 
+/// Said of a run whose output came and whose result does not count.
+pub(crate) const NOT_STOOD_BY: &str = "the service did not stand by the output it sent";
+
 /// What the service's last word on a call comes to.
 #[derive(Debug)]
 enum Verdict {
@@ -311,7 +329,9 @@ fn verdict(result: Result<Value, String>, wrote: bool) -> Verdict {
     match result {
         Ok(frame) if frame.get("ran").and_then(Value::as_bool) == Some(true) => {
             match host_fault(&frame) {
-                Some(said) => Verdict::TurnedAway(TurnedAway::new("host_fault", said)),
+                Some(said) => {
+                    Verdict::TurnedAway(TurnedAway::new("host_fault", said).lasting(true))
+                }
                 None => Verdict::Ran(Box::new(frame)),
             }
         }
@@ -327,14 +347,14 @@ fn verdict(result: Result<Value, String>, wrote: bool) -> Verdict {
             });
             let reason = match (refused, wrote) {
                 (Some(reason), false) => frames::decline_explanation(&reason).to_string(),
-                (Some(reason), true) => format!(
-                    "the service did not stand by the output it sent: {}",
-                    frames::decline_explanation(&reason)
-                ),
+                (Some(reason), true) => {
+                    format!("{NOT_STOOD_BY}: {}", frames::decline_explanation(&reason))
+                }
                 (None, false) => "the service declined to run it".to_string(),
-                (None, true) => "the service did not stand by the output it sent".to_string(),
+                (None, true) => NOT_STOOD_BY.to_string(),
             };
-            Verdict::TurnedAway(TurnedAway::new("declined", reason))
+            let lasting = frames::refused_for_the_command(&frame);
+            Verdict::TurnedAway(TurnedAway::new("declined", reason).lasting(lasting))
         }
         Err(reason) if wrote => Verdict::TurnedAway(TurnedAway::new(
             "stream_ended",
@@ -497,7 +517,16 @@ async fn remote_attempt(
             *outcome = turned(away.clone());
         }
     };
-    let Some(tool) = engine.check_tool().await else {
+    let kept = if options.kept_list && !options.fresh && options.timeout_seconds.is_none() {
+        engine.kept_check_tool().await
+    } else {
+        None
+    };
+    let tool = match kept {
+        Some(tool) => Some(tool),
+        None => engine.check_tool().await,
+    };
+    let Some(tool) = tool else {
         let away = why_no_tool(engine).await;
         return all(outcomes, away);
     };
@@ -591,7 +620,7 @@ async fn remote_attempt(
     if issued.is_empty() {
         return;
     }
-    let snapshot = match pending.finish(&tool.name).await {
+    let mut snapshot = match pending.finish(&tool.name).await {
         Ok(snapshot) => snapshot,
         Err(refusal) => {
             let reason = refusal_text(&refusal)
@@ -599,6 +628,17 @@ async fn remote_attempt(
             return all(outcomes, TurnedAway::new("no_snapshot", reason));
         }
     };
+    // The checkout as git sees it, which is what is kept when a check passes.
+    let as_git_sees_it = (snapshot.target_tree.clone(), snapshot.overlay.len());
+    let mut carried = Vec::with_capacity(issued.len());
+    for call in issued {
+        let command = &specs[call.index].command;
+        match carry_type_check_inputs(&mut snapshot, &folders[call.index], command).await {
+            Ok(()) => carried.push(call),
+            Err(why) => outcomes[call.index] = turned(TurnedAway::new("declined", why)),
+        }
+    }
+    let issued = carried;
     *tree = Some(snapshot.target_tree.clone());
     *withheld = snapshot
         .withheld
@@ -651,6 +691,8 @@ async fn remote_attempt(
     }
     if let (Some(green), Some(head)) = (&options.green, head) {
         let head = head.await.unwrap_or_default();
+        (snapshot.target_tree, _) = as_git_sees_it.clone();
+        snapshot.overlay.truncate(as_git_sees_it.1);
         let (places, ran): (Vec<usize>, Vec<Ran<'_>>) = outcomes
             .iter()
             .enumerate()
@@ -672,6 +714,33 @@ async fn remote_attempt(
             last_passed[index] = answer;
         }
     }
+}
+
+/// Put into `snapshot` what a type check reads and git ignores (generated types, for example),
+/// so that it sees there what it would see here. Any other command leaves it as it is. `Err`
+/// says why the check is one for this machine.
+async fn carry_type_check_inputs(
+    snapshot: &mut CheckoutSnapshot,
+    folder: &str,
+    command: &str,
+) -> Result<(), String> {
+    let mut exact = std::mem::take(&mut snapshot.exact);
+    let before = snapshot.overlay.len();
+    let carried = snapshot
+        .carry_type_check_inputs(Some(folder), command)
+        .await;
+    // Another command of the same call may have brought some of them already.
+    let added = snapshot.overlay.split_off(before);
+    for entry in added {
+        if !snapshot.overlay.iter().any(|one| one.path == entry.path) {
+            snapshot.overlay.push(entry);
+        }
+    }
+    exact.append(&mut snapshot.exact);
+    exact.sort();
+    exact.dedup();
+    snapshot.exact = exact;
+    carried
 }
 
 /// Drive one call's stream to its result, saving the output as it arrives.
@@ -824,6 +893,8 @@ fn finish(
                 reason: None,
                 reason_code: None,
                 next_step: None,
+                lasting: false,
+                built: frame.get("engine").and_then(Value::as_str) == Some("build"),
                 failures: if exit != 0 {
                     failures_of(&frame)
                 } else {
@@ -861,6 +932,8 @@ fn finish(
                 reason: Some(turned.reason),
                 reason_code: Some(turned.code),
                 next_step: turned.next_step,
+                lasting: turned.lasting,
+                built: false,
                 failures: Vec::new(),
                 diagnostic_report: None,
                 withheld: withheld.to_vec(),
@@ -1082,6 +1155,8 @@ pub fn not_signed_in(spec: &CheckSpec) -> CheckResult {
         reason: Some("this machine is not signed in to MachineStream".to_string()),
         reason_code: Some("not_signed_in"),
         next_step: Some("Call setup to sign in.".to_string()),
+        lasting: false,
+        built: false,
         failures: Vec::new(),
         diagnostic_report: None,
         withheld: Vec::new(),
@@ -1122,6 +1197,7 @@ mod tests {
             local_fallback: false,
             tool: "check",
             green: None,
+            kept_list: false,
         }
     }
 

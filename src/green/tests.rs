@@ -299,6 +299,58 @@ async fn what_changed_since_the_command_last_passed_is_named() {
 }
 
 #[tokio::test]
+async fn how_a_commands_output_is_shown_makes_no_other_command_of_it() {
+    let project = Project::new();
+    project.write("src/lib.rs", "two\n");
+    project.check("cargo test 2>&1 | tail -20", 0).await;
+    project.write("src/lib.rs", "three\n");
+    let failed = project.check("cargo test", 101).await.unwrap();
+    assert_eq!(failed.changed, ["src/lib.rs"]);
+    assert_eq!(
+        project.check("cargo test -p api", 1).await,
+        None,
+        "another check"
+    );
+    // It mends what fails, and is found by its name.
+    let choice = project.look().await.choice.unwrap();
+    assert!(choice.failing[0].passed_then);
+    let ask = Ask {
+        command: Some("cargo test | tail -n 5".into()),
+        ..Ask::default()
+    };
+    let look = project.store.look(&project.root, &ask, None).await.unwrap();
+    assert_eq!(look.choice.unwrap().state, choice.state);
+}
+
+#[test]
+fn a_command_is_told_from_its_plain_tail() {
+    let bare = |command: &'static str| index::what_of("", command).1;
+    for command in [
+        "npm test",
+        " npm test ",
+        "npm test 2>&1",
+        "npm test | tail",
+        "npm test 2>&1 | tail -20",
+        "npm test 2>&1|tail -n 20",
+        "npm test 2>&1 | tail -n20",
+        "npm test 2>&1 | tail --lines=20",
+        "npm test 2>&1 | tail --lines 20",
+    ] {
+        assert_eq!(bare(command), "npm test", "{command}");
+    }
+    for command in [
+        "npm test || tail -5",
+        "npm test | tail -f",
+        "npm test | tail -5 log.txt",
+        "npm test | grep -c ok",
+        "npm test -- 'a | tail'",
+        "npm test > out.txt",
+    ] {
+        assert_eq!(bare(command), command);
+    }
+}
+
+#[tokio::test]
 async fn work_that_was_committed_since_is_compared_by_what_it_is() {
     let project = Project::new();
     project.write("src/lib.rs", "two\n");

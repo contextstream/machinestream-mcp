@@ -4,7 +4,7 @@
 
 `machinestream-mcp` is a small MCP server and CLI whose job is remote checks: run a build, test, lint or type-check command on MachineStream against the exact state of a checkout, and give back the command's own exit code and output. It also keeps the last states that passed, on the user's machine, so that a failure can be traced to what changed and undone.
 
-It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `last-green`, `doctor`, `install`) are the same code paths for people and CI.
+It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `check`, `routing`, `last-green`, `doctor`, `install`) are the same code paths for people and CI.
 
 ## Why the engine is shared
 
@@ -14,7 +14,7 @@ So this project depends on that repository's engine crates through Cargo git dep
 
 | Crate | What this project uses from it |
 | --- | --- |
-| `mcp-client` | The API client, device login, the checkout snapshot, the stream protocol (`frames`), command hints, account settings for remote checks, the description of the local environment |
+| `mcp-client` | The API client, device login, the checkout snapshot, the stream protocol (`frames`), command hints, how long checks took on either side (`check_routing`), account settings for remote checks, the description of the local environment |
 | `mcp-tools` | The catalog of tools the API defines (`listing_entries`, `find`, `run`), and the pieces of a streamed call (`begin_snapshot`, `call_api`, `stream_call`, `drive_stream`, `enrich_frame_diagnostics`, `format_diagnostic_report`) |
 | `mcp-session` | The session a call is made in (the working folder, workspace resolution) |
 | `mcp-types` | Shared types (configuration, tool results, errors) |
@@ -39,6 +39,13 @@ src/
     swap.rs        putting files in place, all of them or none
     git.rs         the git commands this needs
     say.rs         what it says, as text and as structured content
+  routing.rs     checks typed in a shell that go to the service by themselves: where each one runs, and why
+    line.rs        reading a shell line for its checks, and replacing them in it
+    purpose.rs     what a check does beside checking (it fixes, watches, writes a report)
+    rules.rs       the person's own deny and ask rules, and a sandbox
+    memory.rs      builds, pauses and commands that stay here
+    claude.rs      Claude Code: the entries in its settings, and its hook calls
+    cli.rs         the commands `check` and `routing`
   billing.rs     the credit estimate and the usage log
   status.rs      the readiness report
   setup.rs       sign-in state and saving the login
@@ -74,6 +81,19 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 
 Cancelling the MCP request drops the run's future, which closes its stream.
 
+## How a typed check goes there by itself
+
+Claude Code calls a hook before it runs a shell line. `machinestream-mcp hook claude-code` reads the line, finds the commands in it that the service takes (by the patterns the API publishes, kept on disk and read again in the background), decides for each one where it runs, and answers with the same line in which those checks read `machinestream-mcp check '<command>'`. Two more hooks note, after a command, how long it took here.
+
+- **The hook changes a line and decides nothing about permission.** One permission in the settings lets `machinestream-mcp check` through, and everything else on the line is judged as before. That is safe because `check` has no way to run anything here: when the service does not run a command it ends with status 75 and says so, and the shell that typed the command is the one to run it.
+- **A line does what it did, or it is left alone.** `line.rs` finds the commands of a line and gives up on what it does not follow to the end: loops, functions, something in the background, an output another program reads. A random test runs thousands of lines in bash, as typed and as changed, and compares what they print, their status and the files they leave.
+- **The service says what it takes, and `purpose.rs` what belongs here all the same.** The published patterns take `eslint . --fix`, whose fixes would be lost there. Such options are listed here, by what they do. This is the one place that knows words of particular tools. At worst it keeps a check here that could have gone.
+- **Where it was quicker.** Both sides' times come from the engine's store, which the ContextStream MCP reads and writes too. A build and the checks after it stay on one side, because the files it makes stay where it ran.
+- **It is quick.** Every shell command waits for the hook. It answers in about 5 milliseconds when nothing on the line can be a check, because it first looks whether a pattern names one of the line's programs, and compiles patterns only then.
+- **The settings file stays the person's.** Entries are added and taken out by editing the text, so order, comments and blanks stay, and the result is compared with the original before it is written.
+
+Other clients can change a command in a hook as well, but run it in a sandbox without a network, so this is for Claude Code only.
+
 ## Decisions
 
 **A turned-away check is not an error.** `isError` is true only when the tool itself failed (bad arguments, an unreadable local file). A check that failed is a result (`passed: false`). A check that was not run remotely is a routing answer (`ran: false`, the reason, the command to run locally). Agents handle both far better as results than as errors.
@@ -84,7 +104,7 @@ Cancelling the MCP request drops the run's future, which closes its stream.
 
 **Output is bounded, and never lost.** A result carries a tail (200 lines for a failing command, 30 for a passing one, a few per command in a parallel call, all adjustable) and the path of the full log. `run_output` reads the rest.
 
-**What is kept is what was checked.** A state that passed is the very snapshot the check was sent with, not a second look at the checkout after the run: somebody may have edited it meanwhile. It is the tree of the commit and the changed files on top of it, so it needs the commit but takes little room. The results of commands are matched word for word. Nothing here knows what a command does, so a state counts as a way back only for the commands that passed on it.
+**What is kept is what was checked.** A state that passed is the very snapshot the check was sent with, not a second look at the checkout after the run: somebody may have edited it meanwhile. It is the tree of the commit and the changed files on top of it, so it needs the commit but takes little room. The results of commands are matched word for word, without a `2>&1` or a `tail` at the end, which only shape what is shown. Nothing here knows what a command does, so a state counts as a way back only for the commands that passed on it.
 
 **Going back cannot lose work.** The rule is that no file is overwritten or deleted unless a copy of its present content was kept first. So the checkout is snapshotted and kept before anything is touched; a file whose content on disk is not what that copy holds is left alone and named (a withheld file, one git ignores, a change git was told not to see); and a file written to in the last moment stops the whole restore. New files are made ready in a folder of their own, so a filter that fails or a full disk ends it before the checkout is touched, and then they change places with the old ones, all of them or none. Git's own index, refs, objects and stash are never written.
 
@@ -104,15 +124,18 @@ Cancelling the MCP request drops the run's future, which closes its stream.
 
 ## Written here, on the engine's public items
 
-Three small pieces live in this repository because the engine keeps its own versions in its command-line crate, not in the library crates this project depends on:
+Four pieces live in this repository because the engine keeps its own versions in its command-line crate, not in the library crates this project depends on:
 
 - **Reading a result** (`check.rs`): whether a run is a verdict or a "run it locally" answer. It is built on the engine's public helpers (`frames::declined_reason`, `frames::decline_explanation`, `frames::display_text`).
 - **Saving the login** (`credentials.rs`). The engine's library crates hold the device login and the type of the saved file; this writes the same file.
 - **Running a command locally**, for the opt-in fallback.
+- **Handing a typed check over** (`routing.rs`). The two hooks agree through the engine's library: the same command patterns, the same store of times.
 
 ## Tests
 
 - Unit tests beside the code: result formatting, output bounding, the run store, argument validation, the credit estimate, the configuration writers, the saved login.
-- Integration tests (`tests/`) start the built binary and speak JSON-RPC to it over stdio or HTTP, against a fake API and a fake stream server on localhost. The fakes define generic tools (a `check` whose behaviour is chosen by its command, and an `echo`). They cover listing, catalog tools, a check, the cache, failures, progress, cancellation, turned-away checks, out of credits, signed out, a stream broken mid-run, parallel checks on one snapshot, setup, saved runs, the local fallback, the usage log, going back to the last state that passed, the CLI and the HTTP transport.
+- Integration tests (`tests/`) start the built binary and speak JSON-RPC to it over stdio or HTTP, against a fake API and a fake stream server on localhost. The fakes define generic tools (a `check` whose behaviour is chosen by its command, and an `echo`). They cover listing, catalog tools, a check, the cache, failures, progress, cancellation, turned-away checks, out of credits, signed out, a stream broken mid-run, parallel checks on one snapshot, setup, saved runs, the local fallback, the usage log, going back to the last state that passed, checks that Claude Code sends by itself, the CLI and the HTTP transport.
+- `tests/routing.rs` does what Claude Code does: it calls the hook in the settings, runs the line it gets back in bash, and calls the hooks after it.
+- The random test of shell lines is in `routing/line_tests.rs`. `ROUTING_ROUNDS=4000 cargo test --lib handing_checks_over` runs more of it, and `ROUTING_SEED` starts it elsewhere.
 - The tests of `green.rs` work on real git checkouts: bytes, modes and links before and after, with the repository's own files compared too. One of them does random things to a checkout and goes back and forth in between. `LAST_GREEN_ROUNDS=500 cargo test --lib no_mixture` runs more of it, and `LAST_GREEN_SEED` starts it elsewhere.
 - A live end-to-end test (`tests/e2e_live.rs`, ignored by default) runs a real check through the stdio interface.

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::config::{self, KeySource, Settings};
 use crate::engine::Engine;
 use crate::format::{age_text, seconds_text};
+use crate::routing;
 use crate::runlog::{RunRecord, RunStore};
 
 /// Runs shown in a status.
@@ -95,6 +96,9 @@ pub struct Status {
     pub language_ids: Vec<String>,
     pub recent: Vec<RunRecord>,
     pub local_fallback: bool,
+    /// Whether Claude Code hands the checks it types over by itself. `None` where that says
+    /// nothing: without Claude Code, or in another client.
+    pub sends_checks: Option<bool>,
 }
 
 impl Status {
@@ -141,6 +145,7 @@ impl Status {
             language_ids: local_language_ids(folder),
             recent,
             local_fallback: config::local_fallback_enabled(),
+            sends_checks: None,
         }
     }
 
@@ -283,6 +288,16 @@ impl Status {
                     .to_string(),
             );
         }
+        match self.sends_checks {
+            Some(true) => lines.push(
+                "Claude Code: sends the checks it types to MachineStream by itself.".to_string(),
+            ),
+            Some(false) => lines.push(format!(
+                "Claude Code: runs the checks it types on this machine. The user can have them sent by themselves with: {}",
+                routing::cli::turn_on_command()
+            )),
+            None => {}
+        }
         if !self.recent.is_empty() {
             lines.push("Recent runs, each on the files as they were then:".to_string());
             let now = chrono::Utc::now();
@@ -346,6 +361,7 @@ impl Status {
                 })),
             },
             "local_fallback": self.local_fallback,
+            "claude_code_sends_checks": self.sends_checks,
             "recent_runs": self.recent.iter().map(|run| json!({
                 "run_id": run.id,
                 "command": run.command,
@@ -378,6 +394,7 @@ pub fn output_schema() -> Value {
             "extra_languages": {"type": "array", "items": {"type": "string"}},
             "checkout": {"type": "object"},
             "local_fallback": {"type": "boolean"},
+            "claude_code_sends_checks": {"anyOf": [{"type": "boolean"}, {"type": "null"}], "description": "Whether checks typed in Claude Code's shell are sent to MachineStream by themselves."},
             "recent_runs": {"type": "array", "items": {"type": "object"}},
             "next_step": {"type": "string"}
         },
@@ -464,6 +481,7 @@ mod tests {
             language_ids: vec!["rust".into()],
             recent: Vec::new(),
             local_fallback: false,
+            sends_checks: None,
         }
     }
 

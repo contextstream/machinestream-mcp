@@ -206,6 +206,7 @@ pub async fn save_login(access_token: &str, api_url: &str) -> Result<Option<Stri
     })?;
     credentials::write(&api_key, api_url, email.as_deref())
         .map_err(|error| format!("signed in, but the login could not be saved ({error})"))?;
+    crate::routing::ready_again();
     Ok(email)
 }
 

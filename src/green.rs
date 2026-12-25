@@ -349,7 +349,8 @@ async fn last_passed(
     now: &CheckoutSnapshot,
     run: &Ran<'_>,
 ) -> Option<LastPassed> {
-    let (seen, state) = index.last_pass(line, |seen| seen.what() == (run.cwd, run.command))?;
+    let what = index::what_of(run.cwd, run.command);
+    let (seen, state) = index.last_pass(line, |seen| seen.what() == what)?;
     let same_files = state.tree == now.target_tree;
     let found = if same_files {
         Vec::new()

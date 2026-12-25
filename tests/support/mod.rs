@@ -150,7 +150,7 @@ fn catalog(state: &FakeState) -> Value {
             "annotations": {"readOnlyHint": false, "idempotentHint": true},
             "transport": {"kind": "stream"},
             "attachments": ["checkout_snapshot"],
-            "command_hints": {"argument": "command", "cwd_argument": "cwd", "patterns": ["^fixture\\b"]}
+            "command_hints": {"argument": "command", "cwd_argument": "cwd", "patterns": ["^(fixture|npx tsc)( [^ |&;<>]+)*$"]}
         },
         {
             "name": "echo",

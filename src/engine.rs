@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mcp_client::command_hints;
 use mcp_client::remote_checks::RemoteChecks;
 use mcp_client::ContextStreamClient;
 use mcp_session::SessionManager;
@@ -20,6 +21,9 @@ use crate::config::{key_fingerprint, Settings};
 
 /// How long an account's settings (on or off, price, balance) are reused.
 const STATUS_TTL: Duration = Duration::from_secs(120);
+
+/// How long a run waits for the list of commands the service takes.
+const HINTS_WAIT: Duration = Duration::from_millis(2500);
 
 /// The name of the catalog tool that runs a command.
 pub const CHECK_TOOL: &str = "check";
@@ -113,6 +117,38 @@ impl Engine {
     /// The catalog's tool for running a command, when the account has one.
     pub async fn check_tool(&self) -> Option<HostedTool> {
         hosted_tools::find(&self.gate, &self.client, &self.session, CHECK_TOOL).await
+    }
+
+    /// The tool for running a command as the list of commands kept on this machine describes
+    /// it, which the service is asked for only when it is a few minutes old.
+    pub async fn kept_check_tool(&self) -> Option<HostedTool> {
+        let hints = self.command_hints(HINTS_WAIT).await?;
+        let kept = hints.tool_named(CHECK_TOOL)?;
+        if kept.transport != "stream" {
+            return None;
+        }
+        Some(HostedTool {
+            name: kept.name.clone(),
+            title: None,
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            annotations: None,
+            transport: hosted_tools::Transport::Stream,
+            attachments: kept
+                .attachments
+                .iter()
+                .filter(|name| *name == "checkout_snapshot")
+                .map(|_| hosted_tools::Attachment::CheckoutSnapshot)
+                .collect(),
+            command_hints: Some(kept.hints.clone()),
+        })
+    }
+
+    /// Which commands the service takes from this account. Read from this machine while it is
+    /// fresh, and kept here when it is read from the service, waiting at most `wait` for it.
+    pub async fn command_hints(&self, wait: Duration) -> Option<command_hints::Cache> {
+        let identity = command_hints::local_identity(&self.api_key);
+        hosted_tools::command_hints_for_run(&self.client, &self.session, &identity, wait).await
     }
 
     /// The catalog's tool called `name`.

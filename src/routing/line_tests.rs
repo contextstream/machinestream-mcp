@@ -1,0 +1,576 @@
+use std::path::Path;
+
+use super::*;
+
+/// What the service of these tests takes: `fixture` with plain words, after a `cd` into a
+/// relative folder, several of them after one another, and with a `tail` at the end. One that
+/// fixes files belongs on this machine.
+fn takes(command: &str, _folder: Option<&Path>) -> Takes {
+    use std::sync::OnceLock;
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    let taken = PATTERN
+        .get_or_init(|| {
+            let one = "([A-Z]+=[a-z0-9]+ )*(timeout [0-9]+ )?fixture( [A-Za-z0-9:._=-]+| '[a-z ]+')*";
+            regex::Regex::new(&format!(
+                r"^(cd [a-z][a-z/]* && )?{one}( && {one})*( 2>&1)?( ?\| ?tail( -n ?[0-9]+| -[0-9]+)?)?$"
+            ))
+            .unwrap()
+        })
+        .is_match(command);
+    match taken {
+        false => Takes::No,
+        true if command.contains("--fix") => Takes::InPieces,
+        true => Takes::Yes,
+    }
+}
+
+const HERE: &str = "/work/project";
+
+/// The line with every check that is handed over in brackets.
+fn marked(line: &str) -> String {
+    match checks(line, Path::new(HERE), &takes) {
+        Some(mut found) => {
+            found.retain(|check| check.here.is_none());
+            replaced(line, &found, &|command| format!("[{command}]"))
+        }
+        None => format!("NOT FOLLOWED {line}"),
+    }
+}
+
+#[test]
+fn a_check_is_found_wherever_it_stands() {
+    for (line, expected) in [
+        ("fixture pass", "[fixture pass]"),
+        ("  fixture pass  ", "  [fixture pass]  "),
+        ("cd web && fixture pass", "[cd web && fixture pass]"),
+        (
+            "fixture pass 2>&1 | tail -5",
+            "[fixture pass 2>&1 | tail -5]",
+        ),
+        // A folder the service cannot be told about stays the shell's to enter.
+        (
+            "cd /work/project/web && fixture pass 2>&1 | tail -20",
+            "cd /work/project/web && [fixture pass 2>&1 | tail -20]",
+        ),
+        (
+            "cd /work/project/web && fixture lint && fixture test",
+            "cd /work/project/web && [fixture lint && fixture test]",
+        ),
+        (
+            "cd \"$ROOT\" && fixture pass",
+            "cd \"$ROOT\" && [fixture pass]",
+        ),
+        // Only the check, with the commands around it as they were.
+        (
+            "sed -i s/a/b/ x.rs && fixture lint; fixture test 2>&1 | grep -c ok",
+            "sed -i s/a/b/ x.rs && [fixture lint]; [fixture test] 2>&1 | grep -c ok",
+        ),
+        (
+            "fixture pass; echo \"exit: $?\"",
+            "[fixture pass]; echo \"exit: $?\"",
+        ),
+        ("fixture pass || true", "[fixture pass] || true"),
+        ("! fixture pass", "! [fixture pass]"),
+        ("time fixture pass", "time [fixture pass]"),
+        (
+            "if fixture pass; then echo yes; else echo no; fi",
+            "if [fixture pass]; then echo yes; else echo no; fi",
+        ),
+        ("(cd web && fixture pass)", "(cd web && [fixture pass])"),
+        (
+            "(cd web && fixture pass) 2>&1 | tail -3",
+            "(cd web && [fixture pass]) 2>&1 | tail -3",
+        ),
+        (
+            "{ fixture pass; } && echo done",
+            "{ [fixture pass]; } && echo done",
+        ),
+        (
+            "# Run them all\ncd /srv/app\nfixture lint\nfixture test",
+            "# Run them all\ncd /srv/app\n[fixture lint]\n[fixture test]",
+        ),
+        ("CI=1 fixture pass && ls", "[CI=1 fixture pass] && ls"),
+        ("fixture pass < /dev/null", "[fixture pass] < /dev/null"),
+        ("fixture pass 2>/dev/null", "[fixture pass] 2>/dev/null"),
+        (
+            "fixture pass > out.log 2>&1",
+            "[fixture pass] > out.log 2>&1",
+        ),
+        ("fixture pass &> out.log", "[fixture pass] &> out.log"),
+        (
+            "fixture \\\n  pass \\\n  --all; ls",
+            "[fixture pass --all]; ls",
+        ),
+        (
+            "cat > a.txt <<'EOF'\nfixture not a command; (\nEOF\nfixture pass",
+            "cat > a.txt <<'EOF'\nfixture not a command; (\nEOF\n[fixture pass]",
+        ),
+        (
+            "set -euo pipefail; fixture pass",
+            "set -euo pipefail; [fixture pass]",
+        ),
+        (
+            "export PATH=/opt/bin:$PATH && fixture pass",
+            "export PATH=/opt/bin:$PATH && [fixture pass]",
+        ),
+        ("fixture -t 'adds two' ; ls", "[fixture -t 'adds two'] ; ls"),
+        // Each on its own, when one of them belongs here.
+        (
+            "cd web && fixture --fix && fixture pass",
+            "cd web && [fixture --fix] && [fixture pass]",
+        ),
+        (
+            "cd /srv/web && fixture pass && fixture --fix 2>&1 | tail -3",
+            "cd /srv/web && [fixture pass] && [fixture --fix] 2>&1 | tail -3",
+        ),
+        // The service puts the packages in place there by itself.
+        ("npm ci && fixture build", "npm ci && [fixture build]"),
+    ] {
+        assert_eq!(marked(line), expected, "{line}");
+    }
+}
+
+#[test]
+fn a_line_that_counts_on_this_shell_or_this_machine_stays_as_typed() {
+    for line in [
+        // Not one of the service's.
+        "ls -la",
+        "git commit -m 'fixture pass'",
+        "echo fixture pass",
+        // Read from somewhere, or written where another program reads.
+        "yes | fixture pass",
+        "fixture pass < answers.txt",
+        "fixture pass <<< yes",
+        "fixture pass | node read.js",
+        "fixture pass | jq .",
+        "fixture pass 2>&1 | tee log | python3 read.py",
+        "fixture pass > out.txt",
+        "fixture pass 2> errors.txt",
+        "fixture --reporter=json > out.json 2>&1",
+        // What came before it is known to this shell alone.
+        "export TOKEN=x && fixture pass",
+        "source .env && fixture pass",
+        ". ./env.sh; fixture pass",
+        "set -a; X=1; fixture pass",
+        "docker compose up -d && fixture pass",
+        "npx prisma generate && fixture pass",
+        "npm run codegen; fixture pass 2>&1 | tail -5",
+        // A build whose files the rest of the line wants, and what follows it.
+        "fixture build && node dist/main.js",
+        "rm -rf dist && fixture build",
+        "fixture build && cp -r dist /srv && fixture test",
+        // Written into the middle of a word, or into another command.
+        "OUT=$(fixture pass)",
+        "bash -c 'fixture pass'",
+        "nohup fixture pass",
+    ] {
+        assert_eq!(marked(line), line);
+    }
+}
+
+#[test]
+fn what_the_reader_does_not_follow_it_says_nothing_about() {
+    for line in [
+        "fixture pass &",
+        "npm run dev & fixture pass",
+        "for i in 1 2 3; do fixture pass; done",
+        "while ! fixture pass; do sleep 1; done",
+        "until curl -s localhost; do sleep 1; done; fixture pass",
+        "case $1 in a) fixture pass;; esac",
+        "run() { fixture pass; }; run",
+        "function run { fixture pass; }; run",
+        "fixture 'pass",
+        "fixture pass; echo \"open",
+        "cat <<EOF\nfixture pass",
+        "(fixture pass",
+        "fixture pass)",
+        "{ fixture pass; } > out.txt",
+        "(fixture pass) | node read.js",
+        "&& fixture pass",
+        "((fixture + 1)); fixture pass",
+        "",
+    ] {
+        assert_eq!(
+            checks(line, Path::new(HERE), &takes),
+            None,
+            "{line} is left alone"
+        );
+    }
+}
+
+#[test]
+fn a_line_says_what_keeps_a_check_here() {
+    let here = |line: &str| -> Vec<Option<Here>> {
+        let found = checks(line, Path::new(HERE), &takes).unwrap();
+        found.into_iter().map(|check| check.here).collect()
+    };
+    assert_eq!(
+        here("fixture a; source .env; fixture b"),
+        [None, Some(Here::CountsOnIt)]
+    );
+    assert_eq!(
+        here("fixture a; fixture build; node dist/x.js; fixture b"),
+        [None, Some(Here::FilesWanted), Some(Here::FilesWanted)]
+    );
+    assert!(here("ls -la").is_empty());
+}
+
+#[test]
+fn the_programs_of_a_line_are_named_without_what_stands_around_them() {
+    assert_eq!(
+        programs("cd web && X=1 npm test 2>&1 | tail -5; ./bin/run.sh; echo $?"),
+        Some(vec!["npm", "run.sh"])
+    );
+    assert_eq!(programs("echo hi | wc -l"), Some(vec![]));
+    assert_eq!(programs("npm test &"), None);
+    assert_eq!(
+        commands("a 'b c' && d | e"),
+        [vec!["a", "'b c'"], vec!["d"], vec!["e"]]
+    );
+    assert_eq!(
+        commands("npm start & wait-on x"),
+        [["npm", "start", "&", "wait-on", "x"]]
+    );
+}
+
+#[test]
+fn a_build_that_nothing_else_wants_is_handed_over() {
+    assert_eq!(
+        marked("cd /srv/app && fixture build"),
+        "cd /srv/app && [fixture build]"
+    );
+    assert_eq!(
+        marked("fixture build; echo $?; git status"),
+        "[fixture build]; echo $?; git status"
+    );
+    // The checks before the build still go.
+    assert_eq!(
+        marked("fixture lint && fixture build; ls dist; fixture test"),
+        "[fixture lint] && fixture build; ls dist; fixture test"
+    );
+    assert!(builds("npm run build:prod") && builds("tsc --build"));
+    assert!(!builds("npm test -- packages/one") && !builds("cargo test"));
+}
+
+#[test]
+fn a_check_knows_its_folder_when_the_line_says_it_plainly() {
+    let folders = |line: &str| -> Vec<Option<String>> {
+        checks(line, Path::new(HERE), &takes)
+            .unwrap()
+            .into_iter()
+            .map(|check| {
+                check
+                    .folder
+                    .map(|folder| folder.to_string_lossy().into_owned())
+            })
+            .collect()
+    };
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(folders("ls; fixture a"), [some("/work/project")]);
+    assert_eq!(folders("cd /srv/app && fixture a"), [some("/srv/app")]);
+    assert_eq!(
+        folders("cd 'my app'; ls; fixture a"),
+        [some("/work/project/my app")]
+    );
+    assert_eq!(
+        folders("(cd web && fixture a; ls); (cd api; fixture b; ls); fixture c; ls"),
+        [
+            some("/work/project/web"),
+            some("/work/project/api"),
+            some("/work/project")
+        ]
+    );
+    assert_eq!(folders("cd $HOME/x && ls && fixture a"), [None]);
+    assert_eq!(folders("cd a || cd b; fixture a"), [None]);
+    assert_eq!(
+        folders("cd a; cd ../b; ls; fixture a"),
+        [some("/work/project/a/../b")]
+    );
+}
+
+#[test]
+fn a_check_is_alone_when_nothing_else_takes_time() {
+    let alone = |line: &str| -> Vec<bool> {
+        checks(line, Path::new(HERE), &takes)
+            .unwrap()
+            .into_iter()
+            .map(|check| check.alone)
+            .collect()
+    };
+    assert_eq!(alone("fixture a"), [true]);
+    assert_eq!(alone("cd /srv && fixture a 2>&1 | grep x; echo $?"), [true]);
+    assert_eq!(alone("npm ci && fixture a"), [false]);
+    assert_eq!(alone("sleep 3; fixture a"), [false]);
+    assert_eq!(alone("X=$(slow); fixture a"), [false]);
+    assert_eq!(alone("ls; fixture a; fixture b"), [false, false]);
+}
+
+/// Whatever the line, handing its checks over changes nothing but where they run: the same
+/// output, the same exit status, the same files. Random lines are run by bash as they are and
+/// as they are changed, with a stand-in that runs what it is handed.
+#[cfg(unix)]
+mod random {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A small generator of its own: the same seed gives the same lines everywhere.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % sides as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+            of[self.roll(of.len())]
+        }
+    }
+
+    const CHECKS: &[&str] = &[
+        "fixture pass",
+        "fixture fail",
+        "fixture pass --all",
+        "X=1 fixture show",
+        "fixture  pass   'two words'",
+        "fixture \\\n  fail",
+        "timeout 5 fixture pass",
+        "fixture build",
+    ];
+    const OTHERS: &[&str] = &[
+        "echo one",
+        "echo 'a; fixture pass' \"b && (c\"",
+        "true",
+        "false",
+        "ls",
+        "cat fixed.txt",
+        "printf '%s\\n' \"$(fixture pass)\"",
+        "echo \"in $(basename \"$PWD\")\"",
+        "X=2",
+        "export X=3",
+        "touch made.txt",
+        "test -f made.txt",
+        "grep -c fix fixed.txt",
+        "echo ${X:-none}",
+        "echo `fixture pass`",
+        "cd web",
+        "cd ..",
+        "cat <<'EOF'\nfixture pass; ( \" \nEOF\n",
+        "cat <<-EOF | sort\n\tb\n\ta\n\tEOF\n",
+        "[ -d web ]",
+        "echo x > written.txt",
+    ];
+    const ENDS: &[&str] = &[
+        "",
+        "",
+        "",
+        " 2>&1",
+        " 2>/dev/null",
+        " >/dev/null 2>&1",
+        " > out.txt 2>&1",
+        " &> out.txt",
+        " < /dev/null",
+        " > only.txt",
+        " 2>&1 | tail -2",
+        " | tail -n 1",
+        " | cat",
+        " 2>&1 | grep -v two | sort",
+        " |& cat -n",
+        " | wc -c",
+        " > data.json 2>&1",
+    ];
+    /// Ends that show it when errors come with the output: left out where the stand-in sends
+    /// both as one, which is all right for the filters and is tested above.
+    const TELLS_THEM_APART: &[&str] = &[" 2>/dev/null", " | tail -n 1", " | wc -c"];
+    const JOINS: &[&str] = &[
+        " && ",
+        " || ",
+        "; ",
+        "\n",
+        " ; ",
+        " &&\n",
+        ";",
+        "\n\n# fixture pass (\n",
+    ];
+
+    fn item(dice: &mut Dice, depth: usize, one_stream: bool) -> String {
+        let mut end = dice.pick(ENDS);
+        if one_stream && TELLS_THEM_APART.contains(&end) {
+            end = "";
+        }
+        match dice.roll(12) {
+            0..=4 => format!("{}{end}", dice.pick(CHECKS)),
+            5..=8 => dice.pick(OTHERS).to_string(),
+            9 if depth < 2 => {
+                let after = dice.pick(&["", "", " 2>&1 | cat", " | sort"]);
+                format!("({}){after}", list(dice, depth + 1, one_stream).trim_end())
+            }
+            10 if depth < 2 => format!("{{ {}\n}}", list(dice, depth + 1, one_stream)),
+            11 if depth < 2 => format!(
+                "if {}\nthen {}\nelse {}\nfi",
+                item(dice, 2, one_stream),
+                list(dice, 2, one_stream),
+                item(dice, 2, one_stream)
+            ),
+            _ => format!("! {}", dice.pick(CHECKS)),
+        }
+    }
+
+    fn list(dice: &mut Dice, depth: usize, one_stream: bool) -> String {
+        let mut line = item(dice, depth, one_stream);
+        for _ in 0..dice.roll(4) {
+            // A here-document ends its own line.
+            let join = if line.ends_with('\n') {
+                ""
+            } else {
+                dice.pick(JOINS)
+            };
+            line.push_str(join);
+            line.push_str(&item(dice, depth, one_stream));
+        }
+        line
+    }
+
+    struct Room {
+        dir: tempfile::TempDir,
+    }
+
+    impl Room {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = |name: &str, text: &str| {
+                let path = bin.join(name);
+                std::fs::write(&path, text).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            // Says what it was given and where, on both streams, and ends as it is told.
+            script(
+                "fixture",
+                "#!/bin/bash\necho \"fixture $* in $(basename \"$PWD\") X=$X\"\necho \"errors of $1\" >&2\n[ \"$1\" = build ] && echo built > built.txt\n[ \"$1\" != fail ]\n",
+            );
+            // Run what they are handed, without what only the shell of the line knows. The second
+            // sends output and errors as one stream, as the service does.
+            let first =
+                "#!/bin/bash\n[ $# = 1 ] || { echo \"handed $# words\"; exit 99; }\nunset X\n";
+            script("handed", &format!("{first}exec bash -c \"$1\"\n"));
+            script("handed-one", &format!("{first}exec bash -c \"$1\" 2>&1\n"));
+            Self { dir }
+        }
+
+        /// Run `line` in a fresh folder: its exit status, its output and errors as sorted
+        /// lines, and the files it left.
+        fn run(&self, name: &str, line: &str) -> (Option<i32>, Vec<String>, Vec<String>) {
+            // Deep enough for every `cd ..` of a line.
+            let top = self.dir.path().join(name);
+            let folder = top.join("1/2/3/4/5/6/7/8/9/10/11/12/project");
+            std::fs::create_dir_all(folder.join("web")).unwrap();
+            for place in [&folder, &folder.join("web")] {
+                std::fs::write(place.join("fixed.txt"), "a fixed line\n").unwrap();
+            }
+            let path = format!(
+                "{}:{}",
+                self.dir.path().join("bin").display(),
+                std::env::var("PATH").unwrap()
+            );
+            let done = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(line)
+                .current_dir(&folder)
+                .env("PATH", path)
+                .env_remove("X")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let sorted = |text: &str| {
+                let mut lines: Vec<&str> = text.lines().collect();
+                lines.sort_unstable();
+                lines.join("\n")
+            };
+            // Bash names the line it was at, and a command written over two is handed over in one.
+            let place = regex::Regex::new(r"line \d+:").unwrap();
+            let mut said: Vec<String> = [&done.stdout, &done.stderr]
+                .iter()
+                .flat_map(|bytes| {
+                    String::from_utf8_lossy(bytes)
+                        .lines()
+                        .map(|line| place.replace(line, "line:").into_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            said.sort();
+            let mut files = Vec::new();
+            let mut open: Vec<PathBuf> = vec![top.clone()];
+            while let Some(place) = open.pop() {
+                for path in std::fs::read_dir(&place)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                {
+                    if path.is_dir() {
+                        open.push(path);
+                    } else {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        let name = path.strip_prefix(&top).unwrap().display();
+                        files.push(format!("{name}: {}", sorted(&text)));
+                    }
+                }
+            }
+            files.sort();
+            (done.status.code(), said, files)
+        }
+    }
+
+    fn number(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    #[test]
+    fn handing_checks_over_changes_nothing_but_where_they_run() {
+        let room = Room::new();
+        let seed = number("ROUTING_SEED", 1);
+        let (mut handed, mut left) = (0, 0);
+        for round in 0..number("ROUTING_ROUNDS", 250) {
+            let mut dice = Dice((seed + round).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            for _ in 0..8 {
+                dice.roll(2);
+            }
+            let one_stream = dice.roll(2) == 0;
+            let line = list(&mut dice, 0, one_stream);
+            let mut found = checks(&line, Path::new(HERE), &takes).unwrap_or_default();
+            found.retain(|check| check.here.is_none());
+            if found.is_empty() {
+                left += 1;
+                continue;
+            }
+            handed += 1;
+            let stand_in = if one_stream { "handed-one" } else { "handed" };
+            let changed = replaced(&line, &found, &|command| {
+                format!(
+                    "{stand_in} {}",
+                    mcp_client::command_hints::shell_quote(command)
+                )
+            });
+            let before = room.run(&format!("{round}-before"), &line);
+            let after = room.run(&format!("{round}-after"), &changed);
+            assert_eq!(
+                after,
+                before,
+                "ROUTING_SEED={} ROUTING_ROUNDS=1\n--- as typed:\n{line}\n--- changed:\n{changed}",
+                seed + round
+            );
+        }
+        assert!(
+            handed > left / 4,
+            "{handed} lines were changed, {left} were not"
+        );
+    }
+}
