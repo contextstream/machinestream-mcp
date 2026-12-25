@@ -168,6 +168,32 @@ fn no_program_is_looked_for_where_an_agent_can_write() {
 }
 
 #[test]
+fn settings_that_start_a_program_are_known() {
+    let plain = "[core]\n\tbare = false\n\thooksPath = .husky/_\n[remote \"origin\"]\n\turl = git@example.com:a/b.git\n[branch \"main\"]\n\tremote = origin\n";
+    let lfs = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n";
+    for text in ["", plain, lfs, &format!("{plain}{lfs}# mine\n")] {
+        assert!(settings_start_nothing(text), "{text}");
+    }
+    for text in [
+        "[filter \"x\"]\n\tclean = ./clean.sh\n",
+        "[Filter \"x\"] clean = ./clean.sh\n",
+        "[ filter \"x\" ]\n process = tool\n",
+        "[filter \"lfs\"]\n\tclean = git-lfs clean; ./other.sh\n",
+        "[include]\n\tpath = ../.gitconfig\n",
+        "[includeIf \"gitdir:~/work/\"]\n\tpath = ../x\n",
+    ] {
+        assert!(!settings_start_nothing(text), "{text}");
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let git = folder.path().join(".git");
+    std::fs::create_dir_all(git.join("worktrees/one")).unwrap();
+    std::fs::write(git.join("config"), plain).unwrap();
+    assert!(git_starts_nothing(folder.path()));
+    std::fs::write(git.join("worktrees/one/config.worktree"), "[include]\n").unwrap();
+    assert!(!git_starts_nothing(folder.path()));
+}
+
+#[test]
 fn a_repository_inside_the_checkout_is_another_one() {
     let folder = tempfile::tempdir().unwrap();
     let top = folder.path().join("project");

@@ -25,11 +25,11 @@ We will acknowledge the report, confirm its scope, coordinate a fix and its disc
 - **Checks that Codex sends by itself.** Only when you turn it on, it adds one hook to `~/.codex/hooks.json`, which Codex runs once you have trusted it there. Codex runs commands in a sandbox, and hooks outside it. So this hook does as little as it can for an agent that is inside:
 
   - It runs nothing of the line. It sends a check to the service, as `check` does, and puts a command on the line that shows the result. Codex then runs that line in its sandbox and with its own approvals.
-  - It sends the checkout that the session is in, and no other. Codex keeps the `.git` of that one from being written. An agent could make a repository of its own in a subfolder, with settings that have git start a program, so a check there stays on the line. Git is also told not to start a program that watches files, and no hooks.
+  - It sends the checkout that the session is in, and no other. Codex keeps the `.git` of that one from being written. An agent could make a repository of its own in a subfolder, with settings that have git start a program, so a check there stays on the line. So it does when the settings of the session's own repository name a filter (other than Git LFS) or take in another file. Git is also told not to start a program that watches files, and no hooks.
   - It asks tools for their version, as described above. They are looked for where your own shell finds them, and never in the checkout or in a folder for temporary files. A variable that the line sets, and that could have a tool load a file (`NODE_OPTIONS=--require ...`), keeps the check on the line.
   - A `prefix_rule` of yours that forbids a command, or asks about it, keeps it on the line, and so does a file of rules that cannot be read.
 
-  In a session without a sandbox the first, the third and the fourth hold as well.
+  This holds in every session: Codex does not tell a hook whether there is a sandbox. The `check` tool of this server is another matter. Like any MCP server, it runs outside the sandbox and does what it is asked in the folder it is given.
 - **Secrets on a command line.** A command with what looks like a secret on it (`STRIPE_SECRET_KEY=sk_live_... npm test`, `npm test -- --token=...`) is not sent, by any tool, and the secret is not written to any of this program's files. It is known by the name of its variable or option, or by how such keys begin. That is a guess, so do not count on it alone.
 - **Commands.** The server sends commands to the service. It runs a command on your machine only when you set `MACHINESTREAM_LOCAL_FALLBACK=1`, and never over HTTP.
 

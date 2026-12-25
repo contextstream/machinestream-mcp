@@ -283,12 +283,20 @@ async fn nothing_of_an_agents_making_is_started_outside_the_sandbox() {
     assert_eq!(typed.line, "cd made && fixture gate");
     assert!(!mark.exists(), "the agent's program ran");
     assert_eq!(desk.there(), 0);
-    // Where there is no sandbox there is nothing to get out of.
+    // Codex says so of a session that asks for nothing, with a sandbox and without.
     desk.mode = "bypassPermissions";
     let typed = desk.types_in("fixture gate", &made).await;
-    assert_eq!(typed.marked(), "['fixture gate']");
-    assert!(!mark.exists(), "git was told to start nothing");
+    assert_eq!(typed.line, "fixture gate");
+    assert!(!mark.exists(), "the agent's program ran");
+    assert!(desk.types("fixture echo y").await.marked().contains('['));
     desk.mode = "default";
+    // Settings that take in a file of the checkout can become anything.
+    let config = desk.sandbox.project.join(".git/config");
+    let own = std::fs::read_to_string(&config).unwrap();
+    let more = format!("{own}[include]\n\tpath = ../settings\n");
+    std::fs::write(&config, more).unwrap();
+    assert_eq!(desk.types("fixture echo z").await.line, "fixture echo z");
+    std::fs::write(&config, own).unwrap();
     // The person's own rules hold for the line as it was typed.
     let rules = desk.sandbox.home.join(".codex/rules");
     std::fs::create_dir_all(&rules).unwrap();

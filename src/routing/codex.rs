@@ -5,11 +5,13 @@
 //! Codex runs the line, in its sandbox and with its own approvals, with what came of the check
 //! on it. What the service does not run stays on the line as typed.
 //!
-//! Whatever this hook does, it does outside the sandbox, for an agent inside it. So:
+//! Whatever this hook does, it does outside the sandbox, for an agent inside it. Codex does not
+//! say whether there is one (`permission_mode` is about approvals alone), so this always holds:
 //!
 //! - A check goes only from the checkout that the session is in. Codex keeps its `.git` from
 //!   being written. An agent could make another repository inside it, with settings that have
-//!   git start a program, and git is what reads a checkout.
+//!   git start a program, and git is what reads a checkout. Where the settings of the
+//!   session's own do that, or take in another file, nothing goes either.
 //! - A tool that is asked for its version is one that the person's own shell finds, outside the
 //!   checkout and the folders for temporary files, and nothing that the line sets can make it
 //!   load a file.
@@ -26,7 +28,7 @@ use super::line;
 use super::settings::{Entries, Entry, SettingsFile, State};
 use super::{Machine, Memory, Stays, Switch};
 use crate::config::Settings;
-use crate::own_programs::checkout_of;
+use crate::own_programs::{self, checkout_of};
 use crate::{ready, routing::purpose};
 
 /// Where Codex keeps its files, when that is not `~/.codex`.
@@ -105,8 +107,8 @@ pub fn answer(call: &str) -> Option<String> {
     }
     // Codex starts a hook in the session's folder, wherever the command runs.
     let session = std::env::current_dir().ok()?;
-    let sandboxed = call["permission_mode"] != "bypassPermissions";
-    let may_go = |folder: &Path| !sandboxed || is_in_the_same_checkout(folder, &session);
+    let may_go =
+        |folder: &Path| is_in_the_same_checkout(folder, &session) && git_starts_nothing(&session);
     let machine = Machine::read(&Settings::resolve())?;
     let forbidden = || a_rule_means(line, &session);
     let mut steps = match machine.ahead(line, &cwd) {
@@ -125,7 +127,7 @@ pub fn answer(call: &str) -> Option<String> {
     };
     let last = steps
         .iter()
-        .position(|step| !may_go(&step.folder) || (sandboxed && loads_a_file(step)));
+        .position(|step| !may_go(&step.folder) || loads_a_file(step));
     steps.truncate(last.unwrap_or(steps.len()));
     for step in &mut steps {
         // Before what the line sets, which comes after it.
@@ -142,8 +144,7 @@ pub fn answer(call: &str) -> Option<String> {
     }
     let program = super::shell_word(&std::env::current_exe().ok()?);
     let shell = match call["session_id"].as_str().and_then(variables_of) {
-        Some(variables) if sandboxed => Shell::Known(without_own(variables, &session)),
-        Some(variables) => Shell::Known(variables),
+        Some(variables) => Shell::Known(without_own(variables, &session)),
         None => login_shell(&session).map_or(Shell::Own, Shell::Login),
     };
     said(&ahead::run(line, steps, &program, &shell))
@@ -194,6 +195,51 @@ fn is_in_the_same_checkout(folder: &Path, session: &Path) -> bool {
         checkout_of(&folder).map(Path::to_path_buf)
     };
     top(session).is_some_and(|own| top(folder) == Some(own))
+}
+
+/// Whether the settings of the repository around `folder` name no program that git starts while
+/// it reads a checkout, and no other file with settings. What people have in their own settings
+/// is theirs.
+fn git_starts_nothing(folder: &Path) -> bool {
+    let Some(top) = checkout_of(folder) else {
+        return false;
+    };
+    // A linked worktree has its settings in the main checkout's `.git`, and maybe some more.
+    let git =
+        own_programs::main_checkout(top).map_or_else(|| top.join(".git"), |main| main.join(".git"));
+    let mut files = vec![git.join("config"), git.join("config.worktree")];
+    let linked = std::fs::read_dir(git.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    files.extend(linked.map(|one| one.path().join("config.worktree")));
+    files
+        .iter()
+        .all(|file| match std::fs::read_to_string(file) {
+            Ok(text) => settings_start_nothing(&text),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        })
+}
+
+/// [`git_starts_nothing`] for the text of one file: no `[filter "…"]` but the one of Git LFS,
+/// and no `[include]`.
+fn settings_start_nothing(text: &str) -> bool {
+    let mut in_a_filter = false;
+    text.lines().map(str::trim).all(|line| {
+        if let Some(section) = line.strip_prefix('[') {
+            let section = section.trim_start().to_ascii_lowercase();
+            in_a_filter = section.starts_with("filter");
+            // Something may stand behind the bracket, on the same line.
+            let is_alone = line.ends_with(']');
+            return !section.starts_with("include") && (is_alone || !in_a_filter);
+        }
+        let value = line.split_once('=').map_or("", |(_, value)| value.trim());
+        !in_a_filter
+            || line.is_empty()
+            || line.starts_with(['#', ';'])
+            || matches!(value, "true" | "false")
+            || (value.starts_with("git-lfs ") && !value.contains([';', '&', '|', '`', '$', '\\']))
+    })
 }
 
 /// Whether a variable that the line sets for a check could have a tool load a file when it is
