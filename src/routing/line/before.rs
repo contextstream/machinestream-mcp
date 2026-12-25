@@ -218,16 +218,28 @@ impl Command {
                 false => Effect::Matters,
             };
         };
-        let effect = effect_of(name, given, folder);
-        // In a zsh a pattern that finds nothing is an error, and `=x` is the place of a program:
-        // the command fails, and one of the shell's own ends the line.
-        let may_be_odd = name != "[[" && given.iter().any(|word| is_a_bare_sign(word));
-        match effect {
+        match effect_of(name, given, folder) {
             Effect::Matters => Effect::Matters,
-            _ if may_be_odd && IN_THE_SHELL.contains(&name) => Effect::Matters,
-            _ if may_be_odd || !reads_well => Effect::MayFail,
+            _ if self.may_end_a_line(line) => Effect::Matters,
+            _ if self.has_a_bare_sign(line) || !reads_well => Effect::MayFail,
             effect => effect,
         }
+    }
+
+    /// Whether a zsh may take a word of it for an error: a pattern that finds nothing, or a `=x`,
+    /// which is the place of a program there.
+    fn has_a_bare_sign(&self, line: &str) -> bool {
+        let words = self.plain_words(line);
+        let Some((&name, given)) = words.split_first() else {
+            return false;
+        };
+        name != "[[" && given.iter().any(|word| is_a_bare_sign(word))
+    }
+
+    /// Whether a zsh may end the whole line at it, as it does when such a word is given to a
+    /// command of its own.
+    pub(super) fn may_end_a_line(&self, line: &str) -> bool {
+        IN_THE_SHELL.contains(&self.name(line)) && self.has_a_bare_sign(line)
     }
 
     /// Whether the shell can open the files that this command writes to, inside a sandbox that

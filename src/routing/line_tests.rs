@@ -516,6 +516,9 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "if ls; then fixture a; fi && exit 0; rm -rf x",
         "fixture a && cd web || echo no; make",
         "fixture a && exit 0; git stash",
+        // Where a zsh takes this for an error, it ends the line too.
+        "fixture a && echo ===; git stash",
+        "fixture a && echo done?; git stash",
         "fixture a && export X=1; make",
         "fixture a && X=1; node x.js",
         "fixture a && echo ok > state; cp state x",

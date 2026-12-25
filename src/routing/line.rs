@@ -218,7 +218,7 @@ impl Reader {
             words.any(|word| word.to_ascii_uppercase().contains("PIPESTATUS"))
         };
         let own = &self.pipelines[piece.first].commands[0];
-        self.pipelines[piece.last + 1..].iter().any(asks) && !own.can_open(line, folder, &|_| true)
+        !own.can_open(line, folder, &|_| true) && self.pipelines[piece.last + 1..].iter().any(asks)
     }
 }
 
@@ -1130,12 +1130,13 @@ impl Pipeline {
         (parts, again)
     }
 
-    /// Whether something would be missed when it does not run: it does more than talk or look.
+    /// Whether something would be missed when it does not run: it does more than talk or look, or
+    /// it may end the line.
     fn matters(&self, line: &str) -> bool {
-        !self
-            .commands
-            .iter()
-            .all(|command| only_talks(command, line) || only_looks(command, line))
+        self.commands.iter().any(|command| {
+            let is_nothing = only_talks(command, line) || only_looks(command, line);
+            !is_nothing || command.may_end_a_line(line)
+        })
     }
 
     /// Whether it may miss what was to run before it: it does more than talk, look or end.
