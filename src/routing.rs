@@ -36,7 +36,7 @@ use mcp_client::command_hints::{self, Cache};
 
 use crate::config::Settings;
 use crate::engine::CHECK_TOOL;
-use line::{Check, Here, Takes};
+use line::{Check, Here, Takes, Told};
 use memory::{Memory, Side};
 use rules::Rules;
 
@@ -453,7 +453,7 @@ impl Machine {
                 None => self.route(&check.command, &folder(check), switch),
             };
             let goes = route.side == Side::There;
-            let route = if goes && session == Session::Asks && !check.heard {
+            let route = if goes && session == Session::Asks && check.told == Told::Never {
                 Route::here(Why::Unheard)
             } else {
                 route
@@ -509,6 +509,14 @@ fn carried(program: &str, check: &Check, typed: &str, session: Session) -> Strin
     let command = command_hints::shell_quote(&check.command);
     let quiet = if check.quiet { "--quiet " } else { "" };
     match session {
+        // The first command says how it went, or that it did not run, which ends the pipeline
+        // before it begins. The second has the output, for the filter behind it.
+        Session::Asks if check.told == Told::Before => {
+            let key = cli::new_key();
+            format!(
+                "{program} check --hold --taken {key} {command} && {program} check --status {key}"
+            )
+        }
         Session::Asks => format!("{program} check {quiet}{command}"),
         Session::RunsAll => {
             let key = cli::new_key();

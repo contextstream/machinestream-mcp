@@ -337,9 +337,9 @@ fn a_build_that_nothing_else_wants_is_handed_over() {
 
 #[test]
 fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
-    let heard = |line: &str| -> Vec<bool> {
+    let told = |line: &str| -> Vec<Told> {
         let found = checks(line, Path::new(HERE), &takes).unwrap();
-        found.into_iter().map(|check| check.heard).collect()
+        found.into_iter().map(|check| check.told).collect()
     };
     for line in [
         "fixture a",
@@ -360,7 +360,20 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "(cd web && fixture a) 2>&1 | tail -3",
         "if [ -d web ]; then fixture a; fi",
     ] {
-        assert!(heard(line).iter().all(|heard| *heard), "{line}");
+        assert!(told(line).iter().all(|told| *told == Told::There), "{line}");
+    }
+    for line in [
+        // A filter would drop the words, or somebody threw them away.
+        "fixture a 2>&1 | grep error",
+        "cd web && fixture a 2>&1 | grep -c error; ls",
+        "fixture a 2>/dev/null | wc -l",
+        "fixture a 2>&1 | tail -n +3; ls",
+        "fixture a 2>&1 | tail -c 30; ls",
+        "fixture a > /dev/null 2>&1 && echo fine",
+        "fixture a 2>&1 | grep -q error && echo yes || echo no",
+        "if [ -d web ]; then fixture a 2>&1 | grep error; fi",
+    ] {
+        assert_eq!(told(line), [Told::Before], "{line}");
     }
     for line in [
         // Taken for a check that failed.
@@ -377,20 +390,26 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a && cd web; rm -rf x",
         "fixture a && git add -A; git commit -m x",
         "fixture a && cd web || echo no; ls",
-        // Taken for one that has nothing to say.
-        "fixture a 2>&1 | grep error",
-        "fixture a 2>&1 | grep -c error; ls",
-        "fixture a 2>/dev/null | wc -l",
-        "fixture a 2>&1 | tail -n +3; ls",
-        "fixture a 2>&1 | tail -c 30; ls",
-        "fixture a > /dev/null 2>&1 && echo fine",
+        "fixture a 2>&1 | grep error || git stash",
+        "if fixture a 2>&1 | grep -q error; then ls; fi",
+        // Taken for one that has nothing to say, with no place before the filter.
         "{ fixture a; } 2>&1 | grep error",
+        "{ fixture a 2>&1 | grep x; } 2>&1 | grep error",
+        "ls || fixture a 2>&1 | grep error",
+        "time fixture a 2>&1 | grep error",
+        "! fixture a 2>&1 | grep error",
     ] {
-        assert!(!heard(line).iter().any(|heard| *heard), "{line}");
+        assert!(told(line).iter().all(|told| *told == Told::Never), "{line}");
     }
     // Each check for itself.
-    assert_eq!(heard("fixture a; fixture b || git stash"), [true, false]);
-    assert_eq!(heard("fixture a || git stash; fixture b"), [false, true]);
+    assert_eq!(
+        told("fixture a; fixture b || git stash"),
+        [Told::There, Told::Never]
+    );
+    assert_eq!(
+        told("fixture a || git stash; fixture b | grep x"),
+        [Told::Never, Told::There]
+    );
 }
 
 #[test]
@@ -660,13 +679,16 @@ mod random {
             let service = |streams: &str| {
                 format!(
                     r#"#!/bin/bash
-unset X; [ "$1" = check ] && shift; [ "$1" = --quiet ] && shift
+unset X; [ "$1" = check ] && shift; [ "$1" = --quiet ] && shift; [ "$1" = --hold ] && hold=1 && shift
 case $1 in
     --taken) key=$2; shift 2 ;;
-    --status) status=$(cat "$ROOM/$2") || exit 98; exit "$status" ;;
+    --status)
+        [ -f "$ROOM/$2.out" ] && cat "$ROOM/$2.out" && cat "$ROOM/$2.err" >&2
+        status=$(cat "$ROOM/$2") || exit 98; exit "$status" ;;
 esac
 [ $# = 1 ] || {{ echo "handed $# words"; exit 99; }}
 [ "$SERVICE" = refuses ] && [ -n "$key" ] && exit 75
+if [ -n "$hold" ]; then exec > "$ROOM/$key.out" 2> "$ROOM/$key.err"; fi
 bash -c "$1" {streams}; status=$?
 [ -z "$key" ] && exit $status
 echo $status > "$ROOM/$key"
@@ -840,7 +862,7 @@ echo $status > "$ROOM/$key"
         let room = Room::new();
         let mut handed = 0;
         for (seed, line, mut found, _) in lines() {
-            found.retain(|check| check.heard);
+            found.retain(|check| check.told != Told::Never);
             // One at a time: after the first the rest of the line is another line.
             let mut dice = Dice(seed | 1);
             let one = dice.roll(found.len().max(1));

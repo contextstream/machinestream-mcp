@@ -30,9 +30,8 @@ pub struct Check {
     pub alone: bool,
     /// What on the line keeps it here.
     pub here: Option<Here>,
-    /// When it does not run after all, whoever typed the line hears of it: the words that say
-    /// so come through, and nothing on the line takes it for a check that failed.
-    pub heard: bool,
+    /// How whoever typed the line hears of it when it does not run after all.
+    pub told: Told,
     /// What reads its output would count or sort a word more, so nothing is said beside it.
     pub quiet: bool,
 }
@@ -44,6 +43,17 @@ pub enum Here {
     FilesWanted,
     /// Before it comes something that only this machine, or this shell, knows about.
     CountsOnIt,
+}
+
+/// How whoever typed a line learns that a check on it did not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// From the check itself: nothing on the line is in the way of its words.
+    There,
+    /// From a step of its own before it, because a filter would drop its words.
+    Before,
+    /// Not at all: the line would take it for a check that failed.
+    Never,
 }
 
 /// What the service says about a command typed in a folder.
@@ -130,7 +140,7 @@ impl Reader {
                     } else {
                         own_state.then_some(Here::CountsOnIt)
                     },
-                    heard: self.is_heard(line, piece),
+                    told: self.told(line, piece),
                     quiet: self.is_quiet_after(line, piece),
                 })
                 .collect(),
@@ -235,11 +245,11 @@ impl Reader {
             && line[this.end..next.start].replace("\\\n", "").trim() == "&&"
     }
 
-    /// Whether a line with `piece` on it is honest about a check that did not run. It ends
-    /// with a status of its own then, and says so on its error stream.
-    fn is_heard(&self, line: &str, piece: &Piece) -> bool {
+    /// How a line with `piece` on it is honest about a check that did not run. It ends with a
+    /// status of its own then, and says so on its error stream.
+    fn told(&self, line: &str, piece: &Piece) -> Told {
         if self.turned || self.pipelines[piece.last].asked {
-            return false;
+            return Told::Never;
         }
         let mut at = piece.last;
         while self.pipelines[at].then == Then::And && at + 1 < self.pipelines.len() {
@@ -253,7 +263,7 @@ impl Reader {
         };
         let left_out = &self.pipelines[piece.last + 1..=at];
         if left_out.iter().any(matters) && self.pipelines[at + 1..].iter().any(matters) {
-            return false;
+            return Told::Never;
         }
         // What runs because it "failed" may only talk.
         if self.pipelines[at].then == Then::Or {
@@ -272,12 +282,24 @@ impl Reader {
                     && next.group == this.group
             };
             if this.or_opens || !self.pipelines.get(at + 1).is_some_and(only_talks) {
-                return false;
+                return Told::Never;
             }
         }
         let passes = |pipeline: &Pipeline| pipeline.filters(line, &lets_words_through);
-        let groups = self.pipelines.iter().filter(|one| one.reads_group);
-        groups.clone().all(passes) && (piece.whole || self.words_come_out(line, piece))
+        let mut groups = self.pipelines.iter().filter(|one| one.reads_group);
+        if !groups.all(passes) {
+            return Told::Never;
+        }
+        if piece.whole || self.words_come_out(line, piece) {
+            return Told::There;
+        }
+        // `a && b | filter` stands for a pipeline of its own wherever one may stand, but not
+        // where only its first command would be meant.
+        if self.pipelines[piece.first].led || self.runs_instead(piece.first) {
+            Told::Never
+        } else {
+            Told::Before
+        }
     }
 
     /// Whether the words a piece says beside its output reach whoever typed the line. With

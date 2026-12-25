@@ -26,6 +26,8 @@ pub struct CheckArgs {
     /// with 0 when the service ran it, whatever came of it, and keep its own status under this
     /// key, for [`status`].
     pub taken: Option<String>,
+    /// Keep the output there as well, instead of printing it.
+    pub hold: bool,
 }
 
 /// How a command that was handed to `check` came out.
@@ -49,7 +51,14 @@ pub async fn check(args: CheckArgs) -> i32 {
         // The status could not be told, so nothing is started.
         Some(Err(_)) => return EXIT_NOT_RUN,
     };
-    match (run_check(&args).await, slip) {
+    let held = match slip.as_ref().filter(|_| args.hold) {
+        None => None,
+        Some(slip) => match std::fs::File::create(slip.output()) {
+            Ok(file) => Some(file),
+            Err(_) => return EXIT_NOT_RUN,
+        },
+    };
+    match (run_check(&args, held).await, slip) {
         (Came::To(status), None) => status,
         (Came::To(status), Some(slip)) => match slip.write(status) {
             Ok(()) => 0,
@@ -57,15 +66,21 @@ pub async fn check(args: CheckArgs) -> i32 {
         },
         (Came::NotRun, slip) => {
             // Nobody asks for this one.
-            let _ = slip.map(|slip| slip.take());
+            if let Some(slip) = slip {
+                slip.forget();
+            }
             EXIT_NOT_RUN
         }
     }
 }
 
-/// `check --status <key>`: the status of the command that was taken under this key.
+/// `check --status <key>`: the status of the command that was taken under this key, after its
+/// output when that was held.
 pub fn status(key: &str) -> i32 {
-    let status = Slip::at(key).and_then(|slip| slip.take());
+    let status = Slip::at(key).and_then(|slip| {
+        slip.show();
+        slip.take()
+    });
     status.unwrap_or_else(|_| {
         say("the status of this check is not known any more");
         1
@@ -112,6 +127,26 @@ impl Slip {
         std::fs::write(&self.0, status.to_string())
     }
 
+    /// Where held output is.
+    fn output(&self) -> PathBuf {
+        self.0.with_extension("out")
+    }
+
+    fn forget(&self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.output());
+    }
+
+    /// Print the held output, as far as somebody reads it, and forget it.
+    fn show(&self) {
+        let path = self.output();
+        if let Ok(mut held) = std::fs::File::open(&path) {
+            // A filter that has seen enough (`head`) goes away, which is no failure.
+            let _ = std::io::copy(&mut held, &mut std::io::stdout().lock());
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
     fn take(&self) -> std::io::Result<i32> {
         let text = std::fs::read_to_string(&self.0)?;
         let _ = std::fs::remove_file(&self.0);
@@ -120,7 +155,7 @@ impl Slip {
     }
 }
 
-async fn run_check(args: &CheckArgs) -> Came {
+async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
     let command = args.command.as_str();
     let started = Instant::now();
     let voice = if args.quiet || error_stream() == ErrorStream::Read {
@@ -154,7 +189,7 @@ async fn run_check(args: &CheckArgs) -> Came {
         short_lived: true,
         sessions: true,
     };
-    let (result, printed) = match run_there(&engine, spec, &options, voice).await {
+    let (result, printed) = match run_there(&engine, spec, &options, voice, held).await {
         Ended::Done { result, printed } => (result, printed),
         Ended::Stopped(status) => return Came::To(status),
     };
@@ -244,7 +279,7 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
 /// Say that a command has no result, why, and what to do: the same command typed again is run
 /// here, by the shell it is typed in. A line that holds the command itself runs it now.
 fn not_run(args: &CheckArgs, voice: Voice, why: &str, next: Option<&str>) -> Came {
-    if args.taken.is_some() {
+    if args.taken.is_some() && !args.hold {
         if voice != Voice::Pipe {
             let why = why.strip_prefix("nothing ran: ").unwrap_or(why);
             say(&format!("running it here ({})", why.trim_end_matches('.')));

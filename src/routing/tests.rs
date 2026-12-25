@@ -345,17 +345,16 @@ fn where_nobody_is_asked_the_command_stands_behind_the_check() {
 #[test]
 fn where_somebody_may_be_asked_a_check_goes_only_when_it_is_heard() {
     let place = Place::new();
-    for line in ["pytest 2>&1 | grep -c passed", "pytest || git checkout ."] {
-        assert_eq!(
-            place.hand_over(line),
-            Err(Stays::BetterHere(vec![(
-                "pytest".into(),
-                Route::here(Why::Unheard)
-            )])),
-            "{line}"
-        );
-        assert!(place.hand_over_in(Session::RunsAll, line).is_ok());
-    }
+    let line = "pytest || git checkout .";
+    let stays = Stays::BetterHere(vec![("pytest".into(), Route::here(Why::Unheard))]);
+    assert_eq!(place.hand_over(line), Err(stays));
+    assert!(place.hand_over_in(Session::RunsAll, line).is_ok());
+    // Where a filter would drop its words it speaks first, and the filter gets the output.
+    assert_eq!(
+        without_keys(&place.becomes("cd web && pytest 2>&1 | grep -c passed; ls")),
+        "cd web && /opt/bin/machinestream-mcp check --hold --taken KEY 'pytest' \
+         && /opt/bin/machinestream-mcp check --status KEY 2>&1 | grep -c passed; ls"
+    );
     // One check on the line may go without the other, but not away from its build.
     assert_eq!(
         place.becomes("absent; pytest || git stash"),

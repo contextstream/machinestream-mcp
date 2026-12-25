@@ -361,10 +361,50 @@ async fn where_nobody_is_asked_the_line_does_what_it_did_without_the_service_too
 }
 
 #[tokio::test]
+async fn a_check_behind_a_filter_speaks_before_it() {
+    let desk = Desk::routed().await;
+    let counted = desk.types("fixture echo a b 2>&1 | grep -c a").await;
+    assert!(
+        counted.line.contains(" check --hold --taken "),
+        "{}",
+        counted.line
+    );
+    let said: Vec<&str> = counted.out.lines().collect();
+    assert_eq!(said.len(), 2, "{}", counted.out);
+    assert!(said[0].contains("Passed (exit 0)"), "{}", counted.out);
+    assert_eq!(said[1], "1", "what it says is not counted");
+    assert_eq!(counted.code, 0);
+    // The status is the filter's, as it was typed, and the check's own is said.
+    let found = desk.types("fixture fail 2>&1 | grep -o E0001").await;
+    assert!(found.out.contains("Failed (exit 101)"), "{}", found.out);
+    assert!(found.out.ends_with("\nE0001\n"), "{}", found.out);
+    assert_eq!(found.code, 0);
+    let quiet = desk.types("fixture fail > /dev/null 2>&1; echo $?").await;
+    assert!(quiet.out.ends_with("\n101\n"), "{}", quiet.out);
+    assert!(!quiet.out.contains("E0001: the fixture\n"), "{}", quiet.out);
+
+    // One that does not run is not taken for one without a match.
+    let away = desk
+        .types("fixture refuse x 2>&1 | grep -c here; echo then")
+        .await;
+    assert_eq!(
+        away.out,
+        "machinestream: nothing ran: the fixture service declines this command. To run it on this machine, enter it again: fixture refuse x\nthen\n"
+    );
+    let again = desk
+        .types("fixture refuse x 2>&1 | grep -c here; echo then")
+        .await;
+    assert_eq!(again.out, "1\nthen\n");
+    let kept = desk.sandbox.cache().join("taken");
+    let left = std::fs::read_dir(kept).unwrap().count();
+    assert_eq!(left, 0, "neither a status nor output is left behind");
+}
+
+#[tokio::test]
 async fn a_check_whose_absence_nobody_would_notice_stays_as_typed() {
     let desk = Desk::routed().await;
     let why = desk
-        .cli(&["routing", "why", "fixture echo a 2>&1 | grep -c here"])
+        .cli(&["routing", "why", "fixture echo a || touch wrong"])
         .await;
     assert!(
         why.out.contains("could not tell a check that failed"),
@@ -373,7 +413,7 @@ async fn a_check_whose_absence_nobody_would_notice_stays_as_typed() {
     );
     for line in [
         "fixture refuse a || touch wrong",
-        "fixture echo a 2>&1 | grep -c here",
+        "time fixture echo a 2>&1 | grep -c here",
         "if fixture refuse b; then echo yes; else touch wrong; fi",
     ] {
         assert_eq!(desk.types(line).await.line, line);

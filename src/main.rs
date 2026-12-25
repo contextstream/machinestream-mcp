@@ -99,6 +99,9 @@ enum Command {
         /// End with 0 when the service ran the command, and keep its own status under KEY.
         #[arg(long, value_name = "KEY", hide = true)]
         taken: Option<String>,
+        /// Keep the output under KEY as well, instead of printing it.
+        #[arg(long, hide = true, requires = "taken")]
+        hold: bool,
         /// End with the status that is kept under KEY.
         #[arg(long, value_name = "KEY", hide = true, conflicts_with = "taken")]
         status: Option<String>,
@@ -384,6 +387,7 @@ fn main() -> anyhow::Result<()> {
                 fresh,
                 quiet,
                 taken,
+                hold,
                 command,
                 ..
             }) => {
@@ -394,6 +398,7 @@ fn main() -> anyhow::Result<()> {
                         fresh,
                         quiet,
                         taken,
+                        hold,
                     })
                     .await
                 } else {

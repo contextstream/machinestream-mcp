@@ -174,7 +174,7 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         sessions: true,
     };
     let started = Instant::now();
-    let result = match run_there(&engine, spec, &options, Voice::Person).await {
+    let result = match run_there(&engine, spec, &options, Voice::Person, None).await {
         Ended::Done { result, .. } => result,
         Ended::Stopped(status) => return status,
     };
@@ -232,12 +232,13 @@ pub(crate) enum Voice {
     Pipe,
 }
 
-/// Run one command remotely, with its output on standard output as it comes.
+/// Run one command remotely, with its output on standard output as it comes, or in `held`.
 pub(crate) async fn run_there(
     engine: &Arc<Engine>,
     spec: CheckSpec,
     options: &RunOptions,
     voice: Voice,
+    mut held: Option<std::fs::File>,
 ) -> Ended {
     // Watched before anything is started, so that no signal finds a run nobody stops.
     let asked_to_stop = asked_to_stop();
@@ -249,6 +250,11 @@ pub(crate) async fn run_there(
                 CheckEvent::Output { bytes, .. } => {
                     if last.is_none() && voice == Voice::Person {
                         say("running remotely on MachineStream (output as it prints)");
+                    }
+                    if let Some(file) = &mut held {
+                        // What cannot be held is missed when it is asked for.
+                        let _ = file.write_all(&bytes);
+                        continue;
                     }
                     last = bytes.last().copied().or(last);
                     let mut stdout = std::io::stdout().lock();
