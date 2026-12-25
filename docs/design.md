@@ -59,6 +59,7 @@ src/
   engine.rs      one account's handles on the engine, for one working folder
   ready.rs       the machine gets ready before the first check of a session
   first_check.rs the check of a project that setup offers to run
+  push_checks.rs the file for push checks, from the checks that pass here
   credentials.rs the saved login (shared with the ContextStream MCP)
   install.rs     per-client MCP configuration writers
   cli.rs         login, logout, status, run, last-green, doctor, install

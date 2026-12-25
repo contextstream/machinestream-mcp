@@ -1031,3 +1031,51 @@ async fn a_newer_version_is_named_and_asked_for_once_a_day() {
     assert!(ask("doctor", "on").await.contains("99.1.0"));
     assert_eq!(asked(), 1, "the answer is kept for a day");
 }
+
+/// What an agent checked here, every push checks: the file for that is written from what passed.
+#[tokio::test]
+async fn the_checks_that_pass_here_are_written_down_for_every_push() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let file = sandbox.project.join(".machinestream.yml");
+    let run = |args: &'static [&'static str]| {
+        let mut command = sandbox.command(&fake, Some(KEY));
+        command.args(args).stdin(Stdio::null());
+        async move {
+            let output = command.output().await.unwrap();
+            assert!(output.status.success(), "{args:?}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+    };
+    let said = run(&["push-checks", "--write"]).await;
+    assert!(
+        said.contains("No check of the whole project passed"),
+        "{said}"
+    );
+    assert!(!file.exists());
+
+    run(&["check", "fixture gate"]).await;
+    // Nobody is there to say yes.
+    let said = run(&["push-checks"]).await;
+    assert!(
+        said.contains("    checks:\n      fixture: fixture gate\n"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was written."), "{said}");
+    assert!(!file.exists());
+    let said = run(&["push-checks", "--write"]).await;
+    assert!(
+        said.contains("https://console.machinestream.io/pushes"),
+        "{said}"
+    );
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(written, "checks:\n  fixture: fixture gate\n");
+
+    // A file that is there is somebody's own.
+    run(&["check", "fixture echo hello"]).await;
+    let said = run(&["push-checks", "--write"]).await;
+    assert!(said.contains("is left as it is"), "{said}");
+    assert!(said.contains("fixture: fixture echo hello"), "{said}");
+    assert!(!said.contains("fixture gate"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+}

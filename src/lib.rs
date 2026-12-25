@@ -22,6 +22,7 @@ pub mod install;
 pub mod newer;
 pub mod own_programs;
 pub mod peer;
+pub mod push_checks;
 pub mod ready;
 pub mod routing;
 pub mod runlog;

@@ -9,6 +9,7 @@ use machinestream_mcp::engine::Engine;
 use machinestream_mcp::green::Ask;
 use machinestream_mcp::http::{self, HttpOptions};
 use machinestream_mcp::install::Client;
+use machinestream_mcp::push_checks;
 use machinestream_mcp::ready;
 use machinestream_mcp::routing;
 use machinestream_mcp::server::{MachineStream, Roots};
@@ -120,6 +121,12 @@ enum Command {
     Routing {
         #[command(subcommand)]
         action: Option<Routing>,
+    },
+    /// Have every push to GitHub checked: write .machinestream.yml from the checks that pass here.
+    PushChecks {
+        /// Write the file without asking.
+        #[arg(long)]
+        write: bool,
     },
     /// Answer an editor's hook, or read the list of commands for it.
     #[command(hide = true)]
@@ -422,6 +429,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 routing::cli::routing(&root, action).await
             }
+            Some(Command::PushChecks { write }) => push_checks::run(&root, write).await,
             Some(Command::Hook {
                 call: HookCall::Ready,
             }) => {

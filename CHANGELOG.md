@@ -4,6 +4,7 @@
 
 - The first check of a session does not wait for the machine any more. When a client starts a session, or Claude Code types a command after a break, the machine wakes, takes the project over and installs its packages in the background. Only in checkouts whose checks ran remotely in the last week, once at most between two checks, and for nothing. `MACHINESTREAM_PREPARE=off` never does it.
 - Setup offers to run a first check of the project it was started in: its own type check, lint or tests. You see how it does on MachineStream before any agent does, and that the same check again comes from the cache.
+- `machinestream-mcp push-checks` writes `.machinestream.yml` from the checks that pass in your checkout, so that [every push to GitHub](https://machinestream.io/docs/push-checks) runs them too. It asks first, and never changes a file that is there.
 - In a repository of many packages, the script of the package that a command names is read (`npm run lint -w web`, `pnpm --filter web lint`, `yarn workspace web lint`), and of all of them where all are meant. Before, a `lint` there that fixes files was sent once, for nothing.
 - `export CI=true && npm test` goes, and so does a check behind the lines that load nvm: a check that is sent has such variables from your shell.
 - Checks that an agent sends through the `check` and `check_parallel` tools are remembered with their times too, as typed ones are.

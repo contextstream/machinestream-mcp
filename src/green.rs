@@ -122,6 +122,13 @@ pub struct Restored {
     pub before: Option<String>,
 }
 
+/// A command that passes now, and the folder it was run in, from the repository's root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passing {
+    pub cwd: String,
+    pub command: String,
+}
+
 /// The kept states of every checkout on this machine.
 #[derive(Debug, Clone)]
 pub struct GreenStore {
@@ -275,6 +282,23 @@ impl GreenStore {
         }
         look.choice = Some(choice);
         Ok(look)
+    }
+
+    /// The commands whose last result in the checkout at `root` was a pass, the newest first.
+    pub fn passing(&self, root: &Path) -> Vec<Passing> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let index = shelf_for(&self.dir, &root).load();
+        let mut seen: Vec<&Seen> = index.seen.iter().collect();
+        seen.sort_by(|a, b| b.at.cmp(&a.at));
+        let mut known = HashSet::new();
+        seen.into_iter()
+            .filter(|one| known.insert(one.what()))
+            .filter(|one| one.passed)
+            .map(|one| Passing {
+                cwd: one.cwd.clone(),
+                command: one.what().1.to_string(),
+            })
+            .collect()
     }
 
     /// Every kept state of this checkout, newest first, whatever its branch.

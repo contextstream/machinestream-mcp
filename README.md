@@ -246,6 +246,16 @@ You can do the same yourself with `machinestream-mcp last-green`. Only checks th
 
 <sub>Arguments: `state` and `command`, as above, and `undo`.</sub>
 
+### On every push
+
+What your agent checks, every push can check too. MachineStream runs the checks that a repository names in `.machinestream.yml` on each push to GitHub, and the result stands on the commit. This writes the file from the checks that pass in your checkout, after a yes:
+
+```sh
+machinestream-mcp push-checks
+```
+
+Then commit it and turn the repository on in the [console](https://console.machinestream.io/pushes). How it works, and who can run what: [push checks](https://machinestream.io/docs/push-checks).
+
 ### Also in the box
 
 - **A prompt, `verify-changes`.** It finds the project's checks, runs them with `check_parallel`, and summarises failures with file and line.
@@ -361,6 +371,7 @@ machinestream-mcp last-green           # the last state that passed, and the fil
 machinestream-mcp last-green diff      # the changes themselves, as a patch
 machinestream-mcp last-green restore   # go back to it (it asks first; undo brings your files back)
 machinestream-mcp last-green list      # every state that is kept
+machinestream-mcp push-checks          # write .machinestream.yml from the checks that pass here
 machinestream-mcp doctor [--explain-upload]
 machinestream-mcp install <client> [--print] [--global]
 machinestream-mcp login                # sign in through the browser

@@ -629,6 +629,11 @@ fn runs_one(words: &[&str], folder: Option<&Path>, is_so: &dyn Fn(&[&str]) -> bo
     false
 }
 
+/// The script of a package that a command runs, by its name.
+pub fn script_of<'a>(words: &[&'a str]) -> Option<&'a str> {
+    Script::read(words).map(|script| script.name)
+}
+
 /// The program a command runs, without what only starts it.
 pub fn program(text: &str) -> String {
     let words = line::commands(text).into_iter().next().unwrap_or_default();
