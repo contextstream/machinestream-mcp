@@ -12,6 +12,9 @@ use crate::green::{Commit, Reader};
 use crate::on_commit;
 use crate::status::one_line;
 
+/// Files named that the commit changed, before only their count is told.
+const FILES_SHOWN: usize = 8;
+
 /// A search and what it found.
 #[derive(Debug, Clone)]
 pub struct Report {
@@ -24,8 +27,9 @@ pub struct Report {
     pub looked: Vec<Looked>,
     /// The runs that only made sure.
     pub again: Vec<Looked>,
-    /// The new tests of the checkout went along by themselves, as this came out so without them.
-    pub without: Option<Box<Looked>>,
+    /// The new tests of the checkout that went along by themselves, as this came out so without
+    /// them.
+    pub without: Option<(Vec<String>, Box<Looked>)>,
     /// A commit named as good that did not lead to the bad one, and the one where they parted.
     pub parted: Option<(Commit, Commit)>,
     /// It fails in more than one way on the same files, so any failure counted.
@@ -108,7 +112,7 @@ impl Report {
 
     fn runs(&self) -> impl Iterator<Item = &CheckResult> {
         let all = self.looked.iter().chain(&self.again);
-        let all = all.chain(self.without.as_deref());
+        let all = all.chain(self.without.as_ref().map(|(_, one)| &**one));
         all.filter_map(|one| one.result.as_deref())
     }
 
@@ -221,9 +225,11 @@ impl Report {
         if !author.is_empty() {
             lines.push(format!("  {author}, {}", age_text(&about.at, now)));
         }
-        let files = about.files.iter();
+        let files = about.files.iter().take(FILES_SHOWN);
         lines.extend(files.map(|path| format!("  {}", one_line(path, 200))));
-        let more = about.files_count - about.files.len();
+        let more = about
+            .files_count
+            .saturating_sub(FILES_SHOWN.min(about.files.len()));
         if more > 0 {
             lines.push(format!("  and {more} more files"));
         }
@@ -353,11 +359,17 @@ impl Report {
         }
         if !self.with.is_empty() {
             let with = on_commit::listed(&self.with);
-            let without = match self.without.as_ref().map(|one| one.verdict) {
-                Some(Verdict::Passes) => " Without that, the check passes.",
-                Some(_) => " Without that, there is nothing to check.",
-                None => "",
-            };
+            let without = self.without.as_ref().map(|(new, one)| {
+                let how = match one.verdict {
+                    Verdict::Passes => "the check passes",
+                    _ => "there is nothing to check",
+                };
+                match new.len() == self.with.len() {
+                    true => format!(" Without that, {how}."),
+                    false => format!(" Without {}, {how}.", on_commit::listed(new)),
+                }
+            });
+            let without = without.unwrap_or_default();
             lines.push(format!(
                 "Onto each commit went, as it is in the checkout: {with}.{without}"
             ));

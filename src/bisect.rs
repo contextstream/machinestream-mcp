@@ -146,7 +146,8 @@ pub async fn find(
         hears(Said::Goes(&format!(
             "{how} without the new tests of the checkout. So they go along: {new}"
         )));
-        without = search.looked.pop().map(Box::new);
+        let before = search.looked.pop();
+        without = before.map(|one| (going.clone(), Box::new(one)));
         (search, commit, _) = begins(with, going).await?;
     }
     let end = search.run(ask.good.as_deref(), commit).await?;

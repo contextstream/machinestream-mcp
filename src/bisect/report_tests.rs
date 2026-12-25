@@ -209,8 +209,9 @@ fn a_report_says_how_else_it_ended() {
     );
     // The new tests went along by themselves.
     let mut without = looked(commit("c", "Red", "b"), Verdict::Passes);
-    report.without = Some(Box::new(without.clone()));
-    report.with = vec!["api/tests/tax.rs".to_string()];
+    let new = vec!["api/tests/tax.rs".to_string()];
+    report.without = Some((new.clone(), Box::new(without.clone())));
+    report.with = new.clone();
     has(
         &report.text(Reader::Agent, now),
         &[
@@ -219,10 +220,15 @@ fn a_report_says_how_else_it_ended() {
         ],
     );
     without.verdict = Verdict::Fails;
-    report.without = Some(Box::new(without));
+    report.without = Some((new, Box::new(without)));
     has(
         &report.text(Reader::Agent, now),
         &[" Without that, there is nothing to check.\n"],
+    );
+    report.with.push("pin.toml".to_string());
+    has(
+        &report.text(Reader::Agent, now),
+        &[": api/tests/tax.rs, pin.toml. Without api/tests/tax.rs, there is nothing to check.\n"],
     );
     report.without = None;
 
