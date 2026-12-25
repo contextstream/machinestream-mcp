@@ -35,7 +35,7 @@ mod swap;
 pub(crate) mod tests;
 
 pub use compare::{Change, Left, What};
-pub use git::{About, Blob, Commit, Head, Repo};
+pub use git::{About, Blob, Commit, Head, Repo, Way};
 pub use index::{without_tail, Ask, Beside, Choice, Failing, Seen, State};
 pub use proof::{proof_markdown, proof_schema, proof_structured, proof_text, Elsewhere, Proof};
 pub use say::{
@@ -248,7 +248,7 @@ impl GreenStore {
                     clean: at.with.is_empty(),
                     beside: Some(run.beside.clone()),
                     runs: 1,
-                    limit: run.limit,
+                    limit: run.limit.filter(|_| !run.cached),
                 };
                 index.add_result_on_a_commit(seen, !run.cached);
             }
@@ -325,7 +325,7 @@ impl GreenStore {
                 clean,
                 beside: Some(run.beside.clone()),
                 runs: 1,
-                limit: run.limit,
+                limit: run.limit.filter(|_| !run.cached),
             };
             index.add_result(seen, !run.cached);
         }

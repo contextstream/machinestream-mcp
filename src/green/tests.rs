@@ -1879,19 +1879,29 @@ async fn a_result_is_known_with_all_that_belongs_to_it() {
     let is = |run_id: &str, of: (u32, u32, bool)| Some((run_id.to_string(), of));
     assert_eq!(known(None), None);
     let (store, tree) = (&project.store, &snapshot.target_tree);
+    // From the cache, and nobody here knows of the run it came from.
+    let other = "a".repeat(40);
+    let cached = [ran(0, "0", true, Some(10))];
+    store.record_on(&project.root, &at, &other, &cached).await;
+    let outcome = store.outcomes("", "npm test", None).remove(&other).unwrap();
+    assert_eq!((outcome.passes, outcome.seen.limit), (0, None));
     store
         .record_on(&project.root, &at, tree, &[ran(0, "1", false, None)])
         .await;
     assert_eq!(known(None), is("1", (1, 0, false)));
-    // The answer from the cache is none of its own; one more run is.
+    // The answer from the cache is none of its own, here and in a checkout; one more run is.
+    store
+        .record(&snapshot, &head, &[ran(0, "1b", true, None)])
+        .await;
+    assert_eq!(known(None).unwrap().1, (1, 0, true));
     store
         .record_on(&project.root, &at, tree, &[ran(0, "2", true, None)])
         .await;
-    assert_eq!(known(None).unwrap().1, (1, 0, false));
+    assert_eq!(known(None).unwrap().1, (1, 0, true));
     store
         .record_on(&project.root, &at, tree, &[ran(0, "3", false, None)])
         .await;
-    assert_eq!(known(None).unwrap().1, (2, 0, false));
+    assert_eq!(known(None).unwrap().1, (2, 0, true));
     // In a checkout with these files.
     store
         .record(&snapshot, &head, &[ran(0, "4", false, None)])

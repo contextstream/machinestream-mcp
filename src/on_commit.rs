@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use mcp_client::checkout_snapshot::{CheckoutSnapshot, Entry, Limits};
 use regex::Regex;
@@ -119,9 +120,23 @@ pub async fn checkout(root: &Path) -> Result<CheckoutSnapshot, String> {
         total_bytes: 2 << 30,
         file_bytes: 1 << 30,
     };
-    let start = CheckoutSnapshot::begin_with(root, LIMITS).await;
-    let start = start.map_err(|error| error.to_string())?;
-    start.complete().await.map_err(|error| error.to_string())
+    /// A file that comes and goes meanwhile, as an editor or a build has them, is in the way of
+    /// one copy and not of the next one.
+    const TRIES: u32 = 4;
+    let mut tries = 0;
+    loop {
+        let copy = match CheckoutSnapshot::begin_with(root, LIMITS).await {
+            Ok(start) => start.complete().await,
+            Err(error) => Err(error),
+        };
+        tries += 1;
+        match copy {
+            Err(_) if tries < TRIES => {
+                tokio::time::sleep(Duration::from_millis(100 << tries)).await;
+            }
+            copy => return copy.map_err(|error| error.to_string()),
+        }
+    }
 }
 
 /// Make of `snapshot`, which is of the checkout, one of the files that `at` says. `held`: the

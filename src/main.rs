@@ -184,8 +184,9 @@ enum Command {
         /// A commit it fails on, when that is not the one that is checked out.
         #[arg(long, value_name = "COMMIT")]
         bad: Option<String>,
-        /// A file or folder of the checkout that goes onto each commit as it is now. New tests go
-        /// by themselves when the check does not fail without them. May be given more than once.
+        /// A file or folder of the checkout that goes onto each commit as it is now. Tests that
+        /// are not committed go by themselves when the check does not fail without them. May be
+        /// given more than once.
         #[arg(long, value_name = "PATH")]
         with: Vec<String>,
         /// A folder inside the repository to run in.

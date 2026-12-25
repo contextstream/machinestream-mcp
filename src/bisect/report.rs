@@ -27,13 +27,13 @@ pub struct Report {
     pub looked: Vec<Looked>,
     /// The runs that only made sure.
     pub again: Vec<Looked>,
-    /// The new tests of the checkout that went along by themselves, as this came out so without
+    /// The tests that are not committed and went along by themselves, as this came out so without
     /// them.
     pub without: Option<(Vec<String>, Box<Looked>)>,
     /// A commit named as good that did not lead to the bad one, and the one where they parted.
     pub parted: Option<(Commit, Commit)>,
-    /// It fails in more than one way on the same files, so any failure counted.
-    pub any_failure: bool,
+    /// It fails in more than one way on the same files, and so this counted.
+    pub what_counts: Option<&'static str>,
     pub end: End,
     /// What the run on the commit that matters said of its failure, and how many lines it has.
     pub output: Option<(String, usize)>,
@@ -41,8 +41,8 @@ pub struct Report {
     pub patch: Option<(String, usize)>,
     /// Files that the command names and that are not in the checkout as they are in the commit.
     pub changed: Vec<String>,
-    /// New tests of the checkout that did not go along.
-    pub new_tests: Vec<String>,
+    /// Tests of the checkout that are not committed and did not go along.
+    pub own_tests: Vec<String>,
     /// It passes on the commit that is checked out, and the checkout holds nothing else.
     pub as_committed: bool,
     /// What was not there on the commit the search began with, when that is why it fails.
@@ -162,12 +162,12 @@ impl Report {
                 }
             }
             End::Passes(_) | End::NeverPassed { .. }
-                if !self.new_tests.is_empty() && self.is_about_nothing() =>
+                if !self.own_tests.is_empty() && self.is_about_nothing() =>
             {
-                let new = on_commit::listed(&self.new_tests);
+                let own = on_commit::listed(&self.own_tests);
                 match is_agent {
-                    true => format!("No commit has the new files of the checkout: {new}. To look with one of them on each commit, name it in `with`."),
-                    false => format!("No commit has the new files of your checkout: {new}. To look with one of them on each commit, add --with and its name."),
+                    true => format!("These tests are not committed as they are in the checkout: {own}. To look with one of them on each commit, name it in `with`."),
+                    false => format!("These tests are not committed as they are in your checkout: {own}. To look with one of them on each commit, add --with and its name."),
                 }
             }
             End::Passes(_) if self.as_committed => {
@@ -181,7 +181,7 @@ impl Report {
             }
             // They may be about something that no commit has either.
             End::NeverPassed { .. } if self.without.is_some() => {
-                "No commit passes with the new tests of the checkout. When they are about something that is not committed yet, no commit broke it: `git diff HEAD` shows what is not.".into()
+                "No commit was found that passes with the tests that are not committed. When they are about something else that is not, no commit broke it: `git diff HEAD` shows what is not.".into()
             }
             End::NeverPassed { before: Some(_), .. } => {
                 let how = if is_agent { " with `with`" } else { "" };
@@ -208,6 +208,7 @@ impl Report {
             passes,
             or,
             began,
+            came_back,
         } = found;
         let before = just_before(first, &self.looked);
         let is_other = before.is_some_and(|one| one.verdict == Verdict::FailsOtherwise);
@@ -261,10 +262,16 @@ impl Report {
             (None, _) => told.push("No commit was found that it passes on.".to_string()),
         }
         lines.push(format!("{}{}", told.join(" "), self.how_sure()));
-        if self.any_failure {
-            lines.push(
-                "It fails in more than one way on the same files, so any failure counted.".into(),
-            );
+        if let Some(old) = came_back {
+            lines.push(format!(
+                "What it merged fails since {} or an older one. That had been repaired here, and came back with the merge.",
+                old.text()
+            ));
+        }
+        if let Some(counts) = self.what_counts {
+            lines.push(format!(
+                "It fails in more than one way on the same files, so {counts} counted."
+            ));
         }
         lines.extend(others(or));
         lines.extend(self.how_it_ends(first));
@@ -319,7 +326,7 @@ impl Report {
                 if let Some(before) = before {
                     let nothing = self.of(before).map(|one| one.verdict) == Some(Verdict::Nothing);
                     let so = match nothing {
-                        true => "there was nothing to check yet",
+                        true => "there was nothing to check",
                         false => "it could not run",
                     };
                     lines.push(format!(
@@ -448,13 +455,15 @@ impl Report {
             End::Unsteady(_) => "unsteady",
         };
         let mut found = json!({"first_failing": null, "last_passing": null,
-            "failed_otherwise_since": null, "could_also_be": [], "could_also_be_count": 0});
+            "failed_otherwise_since": null, "came_back_from": null, "could_also_be": [],
+            "could_also_be_count": 0});
         if let Some(Found {
             first,
             about,
             passes,
             or,
             began,
+            came_back,
         }) = self.found()
         {
             let looked = self.of(first);
@@ -469,6 +478,7 @@ impl Report {
                     "failures": result.map(|result| &result.failures)},
                 "last_passing": passes.as_ref().map(named),
                 "failed_otherwise_since": began.as_ref().map(named),
+                "came_back_from": came_back.as_ref().map(named),
                 "could_also_be": or.named.iter().map(named).collect::<Vec<_>>(),
                 "could_also_be_count": or.count,
             });
@@ -544,6 +554,7 @@ pub fn schema() -> Value {
                 "failures": {"anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}]}}}), "The commit that broke it."),
             "last_passing": or_null(commit.clone(), "The last commit before it that it passes on, of those that were looked at."),
             "failed_otherwise_since": or_null(commit.clone(), "When it had begun to fail earlier, in another way: the first commit of that."),
+            "came_back_from": or_null(commit.clone(), "The commit that was found is a merge, and what it merged had failed on this one already: that had been repaired, and came back."),
             "could_also_be": {"type": "array", "items": commit, "description": "Commits on which it could not be checked and that may hold what broke it, the newest ones."},
             "could_also_be_count": {"type": "integer", "description": "How many of those there are."},
             "made_sure": {"type": "boolean", "description": "It came out so more than once on the commit that was found, and on the one before it."},

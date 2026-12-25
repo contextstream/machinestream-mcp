@@ -1,15 +1,16 @@
 //! How tools say that what they were asked for is not there: a test, a script, a package.
 //!
 //! On a commit from before a test came, its check fails, and that says nothing of what broke it
-//! later. Or it passes, because no test is left to fail. So whoever looks for the commit that
-//! broke a check goes by this list. It is read there and nowhere else, and a failure is only read
-//! so when the check fails in another way on the commit that is broken.
+//! later. Or it passes, because no test is left to fail. Whoever compares a check on two commits
+//! goes by this. A failure that names a test is never read so: in a project of many packages one
+//! may have nothing to check, and another one fails.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::format::strip_ansi;
+use crate::how_it_fails::{Signs, OF_A_PACKAGE};
 
 /// What a line begins with, and what it has to have after that.
 const LINES: &[(&str, &str)] = &[
@@ -39,9 +40,9 @@ const LINES: &[(&str, &str)] = &[
     ("Usage Error: Couldn't find a script named \"", ""),
     ("error: Script not found \"", ""),
     // What scripts of such projects run
-    ("No test files found, exiting with code ", ""),
+    ("No test files found, exiting with code ", "1"),
     ("Error: No test files found", ""),
-    ("No tests found, exiting with code ", ""),
+    ("No tests found, exiting with code ", "1"),
     ("No files matching the pattern \"", "\" were found"),
     ("error TS5057: ", ""),
     ("error TS5058: ", ""),
@@ -85,7 +86,10 @@ pub fn nothing_there(exit: i32, output: &str) -> Option<String> {
     });
     let plain = strip_ansi(output);
     if exit == 0 {
-        return ran_nothing(&plain);
+        return ran_nothing(&plain).then(|| "no test ran".to_string());
+    }
+    if Signs::of(&plain).name_a_test() {
+        return None;
     }
     let is_one = |line: &&str| {
         let says = |(start, then): &(&str, &str)| {
@@ -100,31 +104,48 @@ pub fn nothing_there(exit: i32, output: &str) -> Option<String> {
     Some(crate::status::one_line(found.trim_matches(['=', ' ']), 160))
 }
 
-/// That a check passed because it ran no test at all: `cargo test total` where no test has that
-/// name, `go test ./... -run Total`.
-fn ran_nothing(output: &str) -> Option<String> {
-    let mut nothing = None;
-    for line in output.lines().map(str::trim) {
-        let sums_up = |start: &str| line.starts_with(start);
-        let is_nothing = if sums_up("test result: ") {
-            line.contains("ok. 0 passed; 0 failed; 0 ignored")
-        } else if sums_up("ok  \t") {
-            line.contains("[no tests to run]")
-        } else if sums_up("?   \t") {
-            line.contains("[no test files]")
-        } else if sums_up("# tests ") || sums_up("ℹ tests ") {
-            line.ends_with(" 0")
-        } else if sums_up("No test files found, ") || sums_up("No tests found, ") {
-            line.contains("exiting with code 0")
-        } else {
-            continue;
-        };
-        if !is_nothing {
-            return None;
-        }
-        nothing.get_or_insert("no test ran");
-    }
-    nothing.map(str::to_string)
+/// How the sums of test runners look when a test ran. A package may have some, and another none.
+const RAN: &[&str] = &[
+    r"test result: \w+\. (?:0 passed; )?(?:0 failed; )?(?:0 ignored; )?[1-9]",
+    r"ok  \t\S+\t(?:[\d.]+s|\(cached\))(?:\s+coverage: .*)?$",
+    r"(?:#|ℹ) (?:pass|fail) [1-9]",
+    r"Tests:?\s.*\b[1-9]\d* (?:passed|failed)\b",
+    r"Tests run: [1-9]",
+    r"[1-9]\d* (?:passing|failing)\b",
+    r"[1-9]\d* (?:examples?|specs?), ",
+    r"=* ?.*\b[1-9]\d* passed\b.* in [\d.]+s\b",
+    r"OK \([1-9]",
+    r"Passed!",
+];
+
+/// How they look when none did.
+const RAN_NONE: &[&str] = &[
+    r"test result: ok\. 0 passed; 0 failed; 0 ignored; 0 measured",
+    r"ok  \t\S+\t.*\[no tests to run\]",
+    r"\?   \t\S+\t\[no test files\]",
+    r"(?:#|ℹ) (?:tests|pass) 0$",
+    r"Tests:?\s+(?:\d+ (?:skipped|todo|total)[,| ]*)+(?:\(\d+\))?$",
+    r"No test(?:s| files) found, exiting with code 0",
+    r"0 passing\b",
+    r"0 (?:examples?|specs?), ",
+    r"Tests run: 0,",
+    r"=* ?\d+ (?:skipped|deselected)\b.* in [\d.]+s\b",
+    r"No tests executed!",
+    r"No test matches the given testcase filter",
+];
+
+/// Whether a check passed without any test: `cargo test total` where no test has that name, `go
+/// test ./... -run Total`, `jest -t total`.
+fn ran_nothing(output: &str) -> bool {
+    static SOME: LazyLock<Regex> = LazyLock::new(|| sums(RAN));
+    static NONE: LazyLock<Regex> = LazyLock::new(|| sums(RAN_NONE));
+    !SOME.is_match(output) && NONE.is_match(output)
+}
+
+/// Any of these at the start of a line, behind the package that the line may be from.
+fn sums(patterns: &[&str]) -> Regex {
+    let whole = format!(r"(?m)^{OF_A_PACKAGE}\s*(?:{})", patterns.join("|"));
+    Regex::new(&whole).expect("a valid pattern")
 }
 
 #[cfg(test)]
@@ -206,12 +227,35 @@ mod tests {
             ("TAP version 13\n1..0\n# tests 0\n# suites 0\n# pass 0\n".to_string(), true),
             ("# tests 10\n# pass 10\n".to_string(), false),
             ("No test files found, exiting with code 0\n".to_string(), true),
+            // A name that no test has, in jest and in vitest.
+            ("Test Suites: 1 skipped, 0 of 1 total\nTests:       1 skipped, 1 total\nSnapshots:   0 total\n".to_string(), true),
+            ("\n ↓ test/total.test.js (1 test | 1 skipped)\n\n Test Files  1 skipped (1)\n      Tests  1 skipped (1)\n   Start at  19:53:37\n".to_string(), true),
+            ("Tests:       2 skipped, 1 passed, 3 total\n".to_string(), false),
+            ("      Tests  1 passed | 1 skipped (2)\n".to_string(), false),
+            // One package has tests, and the other one has none.
+            ("PASS test/total.test.js\n\nTests:       1 passed, 1 total\n\n> types@1.0.0 test\n> jest --passWithNoTests\n\nNo tests found, exiting with code 0\n".to_string(), false),
+            ("No tests found, exiting with code 0\nNo tests found, exiting with code 0\n".to_string(), true),
+            ("packages/a test: # tests 0\npackages/a test: # pass 0\npackages/b test: # tests 3\npackages/b test: # pass 3\n".to_string(), false),
+            ("packages/a test: # tests 0\npackages/a test: # pass 0\n".to_string(), true),
+            ("  0 passing (1ms)\n".to_string(), true),
+            ("  3 passing (4ms)\n".to_string(), false),
+            ("===== 3 skipped in 0.01s =====\n".to_string(), true),
+            ("===== 2 passed, 3 skipped in 0.01s =====\n".to_string(), false),
+            ("0 examples, 0 failures\n".to_string(), true),
+            ("ok  \texample.test/shop\t(cached)\tcoverage: 81.0% of statements\n?   \texample.test/shop/cmd\t[no test files]\n".to_string(), false),
+            ("[INFO] Tests run: 0, Failures: 0, Errors: 0, Skipped: 0\n[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0\n".to_string(), false),
             ("Checked 12 files, no issues.\n".to_string(), false),
             (String::new(), false),
         ] {
             let said = nothing_there(0, &output);
             assert_eq!(said.as_deref(), is_nothing.then_some("no test ran"), "{output}");
         }
+        // Beside a test that fails, a package without tests says nothing.
+        let one = "  ● adds\n\nTests:       1 failed, 1 total\n\n> types@1.0.0 test\n\nNo tests found, exiting with code 0\n";
+        assert_eq!(nothing_there(1, one), None);
+        let one = "error: no test target named `gate` in default-run packages\n";
+        assert!(nothing_there(101, one).is_some());
+        assert_eq!(nothing_there(1, &format!("{one}not ok 1 - adds\n")), None);
         // pytest that broke down itself says the same words.
         let broke = "INTERNALERROR> ZeroDivisionError: division by zero\n\n===== no tests ran in 0.01s =====\n";
         assert_eq!(nothing_there(3, broke), None);

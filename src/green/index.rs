@@ -83,10 +83,12 @@ pub struct Seen {
     /// What was sent with it beside the files of `tree`. `None`: an older version did not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<Beside>,
-    /// So many runs came out so on these files. An answer from the cache is none of its own.
+    /// So many runs came out so on these files. An answer from the cache is none of its own, so
+    /// this is 0 when the run it came from is remembered elsewhere, or nowhere.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub runs: u32,
-    /// The time limit it was given, in seconds.
+    /// The time limit it was given, in seconds. `None` also for an answer from the cache: the
+    /// run it came from had another one, or none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
 }
@@ -148,7 +150,7 @@ impl Seen {
             }
             !is_same
         });
-        self.runs = (runs + u32::from(is_new_run)).max(1);
+        self.runs = runs + u32::from(is_new_run);
         all.push(self);
     }
 }

@@ -41,8 +41,9 @@ use search::Search;
 pub use search::{End, Hears, Looked, Said, Verdict};
 use there::There;
 
-/// New tests that go along when the check passes without them, or finds nothing to check.
-const MOST_NEW_TESTS: usize = 20;
+/// Tests that are not committed and go along when the check passes without them, or finds nothing
+/// to check.
+const MOST_OWN_TESTS: usize = 20;
 /// Lines shown of how it fails on the commit that was found, and of what that one changed.
 const OUTPUT_LINES: usize = 20;
 const PATCH_LINES: usize = 100;
@@ -88,9 +89,12 @@ pub async fn find(
     with.extend(named.iter().filter(|path| !there.contains(*path)).cloned());
     with.sort();
     with.dedup();
-    let mut new_tests = repo.new_files().await;
+    let (mut own_tests, mut changed) = tokio::join!(repo.new_files(), repo.changed_files());
+    own_tests.append(&mut changed);
     let goes = |path: &String| with.iter().any(|one| on_commit::is_below(path, one));
-    new_tests.retain(|path| on_commit::is_a_test(path) && !goes(path));
+    own_tests.retain(|path| on_commit::is_a_test(path) && !goes(path));
+    own_tests.sort();
+    own_tests.dedup();
     let needed = on_commit::needed(&repo, &cwd, &ask.command, Some(&tree)).await;
     let outcomes = green.as_ref();
     let outcomes = outcomes.map(|it| it.outcomes(&cwd, &ask.command, ask.timeout_seconds));
@@ -129,12 +133,12 @@ pub async fn find(
     let (mut search, mut commit, verdict) = begins(with.clone(), Vec::new()).await?;
     let mut without = None;
     let is_missing = search.judge.nothing().is_some();
-    if (verdict == Verdict::Passes || is_missing) && (1..=MOST_NEW_TESTS).contains(&new_tests.len())
+    if (verdict == Verdict::Passes || is_missing) && (1..=MOST_OWN_TESTS).contains(&own_tests.len())
     {
-        // It fails here, or nobody would ask. The new tests are the first that may be why.
-        let named = on_commit::named_among(&ask.command, &new_tests);
+        // It fails here, or nobody would ask. Tests that no commit has as they are may be why.
+        let named = on_commit::named_among(&ask.command, &own_tests);
         let going = if named.is_empty() {
-            new_tests.clone()
+            own_tests.clone()
         } else {
             named
         };
@@ -144,7 +148,7 @@ pub async fn find(
         };
         let new = on_commit::listed(&going);
         hears(Said::Goes(&format!(
-            "{how} without the new tests of the checkout. So they go along: {new}"
+            "{how} without the tests that are not committed. So they go along: {new}"
         )));
         let before = search.looked.pop();
         without = before.map(|one| (going.clone(), Box::new(one)));
@@ -152,7 +156,7 @@ pub async fn find(
     }
     let end = search.run(ask.good.as_deref(), commit).await?;
     let with = search.judge.held.with.clone();
-    new_tests.retain(|path| !with.contains(path));
+    own_tests.retain(|path| !with.contains(path));
     let mut report = Report {
         command: ask.command.clone(),
         cwd: cwd.clone(),
@@ -163,12 +167,12 @@ pub async fn find(
         again: search.again,
         without,
         parted: search.parted,
-        any_failure: search.any_failure,
+        what_counts: search.what_counts,
         end,
         output: None,
         patch: None,
         changed: Vec::new(),
-        new_tests,
+        own_tests,
         as_committed: false,
         took: started.elapsed(),
     };

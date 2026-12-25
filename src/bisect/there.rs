@@ -11,7 +11,7 @@ use super::search::{Hears, Judge, Looked, Said, Verdict};
 use crate::check::{self, CheckResult, CheckSpec, RunOptions, STOPPED};
 use crate::engine::Engine;
 use crate::green::{Commit, GreenStore, Outcome, Repo};
-use crate::how_it_fails::Signs;
+use crate::how_it_fails::{Likeness, Signs};
 use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At, Held};
 use crate::runlog::RunStore;
@@ -53,6 +53,8 @@ pub struct There<'a> {
 /// How a check fails.
 #[derive(Debug, Clone, Default)]
 pub struct Failure {
+    /// The tree of the commit it fails so on.
+    tree: String,
     /// There was nothing to check, or no program for it, as this says.
     nothing: Option<String>,
     signs: Signs,
@@ -124,8 +126,9 @@ impl There<'_> {
         run.await.remove(0)
     }
 
-    /// What a run that ended with `exit` says. `None`: its output is gone, so nobody can tell.
-    fn reads(&self, exit: i32, run_id: &str) -> Option<Read> {
+    /// What a run on `commit` that ended with `exit` says. `None`: its output is gone, so nobody
+    /// can tell.
+    async fn reads(&self, commit: &Commit, exit: i32, run_id: &str) -> Option<Read> {
         let looked_for = self.looked_for.as_ref();
         match exit {
             0 => {
@@ -145,14 +148,14 @@ impl There<'_> {
         let Some(looked_for) = looked_for else {
             return Some((Verdict::Fails, None));
         };
-        let here = self.failure(exit, run_id)?;
+        let here = self.failure(&commit.tree, exit, run_id)?;
         if here.was_stopped && !looked_for.was_stopped && !looked_for.is_any {
             let limit = self.timeout_seconds.unwrap_or_default();
             let why = format!("its time limit of {limit} s stopped it");
             return Some((Verdict::Unknown, Some(why)));
         }
         let how = || {
-            let how = here.signs.first.clone();
+            let how = here.signs.told();
             Some(how.unwrap_or(format!("exit {exit}")))
         };
         Some(match (&here.nothing, &looked_for.nothing) {
@@ -164,21 +167,49 @@ impl There<'_> {
             (None, None) if looked_for.was_stopped != here.was_stopped => {
                 (Verdict::FailsOtherwise, how())
             }
-            (None, None) if here.signs.is_another(&looked_for.signs) => {
-                (Verdict::FailsOtherwise, how())
-            }
-            (None, None) => (Verdict::Fails, None),
+            (None, None) => match self.is_the_same(looked_for, &here.signs, commit).await {
+                true => (Verdict::Fails, None),
+                false => (Verdict::FailsOtherwise, how()),
+            },
         })
     }
 
+    /// Whether all that `failure` tells of failed on `commit` too, as `there` says. A file that
+    /// moved since then has another path, and is the same.
+    async fn is_the_same(&self, failure: &Failure, there: &Signs, commit: &Commit) -> bool {
+        let files = match failure.signs.compared_to(there) {
+            Likeness::Same => return true,
+            Likeness::Another => return false,
+            Likeness::SameIfMoved(files) => files,
+        };
+        let root = format!("{}/", self.repo.root.to_string_lossy());
+        let whole = |file: &String| match file.strip_prefix(&root) {
+            Some(file) => Ok(file.to_string()),
+            None => check::resolve_cwd(&self.folder, Some(file)),
+        };
+        let files: Result<Vec<String>, String> = files.iter().map(whole).collect();
+        let Ok(files) = files else { return false };
+        // It is there now, and it was not there then.
+        let is_new = |file: &String| {
+            let mut with = self.held.with.iter();
+            !with.any(|path| on_commit::is_below(file, path))
+        };
+        let now = self.repo.there(&failure.tree, &files).await;
+        let then = self.repo.there(&commit.tree, &files).await;
+        files.iter().all(is_new)
+            && now.is_ok_and(|now| now.len() == files.len())
+            && then.is_ok_and(|then| then.is_empty())
+    }
+
     /// `None`: the run's output is gone.
-    fn failure(&self, exit: i32, run_id: &str) -> Option<Failure> {
+    fn failure(&self, tree: &str, exit: i32, run_id: &str) -> Option<Failure> {
         let output = self.store.read_log(run_id)?;
         let nothing = match exit {
             126 | 127 => Some(format!("exit {exit}, so a program was not there")),
             _ => nothing_there(exit, &output),
         };
         Some(Failure {
+            tree: tree.to_string(),
             nothing,
             signs: Signs::of(&output),
             was_stopped: exit == STOPPED && self.timeout_seconds.is_some(),
@@ -202,10 +233,10 @@ impl There<'_> {
         }
     }
 
-    fn result(&self, commit: &Commit, result: CheckResult) -> Looked {
+    async fn result(&self, commit: &Commit, result: CheckResult) -> Looked {
         let read = match result.exit_code.filter(|_| result.ran) {
             Some(exit) => {
-                let read = self.reads(exit, &result.run_id);
+                let read = self.reads(commit, exit, &result.run_id).await;
                 read.unwrap_or((Verdict::Fails, None))
             }
             None => (Verdict::Unknown, result.reason.clone()),
@@ -235,7 +266,8 @@ impl Judge for There<'_> {
             return Ok(None);
         };
         let seen = &known.seen;
-        Ok(self.reads(seen.exit, &seen.run_id).map(|read| {
+        let read = self.reads(commit, seen.exit, &seen.run_id).await;
+        Ok(read.map(|read| {
             let (same, other) = match seen.passed {
                 true => (known.passes, known.failures),
                 false => (known.failures, known.passes),
@@ -243,7 +275,7 @@ impl Judge for There<'_> {
             Looked {
                 run_id: Some(seen.run_id.clone()),
                 exit: Some(seen.exit),
-                runs: same,
+                runs: same.max(1),
                 was_other: other > 0,
                 ..self.looked(commit, read)
             }
@@ -271,7 +303,11 @@ impl Judge for There<'_> {
             "secret",
             "service_unreachable",
         ];
-        let result = self.run_on(commit, false).await;
+        let mut result = self.run_on(commit, false).await;
+        let limit = self.timeout_seconds;
+        if !limit.is_none_or(|limit| result.holds_within(limit)) {
+            result = self.run_on(commit, true).await;
+        }
         if self.stop.is_set() {
             return Err("it was stopped".to_string());
         }
@@ -286,7 +322,7 @@ impl Judge for There<'_> {
             return Err(format!("{why}{}", next.unwrap_or_default()));
         }
         self.has_run |= result.ran;
-        Ok(self.result(commit, result))
+        Ok(self.result(commit, result).await)
     }
 
     fn begins_with(&mut self, looked: &Looked) {
@@ -295,7 +331,8 @@ impl Judge for There<'_> {
         }
         let run = looked.exit.zip(looked.run_id.as_deref());
         // Without its output any failure is this one.
-        let failure = run.and_then(|(exit, run_id)| self.failure(exit, run_id));
+        let tree = &looked.commit.tree;
+        let failure = run.and_then(|(exit, run_id)| self.failure(tree, exit, run_id));
         self.looked_for = Some(failure.unwrap_or(Failure {
             is_any: true,
             ..Failure::default()
@@ -308,14 +345,41 @@ impl Judge for There<'_> {
         if self.stop.is_set() {
             return Err("it was stopped".to_string());
         }
-        let results = commits.iter().zip(results).filter(|(_, result)| result.ran);
-        let looked = results.map(|(commit, result)| self.result(commit, result));
-        Ok(looked.collect())
+        let mut looked = Vec::new();
+        for (commit, result) in commits.iter().zip(results).filter(|(_, result)| result.ran) {
+            looked.push(self.result(commit, result).await);
+        }
+        Ok(looked)
     }
 
-    fn takes_any_failure(&mut self) {
+    fn narrows(&mut self, other: &Looked) -> &'static str {
+        let run = other.exit.zip(other.run_id.as_deref());
+        let tree = &other.commit.tree;
+        let other = run.and_then(|(exit, run_id)| self.failure(tree, exit, run_id));
         if let Some(looked_for) = &mut self.looked_for {
+            let is_alike = |other: &Failure| {
+                other.was_stopped == looked_for.was_stopped && other.nothing == looked_for.nothing
+            };
+            let other = other.filter(is_alike);
+            let common = other.and_then(|other| looked_for.signs.in_common(&other.signs));
+            if let Some(common) = common.filter(|common| *common != looked_for.signs) {
+                looked_for.signs = common;
+                return "only what fails each time";
+            }
             looked_for.is_any = true;
         }
+        "any failure"
+    }
+
+    async fn reads_again(&mut self, looked: &Looked) -> (Verdict, Option<String>) {
+        let before = (looked.verdict, looked.why.clone());
+        let Some((exit, run_id)) = looked.exit.zip(looked.run_id.as_deref()) else {
+            return before;
+        };
+        let read = self.reads(&looked.commit, exit, run_id).await;
+        read.map_or(before, |read| {
+            let again = self.looked(&looked.commit, read);
+            (again.verdict, again.why)
+        })
     }
 }

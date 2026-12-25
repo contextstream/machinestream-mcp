@@ -4,7 +4,7 @@ use std::future::Future;
 
 use crate::check::CheckResult;
 use crate::format::seconds_text;
-use crate::green::{About, Commit, Repo};
+use crate::green::{About, Commit, Repo, Way};
 
 /// Commits whose files are compared with those a check is known to pass on.
 const KNOWN_HISTORY: usize = 2000;
@@ -17,6 +17,11 @@ const MOST_WITHOUT_ANSWER: usize = 4;
 const MOST_UNKNOWN: usize = 8;
 /// Commits named on which what broke it may be too.
 const OTHERS_NAMED: usize = 10;
+/// So many commits side by side that nobody looked at are worth a look, and how many looks.
+const UNSEEN: usize = 4;
+const LOOKS_BETWEEN: usize = 3;
+/// How often what is the same in two ways to fail becomes the failure that is looked for.
+const MOST_WAYS: usize = 3;
 /// Runs that come out so, before a commit is named by them. More are needed where one came out
 /// the other way before.
 const RUNS: u32 = 2;
@@ -118,6 +123,9 @@ pub struct Found {
     pub or: Others,
     /// It had passed before, and then it failed in another way from this one on.
     pub began: Option<Commit>,
+    /// It failed on this one already. That had been repaired, and came back with the merge that
+    /// was found.
+    pub came_back: Option<Commit>,
 }
 
 /// How a search came out.
@@ -161,9 +169,15 @@ pub trait Judge {
         &mut self,
         commits: &[Commit],
     ) -> impl Future<Output = Result<Vec<Looked>, String>> + Send;
-    /// It fails in more than one way on the same files. So from now on any failure is the one
-    /// that is looked for.
-    fn takes_any_failure(&mut self);
+    /// It failed otherwise in `other` than it did on the same files. So from now on it is what
+    /// both have in common that is looked for, or any failure, when that is nothing. Which one,
+    /// in words.
+    fn narrows(&mut self, other: &Looked) -> &'static str;
+    /// What a run that was looked at says after that.
+    fn reads_again(
+        &mut self,
+        looked: &Looked,
+    ) -> impl Future<Output = (Verdict, Option<String>)> + Send;
 }
 
 /// What is said while a search goes on.
@@ -197,8 +211,8 @@ pub struct Search<'a, J> {
     pub looked: Vec<Looked>,
     /// The runs that only made sure.
     pub again: Vec<Looked>,
-    /// It fails in more than one way on the same files, so any failure counts.
-    pub any_failure: bool,
+    /// It fails in more than one way on the same files, and so this counts.
+    pub what_counts: Option<&'static str>,
     /// A commit named as good that did not lead here, and the one where the two ways parted.
     pub parted: Option<(Commit, Commit)>,
     /// It could not run on the commit that was named as good, so that is taken on trust.
@@ -210,7 +224,22 @@ pub struct Search<'a, J> {
 enum Sure {
     Stands,
     Unsteady(Commit),
-    FailsInTwoWays,
+    /// It failed once more, but not in all that fails on the commit the search began with.
+    FailsInTwoWays(Box<Looked>),
+}
+
+/// What the commit that was named as good is good for.
+enum Given {
+    /// The search goes from here.
+    Passes(Commit),
+    /// It does not fail there as it does now, but it does not pass either.
+    HasNoAnswer(Commit),
+    Fails(Commit),
+}
+
+/// Whether it is the failure that is looked for.
+fn is_it(verdict: Verdict) -> bool {
+    verdict == Verdict::Fails
 }
 
 enum Next {
@@ -227,7 +256,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             judge,
             looked: Vec::new(),
             again: Vec::new(),
-            any_failure: false,
+            what_counts: None,
             parted: None,
             is_trusted: false,
             hears,
@@ -273,50 +302,144 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             Verdict::Fails => {}
             _ => return Ok(End::Unknown(bad)),
         }
+        let mut ways = 0;
         loop {
             let end = self.looks_for(good, bad.clone()).await?;
             match self.makes_sure(&end).await? {
                 Sure::Unsteady(commit) => return Ok(End::Unsteady(commit)),
-                Sure::FailsInTwoWays if !self.any_failure => {
-                    self.any_failure = true;
-                    self.judge.takes_any_failure();
+                Sure::FailsInTwoWays(other) if ways < MOST_WAYS => {
+                    ways += 1;
+                    let counts = self.judge.narrows(&other);
+                    self.what_counts = Some(counts);
                     for one in &mut self.looked {
-                        if one.verdict == Verdict::FailsOtherwise {
-                            (one.verdict, one.why) = (Verdict::Fails, None);
+                        if one.exit.is_some_and(|exit| exit != 0) {
+                            (one.verdict, one.why) = self.judge.reads_again(one).await;
                         }
                     }
-                    (self.hears)(Said::Goes(
-                        "It fails in more than one way on the same files. So any failure counts.",
-                    ));
+                    (self.hears)(Said::Goes(&format!(
+                        "It fails in more than one way on the same files. So {counts} counts."
+                    )));
                 }
                 _ => return Ok(end),
             }
         }
     }
 
-    async fn looks_for(&mut self, good: Option<&str>, mut bad: Commit) -> Result<End, String> {
+    async fn looks_for(&mut self, good: Option<&str>, newest: Commit) -> Result<End, String> {
+        let mut bad = newest.clone();
         let mut from = None;
+        let mut oldest = None;
         if let Some(name) = good {
             match self.given(name, &bad).await? {
-                Ok(commit) => from = Some(commit),
-                Err(fails) => return Ok(End::FailsThere(fails)),
+                Given::Passes(commit) => from = Some(commit),
+                Given::HasNoAnswer(commit) => oldest = Some(commit),
+                Given::Fails(commit) => return Ok(End::FailsThere(commit)),
             }
         }
+        let mut looks = LOOKS_BETWEEN;
         loop {
-            let from = match from.take() {
-                Some(commit) => commit,
-                None => match self.one_without_it(&mut bad).await? {
-                    Some(commit) => commit,
-                    None => return Ok(self.never_passed(bad, None).await),
-                },
+            let start = match from.take() {
+                Some(commit) => Some(commit),
+                None => self.one_without_it(&mut bad, oldest.as_ref()).await?,
             };
-            let is_it = |verdict| verdict == Verdict::Fails;
-            let (first, or) = self.between(from, bad, &is_it).await?;
-            match self.parent_that_fails(&first, &or).await? {
-                Some(parent) => bad = parent,
-                None => return self.told_of(first, or).await,
+            let (first, or) = match start {
+                Some(commit) => self.between(commit, bad.clone(), Way::All, &is_it).await?,
+                None => (bad.clone(), Others::default()),
+            };
+            if let Some(old) = self.parent_that_fails(&first, &or).await? {
+                if let Some(end) = self.came_back_since(&old, &newest).await? {
+                    return Ok(end);
+                }
+                bad = old;
+                continue;
+            }
+            // It may have been repaired for a while after that, and have broken once more.
+            if looks > 0 {
+                looks -= 1;
+                if let Some((middle, next)) = self.longest_unseen(&first, &newest).await? {
+                    (self.hears)(Said::Goes(
+                        "Was it repaired for a while since then? A look where nobody looked yet.",
+                    ));
+                    let verdict = self.look(&middle, None).await?;
+                    if matches!(verdict, Verdict::Passes | Verdict::FailsOtherwise) {
+                        (from, bad) = (Some(middle), next);
+                        continue;
+                    }
+                }
+            }
+            return self.told_of(first, or).await;
+        }
+    }
+
+    /// The middle of the longest stretch from `first` to `newest` where nobody looked, and the
+    /// next commit after it on which it fails. `None`: no stretch is long enough.
+    async fn longest_unseen(
+        &self,
+        first: &Commit,
+        newest: &Commit,
+    ) -> Result<Option<(Commit, Commit)>, String> {
+        let line = self.repo.first_parents(&newest.id, None).await?;
+        // The newest ones of this line have `first` in their history, and the others do not.
+        let (mut has, mut has_not) = (0, line.len());
+        while has_not - has > 1 {
+            let at = (has + has_not) / 2;
+            match self.repo.leads_to(&first.id, &line[at]).await {
+                true => has = at,
+                false => has_not = at,
             }
         }
+        let fails = |(_, id): &(usize, &String)| {
+            let mut looked = self.looked.iter();
+            looked.any(|one| one.commit.id == **id && one.verdict == Verdict::Fails)
+        };
+        let known = line[..has_not].iter().enumerate().filter(fails);
+        let ends: Vec<usize> = known.map(|(at, _)| at).chain([has_not]).collect();
+        let stretches = ends.windows(2).map(|two| (two[1] - two[0] - 1, two[0]));
+        let Some((length, before)) = stretches.max().filter(|(length, _)| *length >= UNSEEN) else {
+            return Ok(None);
+        };
+        let middle = self.repo.commit(&line[before + length.div_ceil(2)]).await?;
+        Ok(Some((middle, self.repo.commit(&line[before]).await?)))
+    }
+
+    /// When a commit after `old` passes, what fails on `old` was repaired there. If a merge of
+    /// something older brought it back, that is the one to name, and not what it merged.
+    async fn came_back_since(
+        &mut self,
+        old: &Commit,
+        newest: &Commit,
+    ) -> Result<Option<End>, String> {
+        let mut repaired = None;
+        for one in self
+            .looked
+            .iter()
+            .filter(|one| one.verdict == Verdict::Passes)
+        {
+            if self.repo.leads_to(&old.id, &one.commit.id).await {
+                repaired = Some(one.commit.clone());
+            }
+        }
+        let Some(repaired) = repaired else {
+            return Ok(None);
+        };
+        let way = Way::FirstParents;
+        let (merge, or) = self.between(repaired, newest.clone(), way, &is_it).await?;
+        let Some(before) = merge.parents.first().filter(|_| merge.parents.len() > 1) else {
+            return Ok(None);
+        };
+        let before = self.repo.commit(before).await?;
+        if self.look(&before, None).await? != Verdict::Passes {
+            return Ok(None);
+        }
+        let about = self.repo.about(&merge).await?;
+        Ok(Some(End::Broke(Box::new(Found {
+            first: merge,
+            about,
+            passes: Some(before),
+            or,
+            began: None,
+            came_back: Some(old.clone()),
+        }))))
     }
 
     /// A parent of `first` on which it fails too. Where the history has branches, one that was
@@ -342,8 +465,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         Ok(None)
     }
 
-    /// The commit to go from when `name` is the good one. `Err`: it fails there too.
-    async fn given(&mut self, name: &str, bad: &Commit) -> Result<Result<Commit, Commit>, String> {
+    async fn given(&mut self, name: &str, bad: &Commit) -> Result<Given, String> {
         let named = self.repo.commit(name).await?;
         if named.id == bad.id {
             let same = named.text();
@@ -368,13 +490,14 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         };
         let after = std::slice::from_ref(&good.id);
         if let Some(newer) = self.newest_that_passed(bad, after).await? {
-            return Ok(Ok(newer));
+            return Ok(Given::Passes(newer));
         }
         let verdict = self.look(&good, None).await?;
         self.is_trusted = verdict == Verdict::Unknown;
         Ok(match verdict {
-            Verdict::Fails => Err(good),
-            _ => Ok(good),
+            Verdict::Fails => Given::Fails(good),
+            Verdict::Passes | Verdict::Unknown => Given::Passes(good),
+            Verdict::Nothing | Verdict::FailsOtherwise => Given::HasNoAnswer(good),
         })
     }
 
@@ -439,7 +562,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             // It had failed already, in another way. Since when?
             if self.repo.leads_to(&passes_on.id, &other.id).await {
                 let fails = |verdict| matches!(verdict, Verdict::Fails | Verdict::FailsOtherwise);
-                let (since, others) = self.between(passes_on, other, &fails).await?;
+                let (since, others) = self.between(passes_on, other, Way::All, &fails).await?;
                 match self.verdict_of(&since) {
                     // Something else hid it for a while.
                     Some(Verdict::Fails) => (first, or) = (since, others),
@@ -455,16 +578,23 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             passes,
             or,
             began,
+            came_back: None,
         })))
     }
 
     /// A commit before `bad` that does not have its failure. The oldest one on the way that has
-    /// it becomes `bad`. When there is none, the first one on which it could not run.
-    async fn one_without_it(&mut self, bad: &mut Commit) -> Result<Option<Commit>, String> {
-        if let Some(commit) = self.newest_that_passed(bad, &[]).await? {
+    /// it becomes `bad`. When there is none, the first one on which it could not run. Nothing
+    /// before `oldest` is asked.
+    async fn one_without_it(
+        &mut self,
+        bad: &mut Commit,
+        oldest: Option<&Commit>,
+    ) -> Result<Option<Commit>, String> {
+        let after: Vec<String> = oldest.iter().map(|commit| commit.id.clone()).collect();
+        if let Some(commit) = self.newest_that_passed(bad, &after).await? {
             return Ok(Some(commit));
         }
-        let line = self.repo.first_parents(&bad.id).await?;
+        let line = self.repo.first_parents(&bad.id, oldest).await?;
         // Twice as far back each time, and at last to where it all began.
         let mut places: Vec<usize> = (0..)
             .map(|n| 1 << n)
@@ -506,7 +636,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             }
         }
         // Where it could not run on all that are older, it may have passed for a while.
-        Ok(without_it.or(unknown))
+        Ok(without_it.or(oldest.cloned()).or(unknown))
     }
 
     /// The first commit after `good` and up to `bad` for which `is_it` holds, and those that may
@@ -515,6 +645,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         &mut self,
         good: Commit,
         mut bad: Commit,
+        way: Way,
         is_it: &(dyn Fn(Verdict) -> bool + Send + Sync),
     ) -> Result<(Commit, Others), String> {
         let mut good = vec![good.id];
@@ -527,7 +658,7 @@ impl<'a, J: Judge + Send> Search<'a, J> {
                 true => (good.clone(), [&unknown[..], &nothing[..]].concat()),
                 false => ([&good[..], &nothing[..]].concat(), unknown.clone()),
             };
-            let (id, left) = match self.next(&without_it, &bad, &skipped).await? {
+            let (id, left) = match self.next(&without_it, &bad, &skipped, way).await? {
                 Next::Look(id, left) => (id, left),
                 Next::Nobody(others) => return Ok((bad, others)),
             };
@@ -549,8 +680,9 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         good: &[String],
         bad: &Commit,
         skipped: &[String],
+        way: Way,
     ) -> Result<Next, String> {
-        let left = self.repo.halves(&bad.id, good).await?;
+        let left = self.repo.halves(&bad.id, good, way).await?;
         let is_open = |id: &&String| **id != bad.id && !skipped.contains(id);
         let open = left.iter().filter(is_open).count();
         let skipped: Vec<String> = left
@@ -565,10 +697,10 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         let mut longest = Vec::new();
         if open > 0 {
             let beyond = [good, &skipped[..]].concat();
-            longest = self.repo.halves(&bad.id, &beyond).await?;
+            longest = self.repo.halves(&bad.id, &beyond, way).await?;
             longest.retain(|id| *id != bad.id);
             for one in &skipped {
-                let mut older = self.repo.halves(one, good).await?;
+                let mut older = self.repo.halves(one, good, way).await?;
                 older.retain(|id| id != one);
                 let is_oldest = !older.iter().any(|id| skipped.contains(id));
                 if is_oldest && older.len() > longest.len() {
@@ -633,7 +765,12 @@ impl<'a, J: Judge + Send> Search<'a, J> {
                 }
                 before.runs += 1;
                 if before.verdict != one.verdict {
-                    sure = Sure::FailsInTwoWays;
+                    // That of the two which has not all that is looked for.
+                    let other = match one.verdict {
+                        Verdict::Fails => before.clone(),
+                        _ => one.clone(),
+                    };
+                    sure = Sure::FailsInTwoWays(Box::new(other));
                 }
             }
             self.again.extend(again);

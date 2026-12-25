@@ -38,9 +38,9 @@ fn report(now: DateTime<Utc>) -> Report {
         ],
         without: None,
         parted: None,
-        any_failure: false,
+        what_counts: None,
         changed: Vec::new(),
-        new_tests: Vec::new(),
+        own_tests: Vec::new(),
         as_committed: false,
         nothing: None,
         stopped: None,
@@ -60,6 +60,7 @@ fn report(now: DateTime<Utc>) -> Report {
             passes: Some(start),
             or: Others::default(),
             began: None,
+            came_back: None,
         })),
         output: Some(("left: 5\nright: 6".to_string(), 40)),
         patch: Some((
@@ -193,7 +194,7 @@ fn a_report_says_how_else_it_ended() {
     report.looked[1].verdict = Verdict::Fails;
     let said = report.text(Reader::Agent, now);
     let start = "`cargo test` in api fails on every commit that was looked at, back to aaaaaaaaaa (Start).\n\
-         Before that, on 9999999999 (Before), there was nothing to check yet: it has no api.\n\
+         Before that, on 9999999999 (Before), there was nothing to check: it has no api.\n\
          Its output there (2 of 40 lines):\n";
     assert!(said.starts_with(start), "{said}");
     has(
@@ -216,7 +217,7 @@ fn a_report_says_how_else_it_ended() {
         &report.text(Reader::Agent, now),
         &[
             "\nOnto each commit went, as it is in the checkout: api/tests/tax.rs. Without that, the check passes.\n",
-            "\nNext: No commit passes with the new tests of the checkout. When they are about something that is not committed yet, no commit broke it",
+            "\nNext: No commit was found that passes with the tests that are not committed. When they are about something else that is not, no commit broke it",
         ],
     );
     without.verdict = Verdict::Fails;
@@ -249,6 +250,7 @@ fn a_report_says_how_else_it_ended() {
             passes,
             or,
             began,
+            came_back: None,
         }))
     };
     let older = commit("7", "Older", "6");
@@ -276,12 +278,16 @@ fn a_report_says_how_else_it_ended() {
         &["unresolved import `shop::tax`. No commit was found that it passes on. Run again"],
     );
     // Any failure counts, and the search went from where two ways parted.
-    report.any_failure = true;
+    report.what_counts = Some("any failure");
+    if let End::Broke(found) = &mut report.end {
+        found.came_back = Some(commit("6", "Older still", "4"));
+    }
     report.stopped = Some(5);
     report.parted = Some((commit("5", "Release", "4"), older));
     has(
         &report.text(Reader::Agent, now),
         &[
+            "\nWhat it merged fails since 6666666666 (Older still) or an older one. That had been repaired here, and came back with the merge.\n",
             "\nIt fails in more than one way on the same files, so any failure counted.\n",
             "\nHow it fails: its time limit of 5 s stopped it.\n",
             "\n5555555555 (Release) did not lead here, so the search went from where the two ways parted: 7777777777 (Older).\n",

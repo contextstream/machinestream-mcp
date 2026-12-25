@@ -528,7 +528,7 @@ async fn a_search_is_not_misled_by_what_was_not_there_yet() {
         .insert(tree_of(&sandbox, &commits[3]));
     let never = cli(&sandbox, &fake, &["bisect", "fixture", "gate", "all"]).await;
     assert_eq!(never.code, 1, "{}", never.out);
-    let oldest = format!(" back to {} (Step 4).\nBefore that, on {} (Step 3), there was nothing to check yet: error: no test target", &commits[4][..10], &commits[3][..10]);
+    let oldest = format!(" back to {} (Step 4).\nBefore that, on {} (Step 3), there was nothing to check: error: no test target", &commits[4][..10], &commits[3][..10]);
     assert!(never.out.contains(&oldest), "{}", never.out);
 }
 
@@ -685,12 +685,30 @@ async fn new_tests_go_along_when_it_passes_without_them() {
     let found = cli(&sandbox, &fake, &["bisect", "fixture", "gate"]).await;
     assert_eq!(found.code, 0, "{}", found.out);
     for part in [
-        format!("\n  passes  {} (Step 9), 0.2 s\n  It passes there without the new tests of the checkout. So they go along: tests/receipt.rs\n  fails   ", &commits[9][..10]),
+        format!("\n  passes  {} (Step 9), 0.2 s\n  It passes there without the tests that are not committed. So they go along: tests/receipt.rs\n  fails   ", &commits[9][..10]),
         format!("\n{} (Step 5) is the first commit on which it fails.\n", &commits[5][..10]),
         "\nOnto each commit went, as it is in the checkout: tests/receipt.rs. Without that, the check passes.\n".to_string(),
     ] {
         assert!(found.out.contains(&part), "{part:?}\n{}", found.out);
     }
+
+    // One that was changed goes too, as no commit has it as it is now.
+    support::git(&sandbox.project, &["add", "tests"]);
+    support::git(&sandbox.project, &["commit", "-q", "-m", "Add a test"]);
+    let tree = tree_of(&sandbox, "HEAD");
+    fake.state.untested_trees.lock().unwrap().insert(tree);
+    write(&sandbox, "tests/receipt.rs", "a new case in it\n");
+    let found = cli(&sandbox, &fake, &["bisect", "fixture", "gate", "each"]).await;
+    let goes = "\n  It passes there without the tests that are not committed. So they go along: tests/receipt.rs\n";
+    let named = format!(
+        "\n{} (Step 5) is the first commit on which it fails.\n",
+        &commits[5][..10]
+    );
+    assert!(
+        found.out.contains(goes) && found.out.contains(&named),
+        "{}",
+        found.out
+    );
 
     // When it passes with them too, something else in the checkout breaks it.
     fake.state.untested_trees.lock().unwrap().clear();

@@ -37,6 +37,15 @@ impl Blob {
     }
 }
 
+/// Which commits lie between two of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// All that led from the one to the other.
+    All,
+    /// Those of the branch itself, and not what was merged into it.
+    FirstParents,
+}
+
 /// Where the checkout stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
@@ -324,8 +333,15 @@ impl Repo {
 
     /// The commits up to `bad` that are in the history of none of the `good` ones: first the one
     /// that cuts them best in two, last `bad` itself.
-    pub async fn halves(&self, bad: &str, good: &[String]) -> Result<Vec<String>, String> {
-        let mut asked = vec!["rev-list", "--bisect-all", bad, "--not"];
+    pub async fn halves(
+        &self,
+        bad: &str,
+        good: &[String],
+        way: Way,
+    ) -> Result<Vec<String>, String> {
+        let mut asked = vec!["rev-list", "--bisect-all"];
+        asked.extend((way == Way::FirstParents).then_some("--first-parent"));
+        asked.extend([bad, "--not"]);
         asked.extend(good.iter().map(String::as_str));
         let lines = self.listed(&asked).await?;
         // "<id> (dist=3)"
@@ -333,16 +349,40 @@ impl Repo {
         Ok(lines.iter().filter_map(id).collect())
     }
 
-    /// The commits that led to `commit`, that one first: of each its first parent.
-    pub async fn first_parents(&self, commit: &str) -> Result<Vec<String>, String> {
-        self.listed(&["rev-list", "--first-parent", commit, "--"])
-            .await
+    /// The commits that led to `commit`, that one first: of each its first parent. Without those
+    /// in the history of `oldest`.
+    pub async fn first_parents(
+        &self,
+        commit: &str,
+        oldest: Option<&Commit>,
+    ) -> Result<Vec<String>, String> {
+        let mut asked = vec!["rev-list", "--first-parent", commit, "--not"];
+        asked.extend(oldest.map(|oldest| oldest.id.as_str()));
+        self.listed(&asked).await
     }
 
     /// Whether this clone holds only the newest part of the history.
     pub async fn is_shallow(&self) -> bool {
         let said = self.listed(&["rev-parse", "--is-shallow-repository"]).await;
         said.is_ok_and(|lines| lines.first().is_some_and(|line| line == "true"))
+    }
+
+    /// The files of the checkout that are not as the last commit has them, without those that it
+    /// lacks and those that were deleted.
+    pub async fn changed_files(&self) -> Vec<String> {
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-relative",
+            "--no-renames",
+            "--no-ext-diff",
+            "--diff-filter=AMT",
+            "-z",
+            "HEAD",
+            "--",
+        ];
+        let out = run(&self.root, &[], None, &args).await;
+        nul_separated(&out.unwrap_or_default()).collect()
     }
 
     /// The files of the checkout that git does not know yet and does not ignore.
@@ -423,24 +463,6 @@ impl Repo {
     pub async fn where_they_part(&self, one: &str, other: &str) -> Option<String> {
         let lines = self.listed(&["merge-base", one, other]).await.ok()?;
         lines.into_iter().next()
-    }
-
-    /// The commits that `tip` has and none of `others`: the newest `most` of them, and how many
-    /// they are.
-    pub async fn only_in(
-        &self,
-        tip: &str,
-        others: &[String],
-        most: usize,
-    ) -> Result<(Vec<Commit>, usize), String> {
-        let mut asked = vec!["rev-list", tip, "--not"];
-        asked.extend(others.iter().map(String::as_str));
-        let ids = self.listed(&asked).await?;
-        let mut newest = Vec::new();
-        for id in ids.iter().take(most) {
-            newest.push(self.commit(id).await?);
-        }
-        Ok((newest, ids.len()))
     }
 
     /// Whether `one` is `other`, or in its history.

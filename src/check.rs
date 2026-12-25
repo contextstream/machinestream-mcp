@@ -31,7 +31,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
 use crate::engine::Engine;
 use crate::green::{Beside, GreenStore, Head, LastPassed, Ran, Repo, Seen};
-use crate::how_it_fails::Signs;
+use crate::how_it_fails::{Likeness, Signs};
 use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At, Held, Lent};
 use crate::own_programs;
@@ -190,12 +190,13 @@ impl Before {
         let output = store.read_log(&seen.run_id).unwrap_or_default();
         let signs = Signs::of(&output);
         let nothing = nothing_there(seen.exit, &output);
-        let is_another = !seen.passed && nothing.is_none() && signs.is_another(now);
+        let is_another = !seen.passed && nothing.is_none();
+        let is_another = is_another && now.compared_to(&signs) == Likeness::Another;
         Self {
             passed: seen.passed,
             run_id: seen.run_id.clone(),
             nothing,
-            otherwise: signs.first.filter(|_| is_another),
+            otherwise: signs.told().filter(|_| is_another),
         }
     }
 }
@@ -206,6 +207,13 @@ pub const STOPPED: i32 = 124;
 impl CheckResult {
     pub fn passed(&self) -> Option<bool> {
         self.ran.then(|| self.exit_code == Some(0))
+    }
+
+    /// Whether it says how the command comes out within so many seconds. An answer from the cache
+    /// is from a run that may have taken longer.
+    pub fn holds_within(&self, limit: u64) -> bool {
+        let took = self.first_ran_seconds;
+        !self.cached || took.is_some_and(|took| took < limit as f64)
     }
 
     /// The seconds after which its time limit stopped it.
@@ -1692,6 +1700,26 @@ mod tests {
                 assert_eq!(away.reason, "the service could not be reached");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_from_the_cache_says_only_what_its_run_did() {
+        let spec = CheckSpec {
+            command: "npm test".into(),
+            cwd: None,
+        };
+        let mut result = not_signed_in(&spec);
+        assert!(result.holds_within(1));
+        result.cached = true;
+        for (took, limit, holds) in [
+            (Some(3.5), 2, false),
+            (Some(3.5), 4, true),
+            (Some(2.0), 2, false),
+            (None, 60, false),
+        ] {
+            result.first_ran_seconds = took;
+            assert_eq!(result.holds_within(limit), holds, "{took:?} {limit}");
         }
     }
 

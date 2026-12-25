@@ -344,10 +344,10 @@ It passes on 9e5fec792e (Offer gift wrap). Run again on both, it came out the sa
 ```
 
 - **Your checkout is not touched.** `git bisect` checks out one commit after another in the folder it is started in. This checks out nothing, so you and your agent go on working there.
-- **A new test finds an old bug.** Write one that shows it, and look with that. No commit has its file yet, so it goes onto each of them as it is in your checkout. New tests go by themselves when the check does not fail without them, and `with` takes other files along.
-- **It looks for this failure, not for any.** On an old commit the test may not exist yet, or the code it is about, or the suite was red for another reason. None of that counts, and the answer says so. When the check had begun to fail earlier in another way, it names that commit too.
+- **A new test finds an old bug.** Write one that shows it, and look with that. No commit has its file yet, so it goes onto each of them as it is in your checkout. Tests that are not committed go by themselves when the check does not fail without them, and `with` takes other files along.
+- **It looks for this failure, not for any.** On an old commit the test may not exist yet, or the code it is about, or the suite was red for another reason, or it always is. None of that counts, and the answer says so. When the check had begun to fail earlier in another way, it names that commit too.
 - **It says what it cannot know.** A commit that does not build, or that has nothing to check, is passed over. When it may hold what broke the check, the answer names it.
-- **It makes sure.** The check runs once more on the commit it found and on the one before it. One that passes and fails on the same files blames nobody, and the answer says that instead.
+- **It makes sure.** The check runs once more on the commit it found and on the one before it, and once in the longest stretch that it had passed over, in case it was repaired there for a while. One that passes and fails on the same files blames nobody, and the answer says that instead.
 - **It remembers.** What is known of a commit's files is not run again. A search that was stopped goes on where it was.
 - **Your own checks do not wait for it.** The files of commits are kept apart from your checkout's on MachineStream too, with packages and builds of their own.
 
@@ -403,7 +403,7 @@ machinestream-mcp doctor --explain-upload
 - The command as written, the folder inside the repository it runs in, and time limits.
 - Who the repository is: its folder name and a SHA-256 digest of its `origin` URL. The URL itself is never sent.
 - Your checkout as git sees it on top of its last commit: the commit's tree id, the checkout's tree id, and for each changed, added or deleted path its name, mode and content hash. The contents of changed and added files go with the call.
-- With `commit`, and in a search with `bisect`, a commit's files stand in place of your checkout's. Of the checkout go only the files you name in `with`, the generated files of a type check, and in a search the new files that its command names, and the new tests when the check does not fail without them.
+- With `commit`, and in a search with `bisect`, a commit's files stand in place of your checkout's. Of the checkout go only the files you name in `with`, the generated files of a type check, and in a search the new files that its command names, and the tests that are not committed when the check does not fail without them.
 - The checkout's absolute path, so paths in the output name your files.
 - A description of the machine: operating system and CPU architecture, the number of CPUs, whether the process runs as root, the time zone's name, and for each tool the command uses the first line of its `--version` (user name, home folder name and host name removed, path-like words left out). A tool is not asked when that could start something of the checkout, such as a Rust toolchain that it names by its path.
 - With a plain TypeScript check (`tsc --noEmit`), the generated files its config includes although git ignores them, for example `.next/types`. Without them it could not give your machine's answer.

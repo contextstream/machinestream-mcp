@@ -89,7 +89,7 @@ fn looked(commit: &Commit, verdict: Verdict) -> Looked {
         verdict,
         why: (!matches!(verdict, Verdict::Passes | Verdict::Fails)).then(|| "it has none".into()),
         run_id: Some("run".to_string()),
-        exit: None,
+        exit: Some(i32::from(verdict != Verdict::Passes)),
         result: Some(Box::new(crate::check::not_signed_in(&spec))),
         runs: 1,
         was_other: false,
@@ -150,8 +150,16 @@ impl<F: Fn(&str) -> Verdict + Send> Judge for &mut Rule<F> {
         Ok(commits.iter().enumerate().filter_map(said).collect())
     }
 
-    fn takes_any_failure(&mut self) {
+    fn narrows(&mut self, _other: &Looked) -> &'static str {
         self.is_any = true;
+        "any failure"
+    }
+
+    async fn reads_again(&mut self, looked: &Looked) -> (Verdict, Option<String>) {
+        match looked.verdict {
+            Verdict::FailsOtherwise => (Verdict::Fails, None),
+            verdict => (verdict, looked.why.clone()),
+        }
     }
 }
 
@@ -290,7 +298,7 @@ async fn what_is_known_already_is_not_asked_again() {
     let (end, looked) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
     assert_eq!(found(&end), commits[50]);
     // From the newest that passed in a checkout on: 15 commits are left.
-    assert!(judge.asked <= 4, "{} times", judge.asked);
+    assert!(judge.asked <= 5, "{} times", judge.asked);
     let from_before = looked.iter().filter(|one| one.result.is_none());
     assert_eq!(from_before.count(), 2);
 
@@ -453,6 +461,80 @@ async fn many_commits_that_cannot_be_checked_do_not_end_it() {
     }
 }
 
+/// It broke, was repaired, and broke once more. The last time is the one that matters now.
+#[tokio::test]
+async fn a_failure_that_was_repaired_for_a_while_is_looked_for_where_it_came_back() {
+    use Verdict::{Fails, Passes};
+    let (history, commits) = History::line(60);
+    let repo = history.repo().await;
+    let at = |id: &str| commits.iter().position(|one| one == id).unwrap();
+    for (places, first) in [
+        // From the newest one back it is looked for at 58, 57, 55, 51, 43, 27 and 0.
+        (vec![(5, Fails), (30, Passes), (42, Fails)], 42),
+        (vec![(5, Fails), (33, Passes), (38, Fails)], 38),
+        (vec![(0, Fails), (10, Passes), (20, Fails)], 20),
+        (
+            vec![
+                (5, Fails),
+                (12, Passes),
+                (26, Fails),
+                (34, Passes),
+                (36, Fails),
+            ],
+            36,
+        ),
+    ] {
+        let comes_out = since(&places);
+        let mut judge = rule(|id: &str| comes_out(at(id)));
+        let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+        assert_eq!(at(found(&end)), first, "{places:?}");
+        assert!(judge.asked <= 18, "{places:?}: {}", judge.asked);
+    }
+}
+
+/// A merge of an old branch puts a file back as it was before it was repaired.
+#[tokio::test]
+async fn a_merge_that_brings_an_old_failure_back_is_the_one() {
+    let (history, commits) = History::line(3);
+    history.git(&["checkout", "-q", "-b", "old"]);
+    let old: Vec<String> = (0..3).map(|n| history.commit(&format!("o{n}"))).collect();
+    history.git(&["checkout", "-q", "main"]);
+    // m0 repairs it.
+    let main: Vec<String> = (0..5).map(|n| history.commit(&format!("m{n}"))).collect();
+    history.git(&["merge", "-q", "-m", "merge", "old"]);
+    let merge = history.git(&["rev-parse", "HEAD"]);
+    let after: Vec<String> = (5..8).map(|n| history.commit(&format!("m{n}"))).collect();
+    let repo = history.repo().await;
+    // Broken since 1, or from the start.
+    for since in [1, 0] {
+        for good in [None, Some(main[2].as_str())] {
+            let mut judge = rule(|id: &str| {
+                let passes = main.iter().chain(&commits[..since]).any(|one| one == id);
+                if passes {
+                    Verdict::Passes
+                } else {
+                    Verdict::Fails
+                }
+            });
+            let (end, _) = search(&repo, &mut judge, good, "HEAD").await.unwrap();
+            assert_eq!(found(&end), merge, "{since} {good:?}");
+            let Found {
+                came_back, passes, ..
+            } = broke(&end);
+            assert_eq!(came_back.as_ref().unwrap().id, commits[2]);
+            assert_eq!(passes.as_ref().unwrap().id, main[4]);
+        }
+    }
+    // It was never repaired: then the merge has nothing to do with it.
+    let mut judge = rule(|id: &str| match id == commits[0] {
+        true => Verdict::Passes,
+        false => Verdict::Fails,
+    });
+    let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+    assert_eq!(found(&end), commits[1]);
+    assert!(old.len() + after.len() == 6 && broke(&end).came_back.is_none());
+}
+
 /// What the check says of each commit of a line: from each of these places on it comes out so.
 fn since(places: &[(usize, Verdict)]) -> impl Fn(usize) -> Verdict + '_ {
     move |at| {
@@ -475,6 +557,18 @@ async fn nothing_to_check_on_the_way_is_no_answer() {
         (vec![(9, Nothing), (13, Fails)], 13, 4),
         // It was there and passed before it broke.
         (vec![(3, Nothing), (6, Passes), (13, Fails)], 13, 0),
+        // It came after the good one, broke, and was away for a while.
+        (
+            vec![
+                (0, Nothing),
+                (3, Passes),
+                (5, Fails),
+                (9, Nothing),
+                (13, Fails),
+            ],
+            5,
+            0,
+        ),
     ] {
         for good in [None, Some(commits[1].as_str())] {
             let comes_out = since(&places);
@@ -719,7 +813,7 @@ async fn a_failure_with_two_looks_is_one_failure() {
             let (bad, _) = search.begin("HEAD").await.unwrap();
             let end = search.run(None, bad).await.unwrap();
             let looks = search.looked.iter().map(|one| one.verdict);
-            (end, search.any_failure, looks.collect::<Vec<_>>())
+            (end, search.what_counts.is_some(), looks.collect::<Vec<_>>())
         }
     };
     // It looks as if something else had begun at 14.
@@ -940,7 +1034,13 @@ async fn any_history_gives_the_commit_that_broke_it() {
         // It may have failed before those on which it could not run, and nobody looked there.
         let is_seen = matches!(end, End::Broke(_)) || unknown.is_empty();
         if culprit.parents.len() == 1 && is_seen {
-            assert!(is_named || has_more, "seed {seed}: {culprit:?} {end:?}");
+            let looked: Vec<String> = looked.iter().map(Looked::line).collect();
+            let culprit = culprit.text();
+            let looked = looked.join("\n");
+            assert!(
+                is_named || has_more,
+                "seed {seed}: {culprit}\n{looked}\n{end:?}"
+            );
         }
         if unknown.is_empty() && first.parents.len() == 1 {
             assert_eq!(or.count, 0, "seed {seed}: {or:?}");
