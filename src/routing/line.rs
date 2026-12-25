@@ -277,7 +277,8 @@ impl Reader {
         }
         let first = &self.pipelines[piece.first];
         let after = &self.pipelines[piece.last + 1..];
-        let filtered = !piece.whole && first.commands.len() > 1;
+        let piped = !piece.whole && first.commands.len() > 1;
+        let filtered = piped || self.groups_around(piece).next().is_some();
         // Nothing may take its status for a check's later on (`if [ $? -ne 0 ]`).
         if let Some(at) = after.iter().position(|one| one.reads_a_status(line)) {
             if filtered || after[at..].iter().any(|one| one.misses(line)) {
@@ -287,8 +288,7 @@ impl Reader {
         if (filtered && self.is_news(line, piece.last)) || self.asks_the_file(line, piece) {
             return Told::Never;
         }
-        let mut groups = self.groups_around(piece);
-        if !groups.all(|one| one.filters(line, &lets_words_through)) {
+        if !self.lets_words_out(line, piece) {
             return Told::Never;
         }
         // `a && b | filter` stands for a pipeline of its own wherever one may stand, but not
@@ -297,7 +297,7 @@ impl Reader {
         // that has to fail.
         let in_one_step =
             first.led || first.instead || first.writes_a_file(line) || self.ends_on_failure;
-        if filtered && !in_one_step {
+        if piped && !in_one_step {
             Told::Before
         } else {
             Told::There
@@ -432,23 +432,29 @@ impl Reader {
         }
     }
 
-    /// The filters that the errors of `piece` go into together with those of a group around it.
+    /// The pipelines that read the output of a group with `piece` in it.
     fn groups_around(&self, piece: &Piece) -> impl Iterator<Item = &Pipeline> {
         let mut around = vec![self.pipelines[piece.first].block];
         while let Some(block) = around.last().copied().filter(|block| *block != 0) {
             around.push(self.blocks[block].around);
         }
-        self.pipelines.iter().filter(move |one| {
-            one.errors_too && one.reads.is_some_and(|block| around.contains(&block))
-        })
+        let reads_one = move |one: &&Pipeline| one.reads.is_some_and(|it| around.contains(&it));
+        self.pipelines.iter().filter(reads_one)
+    }
+
+    /// Whether what a check in `piece` says of itself comes through the filters that a group
+    /// around it goes into. With no `2>&1` it goes past them.
+    fn lets_words_out(&self, line: &str, piece: &Piece) -> bool {
+        self.groups_around(piece)
+            .filter(|one| one.errors_too)
+            .all(|one| one.filters(line, &lets_words_through))
     }
 
     /// Whether words beside the output of `piece` would be read as its own. A build says all
     /// the same where its files are, when the filters are there to show what they get.
     fn would_be_read(&self, line: &str, piece: &Piece) -> bool {
-        let shows = |one: &Pipeline| one.filters(line, &lets_words_through);
-        self.groups_around(piece).next().is_some()
-            && !(purpose::builds(&piece.command) && self.groups_around(piece).all(shows))
+        self.groups_around(piece).any(|one| one.errors_too)
+            && !(purpose::builds(&piece.command) && self.lets_words_out(line, piece))
     }
 
     /// Whether something on the line may want the files that `build` makes. `in_a_piece` says

@@ -426,6 +426,7 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "ls || fixture a 2>&1 | grep error",
         "time fixture a 2>&1 | grep error",
         "(cd web && fixture a) 2>&1 | tail -3",
+        "(cd web && fixture a) | grep error",
         "if [ -d web ]; then fixture a; fi",
         "if [ -d web ]; then fixture a; else rm -rf x; fi",
         "fixture a || { echo failed; exit 1; }",
@@ -506,6 +507,8 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a 2>&1 | grep -c error; [ $? -ne 0 ] && echo clean",
         "fixture a 2>&1 | grep error && exit 1; echo clean",
         "time fixture a 2>&1 | grep error || echo 'No errors'",
+        "(cd web && fixture a) | grep error || echo 'No errors'",
+        "{ fixture a; } | grep -c error; [ $? -ne 0 ] && echo clean",
         // And so may be what a file does not hold.
         "fixture a > out.log 2>&1; grep -q error out.log || echo clean",
         "fixture a &> out.log; [ -s out.log ] && cat out.log || echo clean",
@@ -911,10 +914,18 @@ echo $status > "$ROOM/$key"
             );
             let kept = self.dir.path().join("kept");
             std::fs::create_dir_all(&kept).unwrap();
-            // Claude Code types into bash or zsh, whichever the person has.
+            // Claude Code types into bash or zsh, whichever the person has, and puts an `&&`
+            // behind the line. A `set -e` on it does nothing then. For bash it is left out, so
+            // that it does. (On its own zsh takes `{ …; } && x` and `{ …; } && if …` for two
+            // things.)
             let shell = std::env::var("ROUTING_SHELL").unwrap_or_else(|_| "bash".into());
-            let done = std::process::Command::new(shell)
-                .args(["-c", "eval \"$LINE\"; ended=$?; pwd; exit $ended"])
+            let run = if shell == "zsh" {
+                "eval \"$LINE\" && true; ended=$?; pwd; exit $ended"
+            } else {
+                "trap pwd EXIT; eval \"$LINE\""
+            };
+            let done = std::process::Command::new(&shell)
+                .args(["-c", run])
                 .current_dir(&folder)
                 .env("LINE", line)
                 .env("PATH", path)
@@ -985,6 +996,7 @@ echo $status > "$ROOM/$key"
             if line.contains("pipefail") {
                 found.retain(|check| !check.command.contains('|'));
             }
+
             (!found.is_empty()).then_some((seed + round, line, found, one_stream))
         })
     }
