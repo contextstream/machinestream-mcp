@@ -583,6 +583,10 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
             began: None,
         },
         output: Some(("left: 5\nright: 6".to_string(), 40)),
+        patch: Some((
+            "-    prices.sum()\n+    prices.skip(1).sum()".to_string(),
+            2,
+        )),
         took: Duration::from_millis(2100),
     };
     let said = report.text(Reader::Agent, now);
@@ -597,17 +601,29 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
          \x20 left: 5\n\
          \x20 right: 6\n\
          Run 20260101-000000-abcd.\n\
+         What it changed:\n\
+         -    prices.sum()\n\
+         +    prices.skip(1).sum()\n\n\
          Onto each commit went, as it is in the checkout: api/tests/tax.rs.\n\
          Looked at:\n\
          \x20 fails   cccccccccc (Add ?[31mred), known\n\
          \x20 passes  aaaaaaaaaa (Start), known\n\
          \x20 fails   bbbbbbbbbb (Add taxes), known\n\
          3 commits in 2.1 s, 3 of them without a run. The checkout was not touched.\n\
-         Next: Read what it changed with `git show bbbbbbbbbb`, fix it in the files as they are now, and run the check again."
+         Next: Fix it in the files as they are now, and run the check again."
     );
     assert!(report
         .text(Reader::Person, now)
         .ends_with("\nNext: git show bbbbbbbbbb"));
+    // A long one is cut, and then there is more to read.
+    report.patch = Some(("+ one line".to_string(), 900));
+    let said = report.text(Reader::Agent, now);
+    assert!(
+        said.contains("\nWhat it changed (1 of 900 lines):\n+ one line\n"),
+        "{said}"
+    );
+    let next = "\nNext: Read all that it changed with `git show bbbbbbbbbb`. Fix it in the files";
+    assert!(said.contains(next), "{said}");
     let structured = report.structured();
     assert_eq!(structured["outcome"], "found");
     assert_eq!(structured["first_failing"]["subject"], "Add taxes");

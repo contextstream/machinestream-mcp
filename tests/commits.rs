@@ -554,6 +554,13 @@ async fn an_agent_finds_the_commit_that_broke_it() {
     assert_eq!(structured["outcome"], "found", "{found}");
     assert_eq!(structured["first_failing"]["commit"], commits[7]);
     assert_eq!(structured["first_failing"]["files"], json!(["src/lib.rs"]));
+    let patch = structured["first_failing"]["patch"].as_str().unwrap();
+    let change = "\n-pub fn step() -> u8 { 6 }\n+pub fn step() -> u8 { 7 }";
+    assert!(
+        patch.starts_with("diff --git a/src/lib.rs b/src/lib.rs\n"),
+        "{patch}"
+    );
+    assert!(patch.ends_with(change), "{patch}");
     assert_eq!(structured["last_passing"]["commit"], commits[6]);
     let text = text_of(&found);
     assert!(text.contains("\nLooked at:\n  fails   "), "{text}");

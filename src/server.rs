@@ -1623,7 +1623,7 @@ impl MachineStream {
             .get_progress_token()
             .map(|token| tokio::spawn(forward_progress(context.peer.clone(), token, 1, inbox)));
         let hears = |looked: &bisect::Looked, left: Option<usize>| {
-            let left = left.map(|left| format!(" ({left} commits were left)"));
+            let left = left.map(|left| format!("  [{left} left]"));
             let message = format!("{}{}", looked.line(), left.unwrap_or_default());
             let _ = events.send(CheckEvent::Notice { index: 0, message });
         };
@@ -1637,6 +1637,13 @@ impl MachineStream {
         if let Some(forwarder) = forwarder {
             forwarder.abort();
         }
+        // Whoever comes over the network reads what checks say, and not the files themselves.
+        let found = found.map(|found| {
+            found.map(|mut report| {
+                report.patch.take_if(|_| scope.http);
+                report
+            })
+        });
         match found {
             Some(Ok(report)) => structured_result(
                 report.text(Reader::Agent, chrono::Utc::now()),
@@ -1991,7 +1998,7 @@ pub fn broke_prompt_text(check: Option<&str>) -> String {
          1. {check} If it passes, say so and stop. If it comes back as not run remotely, say why and stop.\n\
          2. When the result names the files that changed since it last passed, look there first: `last_green` with `diff: true` shows the changes.\n\
          3. When there are uncommitted changes, run it once more with `commit: \"HEAD\"`. If it passes there, one of them broke it: `git diff HEAD` and `git status` show them.\n\
-         4. If it fails there too, a commit broke it. Call `bisect` with the command, as narrow as it goes: the one test file rather than the whole suite. Then read the commit it finds with `git show`.\n\
+         4. If it fails there too, a commit broke it. Call `bisect` with the command, as narrow as it goes: the one test file rather than the whole suite. Its answer has what the commit it finds changed.\n\
          5. Say what broke it: the commit, who made it and when, or the uncommitted change; the lines that matter; why the check fails with them; and the fix you propose. When the check comes out differently on the same files, say that instead of blaming anybody.\n\
          Do not change any code until you have said it."
     )
