@@ -216,7 +216,7 @@ impl Route {
             Why::ChangesFiles => "it changes files, and those are here".into(),
             Why::WritesAFile => "it writes a file that is wanted here".into(),
             Why::OnlyHere => "it counts on something only this machine has".into(),
-            Why::Secret => "a secret is typed in front of it, and that is not sent".into(),
+            Why::Secret => "something on it looks like a secret, and that is not sent".into(),
             Why::Unheard => {
                 "the rest of the line goes by its result, and could not tell a check that failed from one that did not run".into()
             }

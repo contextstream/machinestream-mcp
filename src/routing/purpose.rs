@@ -573,11 +573,11 @@ fn secrets(text: &str) -> Vec<(Range<usize>, String)> {
             let secret = unquoted(&text[value.clone()]);
             if is_a_key(secret) || (telling && is_secret(name, secret)) {
                 let what = if name.is_empty() {
-                    "a word of it"
+                    "a word of the command".to_string()
                 } else {
-                    name
+                    format!("the value of {name}")
                 };
-                found.push((value, what.to_string()));
+                found.push((value, what));
             }
         }
     }

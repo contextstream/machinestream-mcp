@@ -97,7 +97,7 @@ Claude Code calls a hook before it runs a shell line. `machinestream-mcp hook cl
 - **Trouble is met once.** When the service cannot be reached, does not know the account or has too much to do, everything stays here for a while. When it turns away one command, that one stays, and when it says the same of a second one, everything does.
 - **Where it was quicker.** Both sides' times come from the engine's store, which the ContextStream MCP reads and writes too. A build and the checks after it that may read its files stay on one side, because the files it makes stay where it ran. A linter does not care.
 - **It is quick.** Every shell command waits for the hook. It answers in about 5 milliseconds when nothing on the line can be a check, because it first looks whether a pattern names one of the line's programs, and compiles patterns only then.
-- **The settings file stays the person's.** Entries are added and taken out by editing the text, so order, comments and blanks stay, and the result is compared with the original before it is written.
+- **The settings file stays the person's.** Entries are added and taken out by editing the text, so order and layout stay, and the result is compared with the original before it is written. Claude Code passes over a file with a comment in it as a whole, so nothing is added to one, and the person is told.
 
 Other clients can change a command in a hook as well, but run it in a sandbox without a network, so this is for Claude Code only.
 

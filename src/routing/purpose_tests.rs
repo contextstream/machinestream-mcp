@@ -211,7 +211,8 @@ fn a_secret_is_told_from_a_word_that_stands_for_one() {
         ),
         ("MY_PAT=4242-abcd-4242 npm test", "MY_PAT"),
     ] {
-        assert_eq!(secret_in(command).as_deref(), Some(name), "{command}");
+        let what = format!("the value of {name}");
+        assert_eq!(secret_in(command), Some(what), "{command}");
         assert_eq!(typed(command), Some(Why::Secret), "{command}");
         assert!(
             masked(command).contains(&format!("{name}=… npm test")),

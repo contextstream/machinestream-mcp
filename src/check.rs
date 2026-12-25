@@ -615,10 +615,8 @@ async fn remote_attempt(
         }
     };
     for (outcome, spec) in outcomes.iter_mut().zip(specs) {
-        if let Some(name) = secret_in(&spec.command) {
-            let why = format!(
-                "{name} is set in front of it to what looks like a secret, and that is not sent"
-            );
+        if let Some(what) = secret_in(&spec.command) {
+            let why = format!("{what} looks like a secret, and that is not sent");
             *outcome = turned(TurnedAway::new("secret", why));
         }
     }

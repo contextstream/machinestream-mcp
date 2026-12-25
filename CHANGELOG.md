@@ -7,7 +7,7 @@
 - `machinestream-mcp check '<command>'` runs a command remotely or not at all.
 - A check answered from the cache comes back in about 0.7 seconds instead of 1.2: a check like one of the last minutes goes straight to the service.
 - `machinestream-mcp run` and `check` stop the remote run when they are asked to end, also by a time limit or a terminal that closes, and not only by Ctrl-C. Under `nohup` they go on.
-- A command with what looks like a secret typed in front of it (`STRIPE_SECRET_KEY=sk_live_... npm test`) is not sent, whoever asks for it. It is one for your machine.
+- A command with what looks like a secret on it (`STRIPE_SECRET_KEY=sk_live_... npm test`) is not sent, whoever asks for it. It is one for your machine.
 - A tool for which the checkout names a program by its path, such as a Rust toolchain in `rust-toolchain.toml`, is not asked for its version any more, because asking started that program.
 - A TypeScript check whose config includes generated files that git ignores (`.next/types`, for example) takes them with it, so its answer is the one your machine gives.
 - `status` and `doctor` say when a newer version is out. They ask GitHub at most once a day, and `MACHINESTREAM_UPDATE_CHECK=off` never asks.

@@ -302,7 +302,7 @@ machinestream-mcp doctor --explain-upload
 **Never sent**
 
 - Anything else `.gitignore` leaves out, untracked `node_modules` folders, and Cargo's `target` folder.
-- A command with what looks like a secret typed in front of it (`STRIPE_SECRET_KEY=sk_live_... npm test`). None of it is sent, and the command is one for your machine.
+- A command with what looks like a secret on it (`STRIPE_SECRET_KEY=sk_live_... npm test`). None of it is sent, and the command is one for your machine.
 - A changed or new file that looks like a credential: `.env` files, SSH and other private keys, service-account JSON, `.npmrc`, `.pypirc`, `.netrc` and similar. Those paths are withheld, and the result names them. Paths listed in `.contextignore` or `.contextstream/ignore` are withheld too.
 - Your API key. It authenticates to the API only. The stream a check runs on gets a token for that one call, or one that is good for this repository's checks for five minutes.
 

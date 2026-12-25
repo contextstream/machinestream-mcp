@@ -561,9 +561,9 @@ async fn a_secret_typed_in_front_of_a_check_goes_nowhere() {
     let asked = desk.cli(&["check", &line]).await;
     assert_eq!(asked.code, 75, "{}", asked.out);
     assert!(
-        asked
-            .out
-            .contains("A_TOKEN is set in front of it to what looks like a secret"),
+        asked.out.contains(
+            "nothing ran: the value of A_TOKEN looks like a secret, and that is not sent."
+        ),
         "{}",
         asked.out
     );

@@ -22,7 +22,7 @@ We will acknowledge the report, confirm its scope, coordinate a fix and its disc
   In a session that skips permission prompts, the line it makes holds your command as well, for the shell to run when the service does not: `if machinestream-mcp check ... 'npm test'; then ...; else npm test; fi`. Claude Code sees both on the line, so its own rules are held against your command there too.
 
   What the permission does allow, without a question, is what a remote check is: a snapshot of the checkout goes to the service, and one of the commands the service takes runs on it there, with [no external network](https://machinestream.io/security#network) while it runs. `routing off` takes all of it out again.
-- **Secrets on a command line.** A command with a variable in front of it that looks like a secret (`STRIPE_SECRET_KEY=sk_live_... npm test`) is not sent, by any tool, and not written to any of this program's files.
+- **Secrets on a command line.** A command with what looks like a secret on it (`STRIPE_SECRET_KEY=sk_live_... npm test`, `npm test -- --token=...`) is not sent, by any tool, and the secret is not written to any of this program's files. It is known by the name of its variable or option, or by how such keys begin. That is a guess, so do not count on it alone.
 - **Commands.** The server sends commands to the service. It runs a command on your machine only when you set `MACHINESTREAM_LOCAL_FALLBACK=1`, and never over HTTP.
 
 ## The HTTP transport
