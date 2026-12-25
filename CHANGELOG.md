@@ -2,7 +2,7 @@
 
 ## 0.4.0
 
-- The first check of a session does not wait for the machine any more. When a client starts a session, or Claude Code types a command after a break, the machine wakes, takes the project over and installs its packages in the background. Only in checkouts whose checks ran remotely in the last week, once at most between two checks, and for nothing. `MACHINESTREAM_PREPARE=off` never does it.
+- The first check of a session does not wait for the machine any more. When a client starts a session, or Claude Code types a command after a break, the machine wakes, takes the project over and installs its packages in the background. Only in checkouts whose checks ran remotely in the last week and may still do so, once at most between two checks, and for nothing. `MACHINESTREAM_PREPARE=off` never does it.
 - Setup offers to run a first check of the project it was started in: its own type check, lint or tests. You see how it does on MachineStream before any agent does, and that the same check again comes from the cache.
 - `machinestream-mcp push-checks` writes `.machinestream.yml` from the checks that pass in your checkout, so that [every push to GitHub](https://machinestream.io/docs/push-checks) runs them too. It asks first, and never changes a file that is there.
 - `status` says what MachineStream did for you in the last seven days: how many commands ran there and for how long, and how many were answered from an earlier result instead. At a terminal its next step is a command to type, with a check of your own project in it.

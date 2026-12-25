@@ -3,7 +3,8 @@
 //! `npm run lint` runs a script of the nearest package. In a repository of many packages the
 //! command may name another one (`-w web`, `--filter web`, `yarn workspace web`), or all of
 //! them (`-r`, `--workspaces`), and the scripts are read from there. Where it cannot be told
-//! which are meant, all of them are.
+//! which are meant, all of them are: a filter by what changed (`[main]`), or by what depends
+//! on what (`web...`), is more than is read here.
 
 use std::path::{Path, PathBuf};
 
@@ -70,6 +71,8 @@ pub struct Script<'a> {
     /// The folder the line names for it.
     folder: Option<&'a str>,
     whose: Whose<'a>,
+    /// The package at the top is meant as well.
+    and_top: bool,
 }
 
 impl<'a> Script<'a> {
@@ -91,7 +94,10 @@ impl<'a> Script<'a> {
             more: Vec::new(),
             folder: None,
             whose: Whose::Nearest,
+            and_top: false,
         };
+        // All of them, unless some are named.
+        let mut recursive = false;
         while let Some(word) = rest.next() {
             let (option, value) = word
                 .split_once('=')
@@ -102,9 +108,9 @@ impl<'a> Script<'a> {
                 "-C" | "--dir" | "--prefix" | "--cwd" if its_own => {
                     script.folder = value.or_else(|| rest.next());
                 }
-                "-r" | "--recursive" | "-ws" | "--workspaces" if its_own => {
-                    script.whose = Whose::All;
-                }
+                "-r" | "--recursive" if its_own => recursive = true,
+                "-ws" | "--workspaces" if its_own => script.whose = Whose::All,
+                "--include-workspace-root" | "-iwr" if its_own => script.and_top = true,
                 "-w" | "--workspace-root" if its_own && manager != "npm" => {
                     script.whose = Whose::Top;
                 }
@@ -112,6 +118,11 @@ impl<'a> Script<'a> {
                     script.names(value.or_else(|| rest.next())?);
                 }
                 "workspace" if script.name.is_empty() => script.names(rest.next()?),
+                // `yarn workspaces run lint`, `yarn workspaces foreach -A run lint`.
+                "workspaces" if script.name.is_empty() => {
+                    script.whose = Whose::All;
+                    rest.by_ref().find(|word| *word == "run")?;
+                }
                 "--" if manager == "npm" => {
                     script.more.extend(rest);
                     break;
@@ -122,6 +133,9 @@ impl<'a> Script<'a> {
                 _ if option.starts_with('-') => {}
                 _ => script.name = if word == "t" { "test" } else { word },
             }
+        }
+        if recursive && script.whose == Whose::Nearest {
+            script.whose = Whose::All;
         }
         (!script.name.is_empty()).then_some(script)
     }
@@ -153,54 +167,79 @@ impl<'a> Script<'a> {
             .folder
             .map_or_else(|| folder.to_path_buf(), |to| folder.join(to));
         let nearest = || folder.ancestors().find_map(Package::at);
-        match &self.whose {
+        let top = || top_of(&folder).as_deref().and_then(Package::at);
+        let mut packages: Vec<Package> = match &self.whose {
             Whose::Nearest => nearest().into_iter().collect(),
-            Whose::Top => top_of(&folder)
-                .as_deref()
-                .and_then(Package::at)
-                .into_iter()
-                .collect(),
+            Whose::Top => top().into_iter().collect(),
             Whose::All => all_around(&folder),
-            Whose::Of(named) => {
-                let all = all_around(&folder);
-                // `web...` takes in what it depends on, `!web` leaves one out: these are more
-                // than is read here.
-                if named
-                    .iter()
-                    .any(|one| one.contains("...") || one.starts_with('!'))
-                {
-                    return all;
-                }
-                all.into_iter()
-                    .filter(|one| named.iter().any(|name| is_named(one, name, &folder)))
-                    .collect()
+            Whose::Of(named) if named.iter().any(|one| is_more_than_a_name(one)) => {
+                all_around(&folder)
             }
+            Whose::Of(named) => {
+                let folders: Vec<PathBuf> = named
+                    .iter()
+                    .flat_map(|name| folders_named(name, &folder))
+                    .collect();
+                let is_meant = |one: &Package| {
+                    named.iter().any(|name| is_its_name(one, name))
+                        || folders.iter().any(|inside| one.folder.starts_with(inside))
+                };
+                all_around(&folder).into_iter().filter(is_meant).collect()
+            }
+        };
+        if self.and_top {
+            packages.extend(top());
         }
+        packages
     }
 }
 
-/// Whether `package` goes by `name` for a command typed in `folder`: its name, with or without
-/// its scope, its folder, or a pattern for either.
-fn is_named(package: &Package, name: &str, folder: &Path) -> bool {
+/// Whether a filter says more than a name, a folder or a pattern for them.
+fn is_more_than_a_name(filter: &str) -> bool {
+    let inner = filter.trim_matches(['{', '}']);
+    let is_plain = |c: char| c.is_alphanumeric() || "@/._-*~+".contains(c);
+    inner.contains("...") || !inner.chars().all(is_plain)
+}
+
+/// Whether `package` goes by `name`, which may be a pattern: with its scope or without.
+fn is_its_name(package: &Package, name: &str) -> bool {
     let own = package.name.as_str();
     let without_scope = own.rsplit('/').next().unwrap_or(own);
-    if name == own || (!name.is_empty() && name == without_scope) {
-        return true;
+    !name.is_empty() && (goes_by(own, name) || goes_by(without_scope, name))
+}
+
+/// Whether `text` is `pattern`, in which a `*` stands for anything.
+fn goes_by(text: &str, pattern: &str) -> bool {
+    let mut pieces = pattern.split('*');
+    let first = pieces.next().unwrap_or("");
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let mut last = None;
+    for piece in pieces {
+        if let Some(before) = last.replace(piece) {
+            let Some(at) = rest.find(before) else {
+                return false;
+            };
+            rest = &rest[at + before.len()..];
+        }
     }
-    if let Some((start, end)) = name.split_once('*') {
-        return own.starts_with(start)
-            && own.ends_with(end)
-            && own.len() >= start.len() + end.len();
+    last.map_or(rest.is_empty(), |last: &str| rest.ends_with(last))
+}
+
+/// The folders that `name`, a path or a pattern for some, means for a command typed in
+/// `folder`: from there, or from the top. npm takes one with several packages in it, too.
+fn folders_named(name: &str, folder: &Path) -> Vec<PathBuf> {
+    let path = name.trim_matches(['{', '}']);
+    if path.trim_matches(['.', '/']).is_empty() {
+        return vec![folder.to_path_buf()];
     }
-    let path = name.trim_matches(['{', '}']).trim_end_matches('/');
-    let path = path.strip_prefix("./").unwrap_or(path);
-    let tops = [Some(folder.to_path_buf()), top_of(folder)];
-    // npm takes a folder with several of them, too.
-    !path.is_empty()
-        && tops
-            .into_iter()
-            .flatten()
-            .any(|top| package.folder.starts_with(top.join(path)))
+    let mut tops = vec![folder.to_path_buf()];
+    tops.extend(top_of(folder));
+    tops.dedup();
+    tops.iter()
+        .flat_map(|top| found_by(path, top).unwrap_or_else(|| vec![top.clone()]))
+        .collect()
 }
 
 /// The folder at the top of a repository of many packages, from one inside it.
@@ -229,15 +268,33 @@ fn patterns_in(folder: &Path) -> Option<Vec<String>> {
     listed(package.get("workspaces")?)
 }
 
-/// The words of the list under `key` in a YAML file of the plain kind these are.
+/// The words of the list under `key` in a YAML file of the plain kind these are: one to a line
+/// behind a `-`, or all of them in brackets.
 fn yaml_list(text: &str, key: &str) -> Vec<String> {
-    let mut lines = text.lines().skip_while(|line| line.trim_end() != key);
-    lines.next();
+    let word = |word: &str| word.trim().trim_matches(['\'', '"']).to_string();
+    let mut lines = text
+        .lines()
+        .map(|line| line.split(" #").next().unwrap_or("").trim_end())
+        .skip_while(|line| !line.starts_with(key));
+    let behind = lines.next().map_or("", |line| line[key.len()..].trim());
+    if let Some(start) = behind.strip_prefix('[') {
+        let mut list = start.to_string();
+        while !list.contains(']') {
+            let Some(line) = lines.next() else { break };
+            list.push_str(line);
+        }
+        let list = list.split(']').next().unwrap_or("");
+        return list
+            .split(',')
+            .map(word)
+            .filter(|one| !one.is_empty())
+            .collect();
+    }
     lines
-        .map(|line| line.split(" #").next().unwrap_or("").trim())
+        .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map_while(|line| line.strip_prefix('-'))
-        .map(|word| word.trim().trim_matches(['\'', '"']).to_string())
+        .map(word)
         .collect()
 }
 
@@ -251,16 +308,9 @@ pub fn all_around(folder: &Path) -> Vec<Package> {
     let patterns = patterns_in(&top).unwrap_or_default();
     // A `!` in front leaves some out. Reading them too is a guess in the safe direction.
     for pattern in patterns.iter().filter(|one| !one.starts_with('!')) {
-        let mut found = vec![top.clone()];
-        for part in pattern.split('/').filter(|part| !matches!(*part, "" | ".")) {
-            found = match part {
-                "**" => with_all_inside(found),
-                part => found.iter().flat_map(|one| inside(one, part)).collect(),
-            };
-            if found.len() > MOST_PACKAGES * 8 {
-                return Vec::new();
-            }
-        }
+        let Some(found) = found_by(pattern, &top) else {
+            return Vec::new();
+        };
         folders.extend(found);
     }
     folders.sort();
@@ -272,23 +322,35 @@ pub fn all_around(folder: &Path) -> Vec<Package> {
     packages
 }
 
+/// The folders below `top` that a pattern of a path finds. `None`: too many.
+fn found_by(pattern: &str, top: &Path) -> Option<Vec<PathBuf>> {
+    let mut found = vec![top.to_path_buf()];
+    for part in pattern.split('/').filter(|part| !matches!(*part, "" | ".")) {
+        found = match part {
+            "**" => with_all_inside(found),
+            part => found.iter().flat_map(|one| inside(one, part)).collect(),
+        };
+        if found.len() > MOST_PACKAGES * 8 {
+            return None;
+        }
+    }
+    Some(found)
+}
+
 /// The folders in `folder` whose name goes by one part of a pattern.
 fn inside(folder: &Path, part: &str) -> Vec<PathBuf> {
-    let Some((start, end)) = part.split_once('*') else {
+    if !part.contains('*') {
         return Some(folder.join(part))
             .filter(|one| one.is_dir())
             .into_iter()
             .collect();
-    };
+    }
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     entries
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            !NOT_LOOKED_IN.contains(&&*name)
-                && name.starts_with(start)
-                && name.ends_with(end)
-                && name.len() >= start.len() + end.len()
+            !NOT_LOOKED_IN.contains(&&*name) && goes_by(&name, part)
         })
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
@@ -375,10 +437,28 @@ mod tests {
             ("pnpm --filter {packages} lint", &["@mono/web", "api"]),
             ("pnpm --filter web... lint", &everybody),
             ("pnpm --filter !web lint", &everybody),
+            ("pnpm --filter '[origin/main]' lint", &everybody),
+            ("pnpm --filter './packages/*' lint", &["@mono/web", "api"]),
+            ("pnpm --filter './packages/**' lint", &["@mono/web", "api"]),
+            ("pnpm --filter '{packages/w*}' lint", &["@mono/web"]),
+            ("pnpm --filter '*mi*' lint", &["admin"]),
+            ("pnpm --filter '@mono/*' lint", &["@mono/web"]),
+            ("pnpm -r --filter api lint", &["api"]),
+            ("pnpm --filter api -r lint", &["api"]),
             ("pnpm -r lint", &everybody),
             ("pnpm -w lint", &["top"]),
             ("yarn workspace api lint", &["api"]),
             ("yarn workspace api run lint", &["api"]),
+            ("yarn workspaces run lint", &everybody),
+            ("yarn workspaces foreach -A run lint", &everybody),
+            (
+                "yarn workspaces foreach -pt --include web run lint",
+                &everybody,
+            ),
+            (
+                "npm run lint -w api --include-workspace-root",
+                &["api", "top"],
+            ),
             ("npm run lint -w missing", &[]),
         ] {
             for dir in [&npm, &pnpm] {
@@ -392,6 +472,41 @@ mod tests {
         );
         assert_eq!(meant(&npm, "packages/web", "pnpm -w lint"), ["top"]);
         assert_eq!(meant(&npm, "packages/web", "npm run lint -w api"), ["api"]);
+    }
+
+    #[test]
+    fn the_file_of_pnpm_is_read_as_people_write_it() {
+        let expected = ["packages/*", "apps/**"];
+        for text in [
+            "packages:\n  - packages/*\n  - apps/**\n",
+            "packages:   # where they are\n- 'packages/*'\n\n  # and\n- \"apps/**\" # deeper\ncatalog:\n  - no\n",
+            "catalog:\n  a: 1\npackages: ['packages/*', \"apps/**\"]\n",
+            "packages: [\n  packages/*,\n  apps/**, # deeper\n]\nother:\n  - no\n",
+        ] {
+            assert_eq!(yaml_list(text, "packages:"), expected, "{text}");
+        }
+        assert_eq!(yaml_list("catalog:\n  - a\n", "packages:"), [""; 0]);
+    }
+
+    #[test]
+    fn a_star_stands_for_anything() {
+        for (text, pattern, is_one) in [
+            ("web", "web", true),
+            ("web", "we", false),
+            ("web", "*", true),
+            ("web", "w*", true),
+            ("web", "*b", true),
+            ("web", "w*b", true),
+            ("wb", "w*b", true),
+            ("w", "w*w", false),
+            ("admin", "*mi*", true),
+            ("admin", "a*m*n", true),
+            ("admin", "a*n*m", false),
+            ("admin", "*x*", false),
+            ("a-b-b", "a*-b", true),
+        ] {
+            assert_eq!(goes_by(text, pattern), is_one, "{text} {pattern}");
+        }
     }
 
     #[test]

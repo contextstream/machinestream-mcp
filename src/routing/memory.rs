@@ -33,6 +33,9 @@ pub struct Memory {
     /// For every checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pause: Option<Pause>,
+    /// What happened before this is no reason to do anything by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nothing_before: Option<u64>,
     #[serde(default)]
     checkouts: BTreeMap<String, Checkout>,
 }
@@ -97,16 +100,17 @@ impl Memory {
             .unwrap_or_default()
     }
 
-    /// Change what is remembered. Best effort: what cannot be written is forgotten.
-    pub fn change(change: impl FnOnce(&mut Self)) {
+    /// Change what is remembered. What cannot be written is forgotten, and the answer is no.
+    pub fn change(change: impl FnOnce(&mut Self)) -> bool {
         let path = path();
         let before = Self::read_from(&path);
         let mut memory = before.clone();
         change(&mut memory);
-        if memory != before {
-            memory.tidy(now());
-            let _ = memory.write_to(&path);
+        if memory == before {
+            return true;
         }
+        memory.tidy(now());
+        memory.write_to(&path).is_ok()
     }
 
     fn write_to(&self, path: &Path) -> std::io::Result<()> {
@@ -182,6 +186,17 @@ impl Memory {
             .into_iter()
             .flatten()
             .find(|pause| pause.until > now)
+    }
+
+    /// The person turned off what is done by itself: nothing before now is a reason to go on
+    /// with it.
+    pub fn begin_anew(&mut self) {
+        self.nothing_before = Some(now());
+    }
+
+    /// Whether something that happened at `at` counts still.
+    pub fn counts(&self, at: u64) -> bool {
+        self.nothing_before.is_none_or(|start| at > start)
     }
 
     /// The machine there is asked to get ready for this checkout now.

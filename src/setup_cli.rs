@@ -512,8 +512,10 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         step(false, &format!("Claude Code: runs its checks here while remote checks are off. Have them sent later with: {} routing on", routing::PROGRAM));
     }
 
-    // 6. See it work, on the person's own project.
-    if ready && !scripted && in_checkout(root) {
+    // 6. See it work, on the person's own project. Enter is a yes here, so it is not asked on
+    // the terminal of somebody whose program runs this.
+    let is_asked_here = own_terminal().flatten().is_some();
+    if ready && !scripted && is_asked_here && in_checkout(root) {
         if let (Some(asker), Some(engine)) =
             (asker.as_mut(), Engine::connect(&settings, root).await)
         {
@@ -554,8 +556,14 @@ async fn show_a_check(engine: &Arc<Engine>, root: &Path, settings: &Settings, as
     let Some(command) = first_check::of(root, &|command| machine.takes(command, root)) else {
         return;
     };
-    let question =
-        format!("  See it work on this project? This runs `{command}` on MachineStream. [Y/n] ");
+    let Ok(checks) = engine.refresh_status().await else {
+        return;
+    };
+    let price = checks.price_line();
+    let price = price.split(". ").next().unwrap_or("").trim_end_matches('.');
+    let question = format!(
+        "  See it work on this project? `{command}` runs on MachineStream, and once more to show the cache.\n  ({price}) [Y/n] "
+    );
     if !yes_or_enter(asker.ask(&question)) {
         return;
     }

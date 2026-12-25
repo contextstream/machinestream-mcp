@@ -94,6 +94,13 @@ impl Rules {
         self.patterns.iter().any(|pattern| pattern.is_in(&line))
     }
 
+    /// Whether a check can go at all, handed over by `program` (a word of the shell).
+    pub fn let_checks_go(&self, program: &str) -> bool {
+        self.unreadable.is_none()
+            && !self.keeps_inside(super::PROGRAM)
+            && !self.may_mean(&format!("{program} check 'npm test'"))
+    }
+
     /// This one command runs outside the sandbox.
     pub fn sandbox_is_off(&mut self) {
         self.sandboxed = false;

@@ -776,22 +776,24 @@ pub fn sent_back(folder: &Path, command: &str, keep: Keep, why: &str) {
     }
     let checkout = check_routing::checkout_key(folder);
     let key = key_of(command);
-    match keep {
-        Keep::Command => check_routing::remember(folder, bare(command), Outcome::HostRefused),
-        Keep::CommandForNow => Memory::change(|memory| {
+    if keep == Keep::Command {
+        check_routing::remember(folder, bare(command), Outcome::HostRefused);
+        return;
+    }
+    Memory::change(|memory| match keep {
+        Keep::Command => {}
+        Keep::CommandForNow => {
             if memory.said_of_another(&checkout, &key, why) {
                 memory.pause(None, why, memory::PAUSE);
             }
             memory.keep_here(&checkout, &key, memory::PAUSE, why);
-        }),
-        Keep::Program => Memory::change(|memory| {
-            memory.keep_here(&checkout, &key_of_program(command), memory::A_DAY, why);
-        }),
-        Keep::Checkout => {
-            Memory::change(|memory| memory.pause(Some(&checkout), why, memory::PAUSE));
         }
-        Keep::All(time) => Memory::change(|memory| memory.pause(None, why, time)),
-    }
+        Keep::Program => {
+            memory.keep_here(&checkout, &key_of_program(command), memory::A_DAY, why);
+        }
+        Keep::Checkout => memory.pause(Some(&checkout), why, memory::PAUSE),
+        Keep::All(time) => memory.pause(None, why, time),
+    });
 }
 
 /// Remember what a line that ran here says about the checks on it.

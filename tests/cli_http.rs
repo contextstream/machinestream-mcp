@@ -651,7 +651,7 @@ async fn setup_offers_to_run_a_check_of_the_project() {
     );
     write("tsconfig.json", "{}");
     let question =
-        "See it work on this project? This runs `npx tsc --noEmit` on MachineStream. [Y/n]";
+        "See it work on this project? `npx tsc --noEmit` runs on MachineStream, and once more to show the cache.\n  (20 Context Credits per 10 s of run time) [Y/n]";
     // Without a word it runs nothing.
     let ran = run_setup(&sandbox, &fake, Some(KEY), &[], Some("\nn\n")).await;
     assert!(ran.stdout.contains(question), "{}", ran.stdout);

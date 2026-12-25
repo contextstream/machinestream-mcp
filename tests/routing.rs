@@ -113,7 +113,9 @@ impl Desk {
         let mut call = call;
         call["hook_event_name"] = json!(event);
         call["tool_name"] = json!("Bash");
-        call["cwd"] = json!(self.sandbox.project);
+        if call["cwd"].is_null() {
+            call["cwd"] = json!(self.sandbox.project);
+        }
         call["permission_mode"] = json!(self.mode);
         let mut command = tokio::process::Command::new("sh");
         command
@@ -579,6 +581,54 @@ async fn a_command_after_a_break_gets_the_machine_ready() {
     desk.types("ls").await;
     desk.types("git status").await;
     assert!(!desk.fake.is_prepared(calls + 2, LONG_ENOUGH).await);
+}
+
+/// Whoever keeps checks here has no checkout sent for them beforehand either.
+#[tokio::test]
+async fn no_machine_gets_ready_for_checks_that_may_not_go() {
+    let mut desk = Desk::routed().await;
+    let calls = desk.fake.times_prepared();
+    desk.sandbox.ran_there(Duration::from_secs(20 * 60));
+    let path = desk.settings_path();
+    let on = std::fs::read_to_string(&path).unwrap();
+    for (key, value) in [
+        (
+            "permissions",
+            json!({"deny": ["Bash(*machinestream-mcp check*)"]}),
+        ),
+        ("sandbox", json!({"enabled": true})),
+    ] {
+        let mut settings = desk.settings();
+        settings[key] = value;
+        std::fs::write(&path, settings.to_string()).unwrap();
+        desk.types("ls").await;
+        std::fs::write(&path, &on).unwrap();
+    }
+    let local = desk.sandbox.project.join(".claude/settings.local.json");
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(&local, "{ this may be a rule").unwrap();
+    desk.types("ls").await;
+    std::fs::remove_file(&local).unwrap();
+    // What cannot be written down would be done again with every command.
+    desk.env = vec![("MACHINESTREAM_CACHE_DIR", "/dev/null/none")];
+    desk.types("ls").await;
+    desk.env.clear();
+    // A link that leads into another checkout, whose checks never went there.
+    let (other, link) = (
+        desk.sandbox.home.join("other"),
+        desk.sandbox.project.join("link"),
+    );
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let call = json!({"tool_input": {"command": "ls"}, "cwd": link});
+    assert_eq!(desk.hook("PreToolUse", call).await, None);
+    let time = Duration::from_millis(1500);
+    assert!(!desk.fake.is_prepared(calls + 1, time).await);
+    // And with none of that in the way:
+    desk.types("ls").await;
+    let time = Duration::from_secs(10);
+    assert!(desk.fake.is_prepared(calls + 1, time).await);
 }
 
 #[tokio::test]

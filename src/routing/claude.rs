@@ -572,7 +572,8 @@ fn before(call: &Value, line: &str, cwd: &Path) -> Option<String> {
             }
             // A check may come soon, and this line does not wake the machine for it.
             let may_wake = !matches!(stays, Stays::SwitchedOff | Stays::HandedOver);
-            if may_wake && ready::take_turn(&machine.times, &machine.memory, cwd) {
+            let may_go = || rules().let_checks_go(&program);
+            if may_wake && ready::take_turn(&machine.times, &machine.memory, cwd, may_go) {
                 super::in_the_background("ready", Some(cwd));
             }
             return None;

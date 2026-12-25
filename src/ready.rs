@@ -15,12 +15,14 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use mcp_client::check_routing::{checkout_key, Store, EVIDENCE_MAX_AGE};
+use mcp_client::command_hints;
 use mcp_tools::domains::hosted_tools;
 
 use crate::engine::Engine;
 use crate::format::age_text;
 use crate::own_programs::{checkout_of, main_checkout};
 use crate::routing::memory::{self, Memory};
+use crate::routing::Switch;
 
 /// `off` never gets it ready.
 pub const ENV_SWITCH: &str = "MACHINESTREAM_PREPARE";
@@ -32,9 +34,10 @@ const AWAKE: Duration = Duration::from_secs(10 * 60);
 /// see whether it answers.
 pub const A_SESSION: Duration = Duration::from_secs(2);
 
+/// By its own switch, or by the one that keeps every check here.
 fn switched_off() -> bool {
-    std::env::var(ENV_SWITCH)
-        .is_ok_and(|value| mcp_client::command_hints::switched_off(Some(&value)))
+    let own = std::env::var(ENV_SWITCH).ok();
+    command_hints::switched_off(own.as_deref()) || Switch::in_env() == Some(Switch::Off)
 }
 
 /// Whether the machine is worth getting ready for the checkout of `folder`, by what is known on
@@ -47,7 +50,7 @@ fn is_due(times: &Store, memory: &Memory, folder: &Path, now: u64) -> bool {
     let ran = |checkout: &Path| {
         let at = times.last_hosted_run(&checkout_key(checkout), not_after)?;
         let at = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        (now - at <= EVIDENCE_MAX_AGE.as_secs()).then_some(at)
+        (now - at <= EVIDENCE_MAX_AGE.as_secs() && memory.counts(at)).then_some(at)
     };
     let checkout = checkout_key(top);
     let done = memory.made_ready(&checkout);
@@ -61,14 +64,23 @@ fn is_due(times: &Store, memory: &Memory, folder: &Path, now: u64) -> bool {
     }
 }
 
-/// Whether to get the machine ready for `folder` now. A yes is remembered, so that it is said
-/// once.
-pub fn take_turn(times: &Store, memory: &Memory, folder: &Path) -> bool {
-    if switched_off() || !is_due(times, memory, folder, memory::now()) {
+/// Whether to get the machine ready for `folder` now. `may_go`, asked last, says whether a
+/// check could go there at all. A yes is remembered, so that it is said once, and where that
+/// cannot be written down it is not said.
+pub fn take_turn(
+    times: &Store,
+    memory: &Memory,
+    folder: &Path,
+    may_go: impl FnOnce() -> bool,
+) -> bool {
+    // Where a link leads into another checkout, that one's files would be sent.
+    let Ok(folder) = folder.canonicalize() else {
+        return false;
+    };
+    if switched_off() || !is_due(times, memory, &folder, memory::now()) || !may_go() {
         return false;
     }
-    Memory::change(|memory| memory.now_ready(&checkout_key(folder)));
-    true
+    Memory::change(|memory| memory.now_ready(&checkout_key(&folder)))
 }
 
 /// [`take_turn`], with what is known read now.
@@ -76,7 +88,7 @@ pub fn take_turn_in(folder: &Path) -> bool {
     let times = mcp_client::check_routing::store_path()
         .map(|path| Store::read(&path))
         .unwrap_or_default();
-    take_turn(&times, &Memory::read(), folder)
+    take_turn(&times, &Memory::read(), folder, || true)
 }
 
 /// One line for `doctor`: whether this happens, and when it last did for `folder`.
@@ -166,6 +178,12 @@ mod tests {
         assert!(
             !due(&ran(&main, 20 * MINUTE), &memory),
             "it was, since the last run"
+        );
+        let mut memory = Memory::default();
+        memory.begin_anew();
+        assert!(
+            !due(&ran(&main, 20 * MINUTE), &memory),
+            "that was before the person turned it off"
         );
         let mut memory = Memory::default();
         memory.pause(None, "no credits", Duration::from_secs(600));

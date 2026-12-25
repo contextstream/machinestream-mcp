@@ -1126,15 +1126,25 @@ fn scripts_run_by<'a>(
     for package in packages {
         for word in given {
             let word = unquoted(word).trim_start_matches("npm:");
+            // `--target=lint`, `--targets=lint,test`, `web:lint`, `web#lint`.
+            let word = match word.split_once('=') {
+                Some((option, value)) if option.starts_with("--target") => value,
+                _ => word,
+            };
+            let of_a_package = matches!(*name, "nx" | "turbo")
+                .then(|| word.split([',', ':', '#']))
+                .into_iter()
+                .flatten();
             // A command of its own, in quotes.
             let inner: Vec<&'a str> = word.split_whitespace().collect();
             if inner.len() > 1 {
                 found.extend(scripts_run_by(&inner, &package));
                 continue;
             }
+            let parts: Vec<&str> = of_a_package.collect();
             let goes_by = |key: &&String| match word.strip_suffix('*') {
                 Some(start) => key.starts_with(start),
-                None => *key == word,
+                None => *key == word || parts.contains(&key.as_str()),
             };
             let keys: Vec<String> = package.scripts.keys().filter(goes_by).cloned().collect();
             found.extend(

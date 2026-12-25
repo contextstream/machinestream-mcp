@@ -404,7 +404,9 @@ pub async fn routing(root: &Path, action: Action) -> i32 {
                 1
             }
         },
-        Action::Off => match file.turn_off() {
+        Action::Off => match file.turn_off().inspect(|_| {
+            Memory::change(Memory::begin_anew);
+        }) {
             Ok(Done::Written) => {
                 println!("Off. Claude Code runs its checks as they are typed.");
                 0

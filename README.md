@@ -80,7 +80,7 @@ The two commands at the top are all most people need. Each one:
 
 1. downloads the binary for your machine from this repository's [releases](https://github.com/contextstream/machinestream-mcp/releases) and checks it against the release's SHA-256 checksums;
 2. installs it for your user, without `sudo` or administrator rights (`~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\MachineStream\bin` on Windows);
-3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself, and offers to run a first check of the project you are in.
+3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself, and offers to run a first check of the project you are in, at the price it names.
 
 Run either command again to upgrade. You need git, and a ContextStream account (free to start; MachineStream runs through it).
 
@@ -304,7 +304,7 @@ machinestream-mcp doctor --explain-upload
 
 **Sent ahead of a check, so that the first one does not wait**
 
-- The same snapshot without a command, for a checkout whose checks ran remotely in the last seven days: when a client starts a session there, and when Claude Code types a command after a break of more than ten minutes. The machine wakes, takes the checkout over and installs its packages. This happens once at most between two checks, once for a new worktree of such a repository, and costs nothing. `MACHINESTREAM_PREPARE=off` never does it.
+- The same snapshot without a command, for a checkout whose checks ran remotely in the last seven days: when a client starts a session there, and when Claude Code types a command after a break of more than ten minutes. The machine wakes, takes the checkout over and installs its packages. This happens once at most between two checks, once for a new worktree of such a repository, and costs nothing. It does not happen where no check may go: with one of your deny or ask rules about it, or in Claude Code's sandbox. `MACHINESTREAM_PREPARE=off` never does it, nor does `MACHINESTREAM=off`, and `routing off` ends it until the next check that you or your agent send.
 
 **Asked at most once a day, when you or your agent look at the status**
 
@@ -389,7 +389,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | --- | --- |
 | `MACHINESTREAM_API_KEY` | Your account's API key. `CONTEXTSTREAM_API_KEY` works too. Without either, the saved login is used. |
 | `MACHINESTREAM_API_URL` | API base URL (default `https://api.contextstream.io`). `CONTEXTSTREAM_API_URL` works too. |
-| `MACHINESTREAM` | `off` keeps the checks Claude Code types on this machine, `on` sends them however quick they were here. In the environment, or in front of one command. |
+| `MACHINESTREAM` | `off` keeps the checks Claude Code types on this machine, `on` sends them however quick they were here. In front of one command, or in the environment, where `off` also keeps the machine from getting ready before a check. Your agent can still call `check`. |
 | `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
 | `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green` and `restore_last_green`. |

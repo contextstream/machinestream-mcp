@@ -621,6 +621,13 @@ fn a_script_of_another_package_is_read_too() {
             "check": "run-s 'types' lint:api",
             "lint:api": "npm run lint -w api",
             "both": "concurrently \"npm run lint -w web\" \"npm run types\"",
+            "nx:lint": "nx run-many --target=lint",
+            "nx:both": "nx run-many -t types,lint",
+            "nx:one": "nx run web:lint",
+            "nx:types": "nx run-many --targets=types,test",
+            "turbo:one": "turbo run web#lint",
+            "filter": "pnpm --filter './packages/*' lint",
+            "yarn:all": "yarn workspaces foreach -A run lint",
         }),
     );
     write(
@@ -643,7 +650,9 @@ fn a_script_of_another_package_is_read_too() {
         "npm test",
         "npm run types",
         "npm run check",
+        "npm run nx:types",
         "yarn workspace api lint",
+        "pnpm -r --filter api lint",
         "pnpm --filter ./packages/api lint",
     ] {
         assert_eq!(said(text), None, "{text}");
@@ -654,6 +663,12 @@ fn a_script_of_another_package_is_read_too() {
         "pnpm -r lint",
         "npm run lint",
         "npm run both",
+        "npm run nx:lint",
+        "npm run nx:both",
+        "npm run nx:one",
+        "npm run turbo:one",
+        "npm run filter",
+        "npm run yarn:all",
     ] {
         assert_eq!(said(text), Some(Why::ChangesFiles), "{text}");
     }

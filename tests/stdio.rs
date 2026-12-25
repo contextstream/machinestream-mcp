@@ -65,6 +65,24 @@ async fn a_session_starts_with_the_machine_getting_ready() {
     assert!(!fake.is_prepared(2, Duration::from_secs(4)).await);
 }
 
+/// `MACHINESTREAM=off` and `routing off` are about this as well.
+#[tokio::test]
+async fn no_session_starts_so_for_somebody_who_turned_it_off() {
+    let fake = Fake::start().await;
+    let (switched, routed) = (Sandbox::new(), Sandbox::new());
+    for sandbox in [&switched, &routed] {
+        sandbox.ran_there(Duration::from_secs(20 * 60));
+    }
+    let mut command = switched.command(&fake, Some(KEY));
+    command.env("MACHINESTREAM", "off");
+    let _one = McpClient::start(command).await;
+    let mut off = routed.command(&fake, Some(KEY));
+    let off = off.args(["routing", "off"]).output().await.unwrap();
+    assert!(off.status.success());
+    let _another = McpClient::start(routed.command(&fake, Some(KEY))).await;
+    assert!(!fake.is_prepared(1, Duration::from_secs(5)).await);
+}
+
 #[tokio::test]
 async fn lists_its_own_tools_and_the_catalogs() {
     let (_fake, _sandbox, mut client) = signed_in().await;
