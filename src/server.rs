@@ -27,12 +27,13 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::catalog::{self, Catalog};
-use crate::check::{self, CheckEvent, CheckResult, CheckSpec, RunOptions};
+use crate::check::{self, CheckEvent, CheckResult, CheckSpec, Place, RunOptions};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
 use crate::green::{self, Ask, GreenStore, Reader};
 use crate::newer;
+use crate::ready;
 use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
@@ -643,6 +644,18 @@ async fn forward_progress(
     }
 }
 
+/// Remember that a check ran there, and how long it took: the one that is typed next goes by
+/// that, and so does whether the next session finds the machine ready.
+fn ran_there(engine: &Engine, result: &CheckResult, took: Option<f64>) {
+    if result.place != Place::Remote {
+        return;
+    }
+    let took = Duration::try_from_secs_f64(took.unwrap_or_default()).unwrap_or_default();
+    let built = result.built && result.passed() == Some(true);
+    let folder = engine.root.join(&result.cwd);
+    routing::ran_there(&folder, &result.command, took, result.cached, built);
+}
+
 /// Whether `folder` is inside a git checkout (a `.git` in it or above it).
 fn in_git_checkout(folder: &Path) -> bool {
     folder
@@ -675,6 +688,22 @@ impl MachineStream {
                     .refresh_if_stale(&engine, self.on_catalog_change());
             }
         }
+    }
+
+    /// Have the machine ready for the first check of the session that starts now ([`ready`]).
+    pub fn get_ready(&self) {
+        let Roots::Fixed(root) = &self.core.roots else {
+            return;
+        };
+        let (server, root) = (self.clone(), root.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(ready::A_SESSION).await;
+            if ready::take_turn_in(&root) {
+                if let Some(engine) = server.engine_for(&Settings::resolve(), &root).await {
+                    ready::prepare(&engine).await;
+                }
+            }
+        });
     }
 
     async fn engine_for(&self, settings: &Settings, root: &Path) -> Option<Arc<Engine>> {
@@ -904,6 +933,9 @@ impl MachineStream {
             return tool_error("check was cancelled before it finished.");
         };
         let result = results.remove(0);
+        if !scope.http {
+            ran_there(&engine, &result, result.wall_seconds);
+        }
         let rendered = format::render_check(&result, arguments.max_output_lines);
         structured_result(
             rendered.text,
@@ -938,7 +970,13 @@ impl MachineStream {
                     .run_with_progress(&engine, &scope.store, &arguments.specs, &options, context)
                     .await
                 {
-                    Some(results) => results,
+                    Some(results) => {
+                        // The whole call of one of them holds the others' time too.
+                        for result in results.iter().filter(|_| !scope.http) {
+                            ran_there(&engine, result, result.seconds);
+                        }
+                        results
+                    }
                     None => return tool_error("check_parallel was cancelled before it finished."),
                 }
             }

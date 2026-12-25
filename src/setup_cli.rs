@@ -2,15 +2,22 @@
 //!
 //! It finds the MCP clients on this machine, connects the ones the person picks to this
 //! binary, signs in through the browser, shows the price and the balance, and turns remote
-//! checks on only after a yes. Then it offers to let Claude Code send its checks by itself.
+//! checks on only after a yes. Then it offers to let Claude Code send its checks by itself, and
+//! to run a first check of the project it was started in.
 //! Answers are read from the terminal even when the command's own input is a pipe (as when an
 //! install script runs it).
 
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::check::{CheckResult, CheckSpec, RunOptions};
+use crate::cli::{run_there, Ended, Voice};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
+use crate::first_check;
+use crate::format;
+use crate::green::GreenStore;
 use crate::install::{self, Client, Launch, Outcome};
 use crate::routing;
 use crate::setup::{self, Login, LoginState};
@@ -505,6 +512,15 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         step(false, &format!("Claude Code: runs its checks here while remote checks are off. Have them sent later with: {} routing on", routing::PROGRAM));
     }
 
+    // 6. See it work, on the person's own project.
+    if ready && !scripted && in_checkout(root) {
+        if let (Some(asker), Some(engine)) =
+            (asker.as_mut(), Engine::connect(&settings, root).await)
+        {
+            show_a_check(&engine, root, &settings, asker.as_mut()).await;
+        }
+    }
+
     println!();
     if let Some(proof) = repo_proof {
         println!("{proof}");
@@ -526,6 +542,83 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         println!("Almost ready: sign in with `machinestream-mcp login`, or say to your agent: \"Set up MachineStream.\"");
     }
     i32::from(failed)
+}
+
+/// Offer to run one of the project's checks now. It shows what an agent will get, and the next
+/// one finds the machine ready.
+async fn show_a_check(engine: &Arc<Engine>, root: &Path, settings: &Settings, asker: &mut dyn Ask) {
+    routing::cli::refresh_hints().await;
+    let Some(machine) = routing::Machine::read(settings) else {
+        return;
+    };
+    let Some(command) = first_check::of(root, &|command| machine.takes(command, root)) else {
+        return;
+    };
+    let question =
+        format!("  See it work on this project? This runs `{command}` on MachineStream. [Y/n] ");
+    if !yes_or_enter(asker.ask(&question)) {
+        return;
+    }
+    println!("       The first time it takes the project over and installs its packages.");
+    let Some(result) = run_once(engine, &command).await else {
+        step(false, &format!("{command}: stopped"));
+        return;
+    };
+    let passed = result.passed() == Some(true);
+    step(
+        passed,
+        &format!("{command}: {}", format::status_line(&result)),
+    );
+    if !result.ran || result.cached {
+        return;
+    }
+    if passed {
+        // Nothing changed, so there is nothing to run.
+        if let Some(again) = run_once(engine, &command).await.filter(|one| one.cached) {
+            step(true, &format!("Once more: {}", format::status_line(&again)));
+        }
+        return;
+    }
+    println!("       That is the project's own result. It ends like this, and your agent sees all of it:");
+    let lines: Vec<&str> = result.output.trim_end().lines().collect();
+    for line in &lines[lines.len().saturating_sub(12)..] {
+        println!("         {line}");
+    }
+}
+
+/// Run a command there, without printing what it prints. `None` when somebody stopped it.
+async fn run_once(engine: &Arc<Engine>, command: &str) -> Option<Box<CheckResult>> {
+    let started = std::time::Instant::now();
+    let spec = CheckSpec {
+        command: command.to_string(),
+        cwd: None,
+    };
+    let options = RunOptions {
+        timeout_seconds: None,
+        fresh: false,
+        local_fallback: false,
+        tool: "setup",
+        green: GreenStore::enabled(),
+        short_lived: true,
+        sessions: true,
+    };
+    let nowhere = tempfile::tempfile().ok()?;
+    match run_there(engine, spec, &options, Voice::Agent, Some(nowhere)).await {
+        Ended::Done { result, .. } => {
+            if result.ran {
+                let built = result.built && result.passed() == Some(true);
+                routing::ran_there(
+                    &engine.root,
+                    command,
+                    started.elapsed(),
+                    result.cached,
+                    built,
+                );
+            }
+            Some(result)
+        }
+        Ended::Stopped(_) => None,
+    }
 }
 
 fn in_checkout(folder: &Path) -> bool {

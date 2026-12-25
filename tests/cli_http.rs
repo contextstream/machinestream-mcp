@@ -582,7 +582,8 @@ async fn http_keeps_sessions_inside_the_allowed_folders_and_never_runs_locally()
     assert_eq!(rebinding.status(), 403);
 }
 
-/// `setup` with only the sandbox's own folders to find clients in (nothing on the PATH).
+/// `setup` with only the sandbox's own folders to find clients in: there is nothing on the PATH
+/// but git, which a snapshot needs.
 async fn run_setup(
     sandbox: &Sandbox,
     fake: &Fake,
@@ -592,6 +593,13 @@ async fn run_setup(
 ) -> Ran {
     let empty = sandbox.home.join("empty-bin");
     std::fs::create_dir_all(&empty).unwrap();
+    #[cfg(unix)]
+    if !empty.join("git").exists() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let git = std::env::split_paths(&path).map(|folder| folder.join("git"));
+        let git = git.into_iter().find(|git| git.is_file()).unwrap();
+        std::os::unix::fs::symlink(git, empty.join("git")).unwrap();
+    }
     let input = sandbox.home.join("answers.txt");
     let mut command = sandbox.command(fake, key);
     command.env("PATH", &empty).arg("setup").args(args);
@@ -614,6 +622,60 @@ async fn run_setup(
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// The last question of a setup: whether to see it work on the project it was started in.
+#[cfg(unix)]
+#[tokio::test]
+async fn setup_offers_to_run_a_check_of_the_project() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.home.join(".cursor")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(sandbox.project.join(name), text).unwrap();
+    // Nothing in it that could be shown.
+    let ran = run_setup(&sandbox, &fake, Some(KEY), &[], Some("\n\n")).await;
+    assert!(!ran.stdout.contains("See it work"), "{}", ran.stdout);
+
+    write(
+        "package.json",
+        r#"{"devDependencies": {"typescript": "5"}}"#,
+    );
+    write("tsconfig.json", "{}");
+    let question =
+        "See it work on this project? This runs `npx tsc --noEmit` on MachineStream. [Y/n]";
+    // Without a word it runs nothing.
+    let ran = run_setup(&sandbox, &fake, Some(KEY), &[], Some("\nn\n")).await;
+    assert!(ran.stdout.contains(question), "{}", ran.stdout);
+    let ran = run_setup(&sandbox, &fake, Some(KEY), &["--yes"], Some("\n\n")).await;
+    assert!(!ran.stdout.contains("See it work"), "{}", ran.stdout);
+    assert_eq!(fake.hellos().len(), 0);
+    // Enter is a yes. The second time nothing has changed, so nothing has to run.
+    let ran = run_setup(&sandbox, &fake, Some(KEY), &[], Some("\n\n")).await;
+    assert_eq!(ran.code, 0, "{}{}", ran.stdout, ran.stderr);
+    assert!(
+        ran.stdout
+            .contains("[ok] npx tsc --noEmit: Passed (exit 0)"),
+        "{}{}",
+        ran.stdout,
+        ran.stderr
+    );
+    assert!(
+        ran.stdout.contains("[ok] Once more: Passed (exit 0)"),
+        "{}",
+        ran.stdout
+    );
+    assert!(ran.stdout.contains("Ready."), "{}", ran.stdout);
+    // One that fails is shown as what it is, and is no failure of the setup.
+    write("broken.ts", "");
+    write("tsconfig.json", r#"{"strict": true}"#);
+    let ran = run_setup(&sandbox, &fake, Some(KEY), &[], Some("\n\n")).await;
+    assert_eq!(ran.code, 0, "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains("[--] npx tsc --noEmit: Failed (exit "),
+        "{}",
+        ran.stdout
+    );
+    assert!(!ran.stdout.contains("Once more"), "{}", ran.stdout);
 }
 
 fn entry_command(path: &std::path::Path) -> Value {

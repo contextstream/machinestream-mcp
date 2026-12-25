@@ -404,6 +404,14 @@ impl Machine {
         (!checks.is_empty()).then_some(checks)
     }
 
+    /// Whether the service takes `command` as it is, and nothing about it belongs here.
+    pub fn takes(&self, command: &str, folder: &Path) -> bool {
+        purpose::of(command, Some(folder)).is_none()
+            && self.checks(command, folder).is_some_and(
+                |checks| matches!(checks.as_slice(), [only] if only.command == command),
+            )
+    }
+
     /// Where `command` runs when it is typed in `folder`.
     pub fn route(&self, command: &str, folder: &Path, switch: Option<Switch>) -> Route {
         let checkout = check_routing::checkout_key(folder);
@@ -698,15 +706,26 @@ fn ask_in_the_background() {
     }
     let marked = std::fs::create_dir_all(crate::config::cache_dir())
         .and_then(|()| std::fs::write(&mark, b""));
-    let (Ok(()), Ok(program)) = (marked, std::env::current_exe()) else {
+    if marked.is_ok() {
+        in_the_background("refresh", None);
+    }
+}
+
+/// Start this program once more for one of the hidden `hook` calls that nobody waits for, in
+/// `folder`.
+fn in_the_background(call: &str, folder: Option<&Path>) {
+    let Ok(program) = std::env::current_exe() else {
         return;
     };
     let mut command = std::process::Command::new(program);
     command
-        .args(["hook", "refresh"])
+        .args(["hook", call])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    if let Some(folder) = folder {
+        command.current_dir(folder);
+    }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let _ = command.spawn();

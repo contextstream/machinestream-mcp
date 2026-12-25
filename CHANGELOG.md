@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- The first check of a session does not wait for the machine any more. When a client starts a session, or Claude Code types a command after a break, the machine wakes, takes the project over and installs its packages in the background. Only in checkouts whose checks ran remotely in the last week, once at most between two checks, and for nothing. `MACHINESTREAM_PREPARE=off` never does it.
+- Setup offers to run a first check of the project it was started in: its own type check, lint or tests. You see how it does on MachineStream before any agent does, and that the same check again comes from the cache.
+- Checks that an agent sends through the `check` and `check_parallel` tools are remembered with their times too, as typed ones are.
+
 ## 0.3.0
 
 - Claude Code can send the checks it types to MachineStream by itself, on macOS and Linux. Setup asks for it, and `machinestream-mcp routing on` turns it on. Then `npm test` in Claude Code's shell runs remotely, with its pipes, its exit status and the rest of its line as they were, and without a permission question, because nothing of it can run on your machine. What changes files, watches them or needs your machine stays there, and so does a check that is quicker there. In a session that skips permission prompts, a check that MachineStream does not run runs on your machine at once. Pipes and files get the check's output and nothing else, and the agent sees how the check ended all the same.

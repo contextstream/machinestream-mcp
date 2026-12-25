@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use super::rules::{self, Rules};
 use super::{Changed, Machine, Memory, Session, Stays, Switch, PROGRAM};
 use crate::config::Settings;
+use crate::ready;
 
 /// Where Claude Code keeps its user-wide files, when that is not `~/.claude`.
 const ENV_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
@@ -568,6 +569,11 @@ fn before(call: &Value, line: &str, cwd: &Path) -> Option<String> {
         Err(stays) => {
             if stays != Stays::NoCheck {
                 tracing::debug!(?stays, "the line stays as typed");
+            }
+            // A check may come soon, and this line does not wake the machine for it.
+            let may_wake = !matches!(stays, Stays::SwitchedOff | Stays::HandedOver);
+            if may_wake && ready::take_turn(&machine.times, &machine.memory, cwd) {
+                super::in_the_background("ready", Some(cwd));
             }
             return None;
         }

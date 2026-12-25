@@ -14,6 +14,8 @@
 //! - `fixture credits`: the API answers that the account is out of credits.
 //! - `fixture unsupported`: the API refuses the call.
 //! - `fixture hostfault`: the run "fails", and the result says the failure was the host's.
+//! - `:prepare`: the machine gets ready for the checkout, which nobody waits for.
+//! - `npx tsc --noEmit`: like `fixture gate`, and an exact repeat is a cache hit.
 
 #![allow(dead_code)]
 
@@ -577,6 +579,11 @@ where
         send_frame(&mut sink, b'J', &frame).await;
         return true;
     }
+    if command == ":prepare" {
+        let frame = result(json!({"ran": true, "exit": 0, "seconds": 0.1}));
+        send_frame(&mut sink, b'J', &frame).await;
+        return true;
+    }
     match words.get(1).copied() {
         Some("rejoin") => {
             let kept = br#"{"type":"info","kept":true}"#;
@@ -664,7 +671,13 @@ where
                 "ran_seconds": 0.2, "cache": "miss", "engine": "build"}));
             send_frame(&mut sink, b'J', &frame).await;
         }
-        Some("gate") => {
+        Some("gate" | "tsc") => {
+            let repeat = words[1] == "tsc"
+                && !state
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .insert((tree.clone(), command.clone()));
             let broken = hello["overlay"]
                 .as_array()
                 .into_iter()
@@ -672,9 +685,10 @@ where
                 .any(|row| row[2].as_str().is_some_and(|path| path.contains("broken")));
             let said: &[u8] = if broken { b"broken\n" } else { b"fine\n" };
             send_frame(&mut sink, b'O', said).await;
+            let cache = if repeat { "hit" } else { "miss" };
             let frame = result(
                 json!({"ran": true, "exit": i32::from(broken), "seconds": 0.2,
-                "ran_seconds": 0.1, "cache": "miss"}),
+                "ran_seconds": 0.1, "cache": cache}),
             );
             send_frame(&mut sink, b'J', &frame).await;
         }
@@ -799,6 +813,25 @@ impl Fake {
         *self.state.sessions.lock().unwrap() = sessions;
     }
 
+    /// How often the machine was asked to get ready for a checkout.
+    pub fn times_prepared(&self) -> usize {
+        let calls = self.state.calls.lock().unwrap();
+        let prepares = |call: &&Value| call["arguments"]["command"] == ":prepare";
+        calls.iter().filter(prepares).count()
+    }
+
+    /// Wait until it was asked so often, or for as long as that is worth.
+    pub async fn is_prepared(&self, times: usize, limit: Duration) -> bool {
+        let started = Instant::now();
+        while self.times_prepared() < times {
+            if started.elapsed() > limit {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
     /// How many calls did.
     pub fn session_calls(&self) -> u64 {
         self.state.session_calls.load(Ordering::SeqCst)
@@ -849,6 +882,20 @@ impl Sandbox {
 
     pub fn cache(&self) -> PathBuf {
         self.home.join(".cache").join("machinestream")
+    }
+
+    /// Have this machine know of a remote run of the project's, this long ago.
+    pub fn ran_there(&self, ago: Duration) {
+        use mcp_client::check_routing::{checkout_key, Outcome, Store};
+        let path = self.home.join(".contextstream/check-times.json");
+        let mut times = Store::read(&path);
+        times.record(
+            &checkout_key(&self.project),
+            "fixture before",
+            Outcome::RanHosted(Duration::from_secs(4)),
+            std::time::SystemTime::now() - ago,
+        );
+        times.write(&path).unwrap();
     }
 
     /// A command for the built binary with a clean environment pointed at `fake`.

@@ -68,6 +68,7 @@ Next: fix the failures and run the check again.
 That is a real result: an uncommitted edit, checked remotely, with the compiler errors extracted as structured failures.
 
 - **Exact.** A check sees your working tree as it is now, not your last commit.
+- **Ready.** When a session starts, or an agent comes back after a break, the machine wakes and takes your project over in the background. The first check does not wait for that.
 - **By itself.** Claude Code goes on typing `npm test`. A small hook sends it there, with no tool to remember and no permission question.
 - **Honest.** When the service cannot run a command faithfully it says so, and the command runs on your machine as it always did.
 - **Free to repeat.** The same command on unchanged files comes back from the cache at no cost.
@@ -79,7 +80,7 @@ The two commands at the top are all most people need. Each one:
 
 1. downloads the binary for your machine from this repository's [releases](https://github.com/contextstream/machinestream-mcp/releases) and checks it against the release's SHA-256 checksums;
 2. installs it for your user, without `sudo` or administrator rights (`~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\MachineStream\bin` on Windows);
-3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself.
+3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself, and offers to run a first check of the project you are in.
 
 Run either command again to upgrade. You need git, and a ContextStream account (free to start; MachineStream runs through it).
 
@@ -291,6 +292,10 @@ machinestream-mcp doctor --explain-upload
 
 - Files of the last commit that the service does not hold yet. On a first check of a repository that can be most of the files git tracks.
 
+**Sent ahead of a check, so that the first one does not wait**
+
+- The same snapshot without a command, for a checkout whose checks ran remotely in the last seven days: when a client starts a session there, and when Claude Code types a command after a break of more than ten minutes. The machine wakes, takes the checkout over and installs its packages. This happens once at most between two checks, once for a new worktree of such a repository, and costs nothing. `MACHINESTREAM_PREPARE=off` never does it.
+
 **Asked at most once a day, when you or your agent look at the status**
 
 - Which release of this program is the newest, at GitHub. The question holds this program's name and version, and nothing about you. `MACHINESTREAM_UPDATE_CHECK=off` never asks.
@@ -326,7 +331,7 @@ More on how checks are kept apart on the service: [machinestream.io/security](ht
 
 ## Pricing
 
-Remote checks are paid with your ContextStream account's Context Credits, by remote command time, rounded up per check. Results served from the cache, checks that never start, checks handed back to your machine and local runs cost nothing. The current price is on [machinestream.io/pricing](https://machinestream.io/pricing); `status` shows the price the API publishes for your account and your balance.
+Remote checks are paid with your ContextStream account's Context Credits, by remote command time, rounded up per check. Results served from the cache, checks that never start, checks handed back to your machine, local runs and getting the machine ready cost nothing. The current price is on [machinestream.io/pricing](https://machinestream.io/pricing); `status` shows the price the API publishes for your account and your balance.
 
 Every check result carries a `billing` block with an estimate (`credits_estimated`, `billable_seconds`, `free_reason`). It is computed on the client from the published price. Your account's ledger is the authority.
 
@@ -377,6 +382,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
 | `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green` and `restore_last_green`. |
+| `MACHINESTREAM_PREPARE` | `off` never has the machine get ready before a check. |
 | `MACHINESTREAM_UPDATE_CHECK` | `off` never asks whether a newer version is out. |
 | `MACHINESTREAM_USAGE_LOG` | A file that gets one JSON line per check, for per-use billing (see [docs/marketplaces.md](docs/marketplaces.md)). |
 | `MACHINESTREAM_LOG` | `debug` writes structured logs to stderr. Nothing but protocol is ever written to stdout. |

@@ -229,19 +229,8 @@ fn folders_with_settings(project: &Path) -> Vec<PathBuf> {
         .take_while(|folder| folder.starts_with(top))
         .map(Path::to_path_buf)
         .collect();
-    folders.extend(main_checkout(top));
+    folders.extend(own_programs::main_checkout(top));
     folders
-}
-
-/// The main checkout of the repository whose linked worktree `top` is: its `.git` is a file
-/// that names a folder in the main one's.
-fn main_checkout(top: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(top.join(".git")).ok()?;
-    let folder = top.join(text.strip_prefix("gitdir:")?.trim());
-    let common = std::fs::read_to_string(folder.join("commondir")).ok()?;
-    let common = folder.join(common.trim()).canonicalize().ok()?;
-    let main = common.parent().filter(|_| common.ends_with(".git"))?;
-    Some(main.to_path_buf())
 }
 
 /// The settings files Claude Code reads for a session in `project`, as far as they are files.

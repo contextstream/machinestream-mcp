@@ -56,6 +56,8 @@ src/
   config.rs      settings read from the environment
   catalog.rs     catalog tools: background read, memory and disk cache, change detection
   engine.rs      one account's handles on the engine, for one working folder
+  ready.rs       the machine gets ready before the first check of a session
+  first_check.rs the check of a project that setup offers to run
   credentials.rs the saved login (shared with the ContextStream MCP)
   install.rs     per-client MCP configuration writers
   cli.rs         login, logout, status, run, last-green, doctor, install
@@ -107,6 +109,10 @@ Other clients can change a command in a hook as well, but run it in a sandbox wi
 **A turned-away check is not an error.** `isError` is true only when the tool itself failed (bad arguments, an unreadable local file). A check that failed is a result (`passed: false`). A check that was not run remotely is a routing answer (`ran: false`, the reason, the command to run locally). Agents handle both far better as results than as errors.
 
 **The server does not run commands locally unless asked.** The agent that called the tool has its own permission model for running commands; quietly running them inside an MCP server would go around it. `MACHINESTREAM_LOCAL_FALLBACK=1` opts in. It is never honoured over HTTP, where the caller is not the machine's owner.
+
+**The machine gets ready before somebody waits for it.** The first check of a session would wait for the machine to wake, the checkout to arrive and its packages to be installed. The service does that when it is asked to, for nothing, and it is sent what a check is sent. So `ready.rs` asks only for a checkout whose checks went there in the last week, and once at most after each of them: when a client starts this server, and when Claude Code types a command after a break. A session in which no check is typed wakes the machine once.
+
+**Setup ends with the person's own project.** `first_check.rs` finds a check the project has, a quick one that only looks and that the service takes, and `setup` offers to run it. That says more than a line that everything is ready, and leaves the machine ready for the first agent.
 
 **Nothing is turned on or spent without an explicit argument.** `setup` explains and waits for `enable_remote_checks: true`.
 

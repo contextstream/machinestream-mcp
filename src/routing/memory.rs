@@ -59,6 +59,9 @@ struct Checkout {
     /// Commands that stay here for a while.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     here: BTreeMap<String, Pause>,
+    /// When the machine there was last asked to get ready for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ready: Option<u64>,
     /// When anything of it was last written, to forget the oldest first.
     #[serde(default)]
     touched: u64,
@@ -179,6 +182,16 @@ impl Memory {
             .into_iter()
             .flatten()
             .find(|pause| pause.until > now)
+    }
+
+    /// The machine there is asked to get ready for this checkout now.
+    pub fn now_ready(&mut self, checkout: &str) {
+        self.checkout(checkout).ready = Some(now());
+    }
+
+    /// When it was asked last.
+    pub fn made_ready(&self, checkout: &str) -> Option<u64> {
+        self.checkouts.get(checkout)?.ready
     }
 
     pub fn built(&mut self, checkout: &str, side: Side, command: &str) {

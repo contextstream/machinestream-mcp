@@ -20,6 +20,8 @@ struct Desk {
     key: Option<&'static str>,
     /// The mode Claude Code is in.
     mode: &'static str,
+    /// What else is in the environment.
+    env: Vec<(&'static str, &'static str)>,
 }
 
 struct Ran {
@@ -47,6 +49,7 @@ impl Desk {
             sandbox,
             key: Some(KEY),
             mode: "default",
+            env: Vec::new(),
         }
     }
 
@@ -72,7 +75,8 @@ impl Desk {
         command
             .env("PATH", format!("{}:{path}", bin.display()))
             .env("CLAUDECODE", "1")
-            .env("CLAUDE_PROJECT_DIR", &self.sandbox.project);
+            .env("CLAUDE_PROJECT_DIR", &self.sandbox.project)
+            .envs(self.env.iter().copied());
     }
 
     fn command(&self) -> tokio::process::Command {
@@ -541,6 +545,40 @@ async fn another_hook_that_changes_commands_keeps_its_change() {
         .cli(&["routing", "why", "cd src && fixture gate"])
         .await;
     assert!(why.out.contains("goes to MachineStream"), "{}", why.out);
+}
+
+/// The machine sleeps after a break, and an agent that looks around will want a check soon.
+#[tokio::test]
+async fn a_command_after_a_break_gets_the_machine_ready() {
+    const SOON: Duration = Duration::from_secs(10);
+    const LONG_ENOUGH: Duration = Duration::from_millis(800);
+    let mut desk = Desk::routed().await;
+    let calls = desk.fake.times_prepared();
+    // Nothing of this checkout ever went there, and then something did just now.
+    desk.types("ls").await;
+    desk.sandbox.ran_there(Duration::from_secs(60));
+    desk.types("ls").await;
+    assert!(!desk.fake.is_prepared(calls + 1, LONG_ENOUGH).await);
+    desk.env = vec![("MACHINESTREAM_PREPARE", "off")];
+    desk.sandbox.ran_there(Duration::from_secs(20 * 60));
+    desk.types("ls").await;
+    assert!(!desk.fake.is_prepared(calls + 1, LONG_ENOUGH).await);
+    desk.env.clear();
+    // After a break it is asked for, once, and the command waits for nothing.
+    let typed = desk.types("cd src && ls").await;
+    assert_eq!(typed.line, "cd src && ls");
+    assert!(desk.fake.is_prepared(calls + 1, SOON).await);
+    let sent = desk.fake.state.calls.lock().unwrap().clone();
+    let prepare = sent
+        .iter()
+        .find(|call| call["arguments"]["command"] == ":prepare");
+    assert_eq!(
+        prepare.unwrap()["checkout"]["repo"]["name"],
+        "fixture-project"
+    );
+    desk.types("ls").await;
+    desk.types("git status").await;
+    assert!(!desk.fake.is_prepared(calls + 2, LONG_ENOUGH).await);
 }
 
 #[tokio::test]

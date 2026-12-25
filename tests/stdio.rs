@@ -5,6 +5,7 @@ mod support;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use mcp_client::check_routing::{checkout_key, Store};
 use serde_json::{json, Value};
 use support::{text_of, Fake, McpClient, Sandbox, KEY, MINTED_EMAIL, MINTED_KEY};
 
@@ -33,6 +34,35 @@ fn tool_names(list: &Value) -> Vec<String> {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect()
+}
+
+/// A client starts this server when a session starts. Its first check should find the machine
+/// awake, the checkout there and its packages installed.
+#[tokio::test]
+async fn a_session_starts_with_the_machine_getting_ready() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let start = || McpClient::start(sandbox.command(&fake, Some(KEY)));
+    // Not in a checkout whose checks do not go there, which an agent's own call tells too.
+    let mut new = start().await;
+    assert!(!fake.is_prepared(1, Duration::from_secs(4)).await);
+    let project = checkout_key(&sandbox.project);
+    let last_run = || {
+        let path = sandbox.home.join(".contextstream/check-times.json");
+        Store::read(&path).last_hosted_run(&project, std::time::SystemTime::now())
+    };
+    assert_eq!(last_run(), None);
+    new.call("check", json!({"command": "fixture echo a"}))
+        .await;
+    assert!(last_run().is_some());
+    drop(new);
+    std::fs::remove_dir_all(sandbox.home.join(".contextstream")).unwrap();
+    sandbox.ran_there(Duration::from_secs(24 * 3600));
+    let _client = start().await;
+    assert!(fake.is_prepared(1, Duration::from_secs(10)).await);
+    // The next session finds it done.
+    let _another = start().await;
+    assert!(!fake.is_prepared(2, Duration::from_secs(4)).await);
 }
 
 #[tokio::test]

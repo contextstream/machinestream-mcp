@@ -96,6 +96,17 @@ pub fn checkout_of(folder: &Path) -> Option<&Path> {
         .find(|folder| folder.join(".git").exists())
 }
 
+/// The main checkout of the repository whose linked worktree `top` is: its `.git` is a file
+/// that names a folder in the main one's.
+pub fn main_checkout(top: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(top.join(".git")).ok()?;
+    let folder = top.join(text.strip_prefix("gitdir:")?.trim());
+    let common = std::fs::read_to_string(folder.join("commondir")).ok()?;
+    let common = folder.join(common.trim()).canonicalize().ok()?;
+    let main = common.parent().filter(|_| common.ends_with(".git"))?;
+    Some(main.to_path_buf())
+}
+
 /// Whether the checkout names a program of its own for `tool`, called in `folder`: by its
 /// path, so it is on this machine alone.
 pub fn names_one(tool: &str, folder: &Path) -> bool {

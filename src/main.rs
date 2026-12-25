@@ -4,10 +4,12 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use machinestream_mcp::cli;
-use machinestream_mcp::config;
+use machinestream_mcp::config::{self, Settings};
+use machinestream_mcp::engine::Engine;
 use machinestream_mcp::green::Ask;
 use machinestream_mcp::http::{self, HttpOptions};
 use machinestream_mcp::install::Client;
+use machinestream_mcp::ready;
 use machinestream_mcp::routing;
 use machinestream_mcp::server::{MachineStream, Roots};
 use machinestream_mcp::setup_cli;
@@ -191,6 +193,7 @@ enum Routing {
 enum HookCall {
     ClaudeCode,
     Refresh,
+    Ready,
 }
 
 /// Which kept state is meant: without either, the last one that passed.
@@ -419,6 +422,14 @@ fn main() -> anyhow::Result<()> {
                 };
                 routing::cli::routing(&root, action).await
             }
+            Some(Command::Hook {
+                call: HookCall::Ready,
+            }) => {
+                if let Some(engine) = Engine::connect(&Settings::resolve(), &root).await {
+                    ready::prepare(&engine).await;
+                }
+                0
+            }
             Some(Command::Hook { .. }) => {
                 routing::cli::refresh_hints().await;
                 0
@@ -471,6 +482,7 @@ fn main() -> anyhow::Result<()> {
 async fn serve_stdio(root: PathBuf) -> anyhow::Result<()> {
     let server = MachineStream::new(Roots::Fixed(root));
     server.prefetch().await;
+    server.get_ready();
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
