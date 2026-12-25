@@ -161,6 +161,13 @@ impl Reader {
             .iter()
             .position(|(piece, folder, _)| purpose::makes_files(&piece.command, folder.as_deref()))
             .filter(|build| self.wants_files(line, &found[*build].0, &in_a_piece));
+        let exports: Vec<(usize, Vec<(String, String)>)> = self
+            .pipelines
+            .iter()
+            .enumerate()
+            .filter(|(_, one)| one.commands.len() == 1 && one.commands[0].name(line) == "export")
+            .filter_map(|(at, one)| Some((at, one.commands[0].only_sets(line, true)?)))
+            .collect();
         Some(
             found
                 .iter()
@@ -185,6 +192,7 @@ impl Reader {
                         line,
                         piece,
                         index.checked_sub(1).map(|before| &found[before].0),
+                        &exports,
                     ),
                 })
                 .collect(),
@@ -294,7 +302,14 @@ impl Reader {
     }
 
     /// What stands between `piece` and the one before it, or the start of the line.
-    fn lead(&self, line: &str, piece: &Piece, before: Option<&Piece>) -> Lead {
+    /// `exports` holds every pipeline that is an `export`, with what it sets.
+    fn lead(
+        &self,
+        line: &str,
+        piece: &Piece,
+        before: Option<&Piece>,
+        exports: &[(usize, Vec<(String, String)>)],
+    ) -> Lead {
         let first = &self.pipelines[piece.first];
         let between = &self.pipelines[before.map_or(0, |one| one.last + 1)..piece.first];
         let comes = |one: &Pipeline| !one.led && !one.instead && !self.is_in_an_if(one.block);
@@ -312,12 +327,11 @@ impl Reader {
             }
         }
         // Also what was exported before the check before it.
-        let set: Vec<(String, String)> = self.pipelines[..piece.first]
+        let set: Vec<(String, String)> = exports
             .iter()
-            .enumerate()
-            .filter(|(at, one)| one.commands.len() == 1 && self.share_a_shell(*at, piece.first))
-            .filter_map(|(_, one)| one.commands[0].only_sets(line, true))
-            .flatten()
+            .take_while(|(at, _)| *at < piece.first)
+            .filter(|(at, _)| self.share_a_shell(*at, piece.first))
+            .flat_map(|(_, set)| set.clone())
             .collect();
         let Some(before) = before else {
             return Lead::Clear {
@@ -339,12 +353,7 @@ impl Reader {
             return Lead::Matters;
         }
         let in_a_row = (from..to).all(|at| self.pipelines[at].then == Then::And);
-        let ends_the_line = |one: &Command| {
-            let words = one.words_of(line);
-            words.first() == Some(&"set") && words.contains(&"pipefail")
-        };
-        let mut commands = self.pipelines.iter().flat_map(|one| &one.commands);
-        let whole = before.whole || last.commands.len() == 1 || commands.any(ends_the_line);
+        let whole = before.whole || last.commands.len() == 1 || self.fails_in_pipes;
         let after_a_pass = in_a_row || self.ends_on_failure;
         if after_a_pass && !whole {
             // It ends as its last filter does: `tail` is content with anything, `grep` is not.
@@ -1404,6 +1413,8 @@ struct Reader {
     turned: bool,
     /// Somewhere on the line the shell is told to end when a command fails (`set -e`).
     ends_on_failure: bool,
+    /// Somewhere on the line a pipeline is told to fail with any of its commands.
+    fails_in_pipes: bool,
 }
 
 /// What a block of a line is.
@@ -1460,6 +1471,10 @@ impl Reader {
         })?;
         let ends = |one: &Pipeline| one.ends_on_failure(line);
         read.ends_on_failure = read.pipelines.iter().any(ends);
+        let says_so =
+            |one: &Command| one.name(line) == "set" && one.words_of(line).contains(&"pipefail");
+        let mut commands = read.pipelines.iter().flat_map(|one| &one.commands);
+        read.fails_in_pipes = commands.any(says_so);
         Some(read)
     }
 }
@@ -1659,6 +1674,7 @@ impl Reading {
             blocks: self.blocks,
             turned: self.turned,
             ends_on_failure: false,
+            fails_in_pipes: false,
         })
     }
 }
