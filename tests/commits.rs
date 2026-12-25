@@ -173,17 +173,18 @@ async fn whether_it_failed_before_the_changes_is_said() {
         run_id.as_str().unwrap()
     );
     assert!(text.contains(&passed) && !text.contains(hint), "{text}");
-    let known = json!({"passed": true, "run_id": run_id});
+    let known = json!({"passed": true, "run_id": run_id, "nothing": null, "otherwise": null});
     assert_eq!(failed["structuredContent"]["on_last_commit"], known);
 
     // It failed before, too.
     let tree = tree_of(&sandbox, "HEAD");
-    fake.state.broken_trees.lock().unwrap().insert(tree);
-    client.call("check", on_head).await;
-    let failed = client.call("check", own).await;
+    fake.state.broken_trees.lock().unwrap().insert(tree.clone());
+    client.call("check", on_head.clone()).await;
+    let failed = client.call("check", own.clone()).await;
     let text = text_of(&failed);
+    let same = ", so your changes may not be the reason.\n";
     assert!(
-        text.contains("\nIt failed on the last commit too (run "),
+        text.contains("\nIt failed on the last commit too (run ") && text.contains(same),
         "{text}"
     );
     let typed = cli(&sandbox, &fake, &["run", "--", "fixture", "gate"]).await;
@@ -193,6 +194,19 @@ async fn whether_it_failed_before_the_changes_is_said() {
             .contains("machinestream: It failed on the last commit too (run "),
         "{}",
         typed.err
+    );
+
+    // The test is new: a failure without it says nothing of the changes.
+    fake.state.empty_trees.lock().unwrap().insert(tree);
+    client.call("check", on_head).await;
+    let failed = client.call("check", own).await;
+    let text = text_of(&failed);
+    let nothing = "): error: no test target named `gate` in default-run packages.\n";
+    assert!(
+        text.contains("\nOn the last commit there was nothing to check yet (run ")
+            && text.contains(nothing)
+            && !text.contains("failed on the last commit"),
+        "{text}"
     );
     client.stop().await;
 }

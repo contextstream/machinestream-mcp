@@ -178,6 +178,20 @@ pub fn status_line(result: &CheckResult) -> String {
 /// Whether it failed before the changes in the checkout, when that is known.
 pub fn before_the_changes(result: &CheckResult) -> Option<String> {
     let before = result.on_last_commit.as_ref()?;
+    if let Some(why) = &before.nothing {
+        return Some(format!(
+            "On the last commit there was nothing to check yet (run {}): {}.",
+            before.run_id,
+            why.trim_end_matches('.')
+        ));
+    }
+    if let Some(how) = &before.otherwise {
+        return Some(format!(
+            "It failed on the last commit too (run {}), but in another way: {}.",
+            before.run_id,
+            how.trim_end_matches('.')
+        ));
+    }
     match (before.passed, &result.last_passed) {
         (false, _) => Some(format!(
             "It failed on the last commit too (run {}), so your changes may not be the reason.",
@@ -413,7 +427,7 @@ pub fn check_output_schema() -> Value {
                 "changed": {"type": "array", "items": {"type": "string"}, "description": "Files that are different since (the first ones)."},
                 "changed_count": {"type": "integer"}
             }}, {"type": "null"}], "description": "For a command that failed: when it last passed in this checkout, and what is different since."},
-            "on_last_commit": {"anyOf": [{"type": "object", "properties": {"passed": {"type": "boolean"}, "run_id": {"type": "string"}}}, {"type": "null"}], "description": "For a command that failed with changes in the checkout: how it came out on the last commit without them. Null when that is not known: `commit: \"HEAD\"` tells it."},
+            "on_last_commit": {"anyOf": [{"type": "object", "properties": {"passed": {"type": "boolean"}, "run_id": {"type": "string"}, "nothing": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "What was not there yet, so that nothing was checked: a new test, for example."}, "otherwise": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "How it failed there, when that was another failure."}}}, {"type": "null"}], "description": "For a command that failed with changes in the checkout: how it came out on the last commit without them. Null when that is not known: `commit: \"HEAD\"` tells it."},
             "billing": {
                 "type": "object",
                 "properties": {

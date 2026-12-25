@@ -30,7 +30,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
 use crate::engine::Engine;
-use crate::green::{Beside, GreenStore, Head, LastPassed, Ran, Repo};
+use crate::green::{Beside, GreenStore, Head, LastPassed, Ran, Repo, Seen};
+use crate::how_it_fails::Signs;
+use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At, Held, Lent};
 use crate::own_programs;
 use crate::routing::purpose::{masked, secret_in};
@@ -171,11 +173,31 @@ pub struct CheckResult {
     pub output_bytes: u64,
 }
 
-/// How a command came out on other files than now.
+/// How a command that fails came out on the last commit, without the changes in the checkout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Before {
     pub passed: bool,
     pub run_id: String,
+    /// There was nothing to check yet, as this says: a new test is in no commit.
+    pub nothing: Option<String>,
+    /// It failed there as well, but in another way than now.
+    pub otherwise: Option<String>,
+}
+
+impl Before {
+    /// What `seen`, a run on that commit, says to a failure that has these signs.
+    fn of(seen: &Seen, store: &RunStore, now: &Signs) -> Self {
+        let output = store.read_log(&seen.run_id).unwrap_or_default();
+        let signs = Signs::of(&output);
+        let nothing = nothing_there(seen.exit, &output);
+        let is_another = !seen.passed && nothing.is_none() && signs.is_another(now);
+        Self {
+            passed: seen.passed,
+            run_id: seen.run_id.clone(),
+            nothing,
+            otherwise: signs.first.filter(|_| is_another),
+        }
+    }
 }
 
 /// The exit status of a command that its time limit stopped.
@@ -605,7 +627,11 @@ pub(crate) async fn run_checks_with_stop(
         );
         result.last_passed = attempt.last_passed[index].take();
         result.as_committed = attempt.as_committed;
-        result.on_last_commit = attempt.on_last_commit[index].take();
+        let before = attempt.on_last_commit[index].take();
+        result.on_last_commit = before.map(|seen| {
+            let now = store.read_log(&result.run_id).unwrap_or_default();
+            Before::of(&seen, store, &Signs::of(&now))
+        });
         result.at = options.at.clone();
         result.time_limit = options.timeout_seconds;
         let can_run_here = options.at.is_none() && result.reason_code != Some("invalid_cwd");
@@ -668,7 +694,7 @@ struct Attempt {
     withheld: Vec<WithheldPath>,
     tree: Option<String>,
     last_passed: Vec<Option<LastPassed>>,
-    on_last_commit: Vec<Option<Before>>,
+    on_last_commit: Vec<Option<Seen>>,
     /// The checkout held exactly what is committed.
     as_committed: bool,
 }
@@ -983,10 +1009,7 @@ async fn remote_attempt(
             last_passed[index] = answer;
             if ran.exit != 0 && !*as_committed {
                 let mut known = green.outcomes(ran.cwd, ran.command, ran.limit);
-                on_last_commit[index] = known.remove(&snapshot.base_tree).map(|known| Before {
-                    passed: known.seen.passed,
-                    run_id: known.seen.run_id,
-                });
+                on_last_commit[index] = known.remove(&snapshot.base_tree).map(|known| known.seen);
             }
         }
     }
