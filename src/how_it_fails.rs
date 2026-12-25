@@ -29,7 +29,7 @@ const SAYS_IT: &[&str] = &[
     r"^E\s{2,}\S",
     r"\b[A-Z][A-Za-z]*(?:Error|Exception)\b",
     r"\bError(?: \[\w+\])?: ",
-    r"^\s*[✖✗×●]\s",
+    r"^\s*[✖✗✘×●]\s",
     r"^\s*not ok \d+ - ",
     r"^\s+\d+:\d+\s+error\s",
     r":\d+(?::\d+)?:?\s+(?:fatal )?error\b",
@@ -45,11 +45,34 @@ const SAYS_NOTHING: &[&str] = &[
     // jest, vitest and go name the file or the package on a line of its own.
     r"^\s*FAIL(?:\s+\S+(?:\s+(?:\[.*\]|\(?[\d.]+\s?m?s\)?))?)?\s*$",
     r"^FAILED \((?:failures|errors)=",
+    r"^\s*[✖✗✘×] (?:\d+ problems?\b|failing tests:)",
     r"(?i)\bwarning\b",
 ];
 
-/// cargo's list of tests has the names of those that failed.
-const A_TEST: &str = r"^test .+ \.\.\. FAILED$";
+/// How a line looks that names a test that failed, as the runners of tests write it.
+const A_TEST: &[&str] = &[
+    // cargo
+    r"^test (?P<cargo>.+) \.\.\. FAILED$",
+    // vitest: the file, then the test's place in it. Then vitest, node, mocha and jest.
+    r"^\s*FAIL\s+(?P<vitest>\S+ > .+)$",
+    r"^\s*[✖✗✘×●] (?P<mark>.+?)(?: \(?[\d.]+\s?m?s\)?)?$",
+    r"^\s*not ok \d+ - (?P<tap>.+)$",
+    // pytest and unittest
+    r"^FAILED (?P<pytest>\S+::.+?)(?: - .*)?$",
+    r"^(?:FAIL|ERROR): (?P<unittest>\w+ \(.+\))$",
+    // go, and the tools of Java, .NET, Ruby and PHP
+    r"^\s*--- FAIL: (?P<go>\S+) \(",
+    r"^(?P<gradle>\S+ > .+) FAILED$",
+    r"^\[ERROR\]\s+(?P<maven>[\w.$]+[.:]\w+):\d+",
+    r"^\s*Failed (?P<dotnet>[\w.]+(?:\(.*\))?) \[",
+    r"^rspec (?P<rspec>\S+)",
+    r"^\d+\) (?P<phpunit>[\w\\]+::\w+)",
+];
+
+/// What stands in the place of a test's name and is none: jest, when nothing of a file could run,
+/// node's heading, and the sums of linters.
+const NO_TEST: &str =
+    r"^(?:Test suite failed to run|Console|Validation Error:?|failing tests:|\d+ problems?\b.*)$";
 
 fn any_of(patterns: &[&str]) -> Regex {
     Regex::new(&patterns.join("|")).expect("a valid pattern")
@@ -82,46 +105,66 @@ pub fn failing_part(text: &str, max_lines: usize) -> Tail {
     }
 }
 
-/// The lines that name what failed, in a form that is the same on another commit: without their
-/// numbers, which change with every line that is added above.
+/// What names a failure, in a form that is the same on another commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Signs {
-    all: HashSet<String>,
+    /// The names of the tests that failed.
+    tests: HashSet<String>,
+    /// The lines that say what failed, without their numbers: those change with every line that
+    /// is added above.
+    lines: HashSet<String>,
     /// The first one, as it stands in the output.
     pub first: Option<String>,
 }
 
 impl Signs {
     pub fn of(output: &str) -> Self {
-        static A_SIGN: LazyLock<Regex> = LazyLock::new(|| {
-            let mut all = SAYS_IT.to_vec();
-            all.push(A_TEST);
-            any_of(&all)
-        });
+        static A_SIGN: LazyLock<Regex> = LazyLock::new(|| any_of(SAYS_IT));
+        static TEST: LazyLock<Vec<Regex>> =
+            LazyLock::new(|| A_TEST.iter().map(|one| any_of(&[one])).collect());
+        static NO_NAME: LazyLock<Regex> = LazyLock::new(|| any_of(&[NO_TEST]));
+        // A test in the documentation, and one of rspec, are named by their line too.
+        static PLACE: LazyLock<Regex> = LazyLock::new(|| any_of(&[r" \(line \d+\)$", r":\d+$"]));
         static NONE: LazyLock<Regex> = LazyLock::new(|| any_of(SAYS_NOTHING));
         static NUMBER: LazyLock<Regex> =
             LazyLock::new(|| any_of(&[r"\b[0-9a-f]*\d[0-9a-f]{7,}\b", r"\d+(?:\.\d+)?"]));
         let plain = strip_ansi(output);
-        let lines = plain.lines();
-        let telling = lines.filter(|line| A_SIGN.is_match(line) && !NONE.is_match(line));
         let mut signs = Self::default();
-        for line in telling.take(MOST) {
-            let line = one_line(line, 300);
-            // pytest puts what went wrong behind the name of the test.
-            let name = match line.starts_with("FAILED ") {
-                true => line.split(" - ").next().unwrap_or(&line),
-                false => &line,
-            };
-            signs.all.insert(NUMBER.replace_all(name, "#").into_owned());
-            signs.first.get_or_insert(line);
+        for line in plain.lines() {
+            let test = TEST.iter().find_map(|test| test.captures(line));
+            let test = test.and_then(|found| found.iter().skip(1).flatten().next());
+            let test = test.map(|test| test.as_str().trim());
+            if let Some(test) = test.filter(|test| !NO_NAME.is_match(test)) {
+                if signs.tests.len() < MOST {
+                    signs.tests.insert(PLACE.replace(test, "").into_owned());
+                }
+            } else if !A_SIGN.is_match(line) || NONE.is_match(line) || signs.lines.len() >= MOST {
+                continue;
+            } else {
+                let line = one_line(line, 300);
+                signs
+                    .lines
+                    .insert(NUMBER.replace_all(&line, "#").into_owned());
+            }
+            signs.first.get_or_insert_with(|| one_line(line, 300));
         }
         signs
     }
 
+    /// Whether they tell which test failed.
+    pub fn name_a_test(&self) -> bool {
+        !self.tests.is_empty()
+    }
+
     /// Whether the two outputs tell of different failures. Not when one of them tells nothing.
     pub fn is_another(&self, other: &Self) -> bool {
-        let says = !self.all.is_empty() && !other.all.is_empty();
-        says && self.all.is_disjoint(&other.all)
+        // Every test of a runner fails with the same words, so where tests are named, only their
+        // names count.
+        if !self.tests.is_empty() && !other.tests.is_empty() {
+            return self.tests.is_disjoint(&other.tests);
+        }
+        let says = |one: &Self| !one.tests.is_empty() || !one.lines.is_empty();
+        says(self) && says(other) && self.lines.is_disjoint(&other.lines)
     }
 }
 
@@ -214,11 +257,48 @@ mod tests {
             let (one, other) = (Signs::of(one), Signs::of(other));
             assert!(!one.is_another(&other), "{one:?} {other:?}");
         }
+        // A linter's sum is no name, and a test in the documentation is not another one when it moves.
+        let lint = "/srv/web/src/a.js\n  3:5  error  'x' is never used  no-unused-vars\n\n✖ 1 problem (1 error, 0 warnings)\n";
+        let more = lint
+            .replace("3:5", "7:5")
+            .replace("✖ 1 problem (1 error", "✖ 4 problems (4 errors");
+        let doc = "test src/lib.rs - total (line 3) ... FAILED\n";
+        for (one, other) in [(lint, &more), (doc, &doc.replace("3", "17"))] {
+            let (one, other) = (Signs::of(one), Signs::of(other));
+            assert!(!one.is_another(&other), "{one:?} {other:?}");
+        }
         // Whoever tells nothing is not told apart.
         let silent = Signs::of("npm error Lifecycle script `test` failed with error:\nFAIL\nmake: *** [test] Error 1\n");
-        assert_eq!(silent, Signs::default());
+        assert_eq!(silent, Signs::default(), "{silent:?}");
         assert!(!silent.is_another(&Signs::of(CARGO)) && !Signs::of(CARGO).is_another(&silent));
         assert_eq!(Signs::of(types).first.as_deref(), Some(types.trim_end()));
+        // Another test that fails with the same words is another failure.
+        for (one, name, other) in [
+            (
+                "not ok 1 - adds\n  ---\n  name: 'AssertionError'\n",
+                "adds",
+                "ships",
+            ),
+            (
+                "E   assert 5 == 6\nFAILED test_cart.py::test_total - assert 5 == 6\n",
+                "test_total",
+                "test_ships",
+            ),
+            (CARGO, "adds", "ships"),
+            (
+                "--- FAIL: TestTotal (0.00s)\n    cart_test.go:7: got 100\n",
+                "TestTotal",
+                "TestShips",
+            ),
+            (
+                "FAIL: test_total (ut.T.test_total)\nAssertionError: 100 != 350\n",
+                "test_total",
+                "test_ships",
+            ),
+        ] {
+            let (one, other) = (Signs::of(one), Signs::of(&one.replace(name, other)));
+            assert!(one.is_another(&other), "{one:?} {other:?}");
+        }
         let pytest = "FAILED test_cart.py::test_total - assert 100 == 350\n";
         let later = "FAILED test_cart.py::test_total - ZeroDivisionError: division by zero\n";
         assert!(!Signs::of(pytest).is_another(&Signs::of(later)));

@@ -82,6 +82,10 @@ pub struct FakeState {
     pub empty_trees: Mutex<HashSet<String>>,
     /// Trees on which it fails the first time and passes after that.
     pub unsteady_trees: Mutex<HashSet<String>>,
+    /// Trees on which it fails only when something was put on top of them.
+    pub untested_trees: Mutex<HashSet<String>>,
+    /// Trees on which it takes a minute, so that a shorter time limit stops it.
+    pub slow_trees: Mutex<HashSet<String>>,
     seen: Mutex<HashSet<(String, String)>>,
     tokens: Mutex<HashMap<String, String>>,
     counter: AtomicU64,
@@ -701,6 +705,14 @@ where
             let frame = json!({"ran": true, "exit": 101, "seconds": 0.2, "ran_seconds": 0.1});
             send_frame(&mut sink, b'J', &result(frame)).await;
         }
+        Some("gate")
+            if is_one_of(&state.slow_trees)
+                && hello["timeout_s"].as_u64().is_some_and(|limit| limit < 60) =>
+        {
+            send_frame(&mut sink, b'O', b"begun\n").await;
+            let frame = json!({"ran": true, "exit": 124, "seconds": 5.0, "ran_seconds": 5.0});
+            send_frame(&mut sink, b'J', &result(frame)).await;
+        }
         Some("gate" | "tsc") => {
             let repeat = words[1] == "tsc"
                 && !state
@@ -714,6 +726,10 @@ where
                 .flatten()
                 .any(|row| row[2].as_str().is_some_and(|path| path.contains("broken")))
                 || is_one_of(&state.broken_trees)
+                || (is_one_of(&state.untested_trees)
+                    && hello["overlay"]
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty()))
                 || (is_one_of(&state.unsteady_trees)
                     && state
                         .seen
@@ -785,6 +801,8 @@ impl Fake {
             broken_trees: Mutex::default(),
             empty_trees: Mutex::default(),
             unsteady_trees: Mutex::default(),
+            untested_trees: Mutex::default(),
+            slow_trees: Mutex::default(),
             seen: Mutex::default(),
             tokens: Mutex::default(),
             counter: AtomicU64::new(1),

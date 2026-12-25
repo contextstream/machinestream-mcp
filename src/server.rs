@@ -362,16 +362,16 @@ fn proof_tool_definition() -> Tool {
 fn bisect_tool_definition() -> Tool {
     Tool::new(
         BISECT,
-        "Find the commit that broke a check. Give it the build, test, lint or type-check command that fails now. It runs on MachineStream on one commit after another, each with exactly its files, until the first one it fails on is known. The checkout is not touched, and nothing uncommitted in it matters. Use it when a check fails on a commit and nobody knows since when. For a bug that no test shows, write one that fails and name its file: a file that is in no commit yet goes onto each of them. Do not use it for a failure that only uncommitted changes cause: `git diff HEAD` shows those. Each run is billed like a `check`. What is known of a commit is not run again, so a call that was cut off can be repeated and goes on where it was.",
+        "Find the commit that broke a check. Give it the build, test, lint or type-check command that fails now. It runs on MachineStream on one commit after another, each with exactly its files, until the first one it fails on is known. The checkout is not touched, and nothing uncommitted in it matters. Use it when a check fails on a commit and nobody knows since when. For a bug that no test shows, write one that fails and give the command that runs it: a new test goes onto each commit as it is in the checkout. Do not use it for a failure that only uncommitted changes cause: `git diff HEAD` shows those. Each run is billed like a `check`. What is known of a commit is not run again, so a call that was cut off can be repeated and goes on where it was.",
         object(json!({
             "type": "object",
             "properties": {
                 "command": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "The command that fails, as you would type it in a shell. The narrower the better: one test file finds the same commit faster than the whole suite."},
                 "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder."},
-                "good": {"type": "string", "maxLength": 250, "description": "A commit it passed on (an id, a branch or a tag). Default: one is looked for, further back each time."},
+                "good": {"type": "string", "maxLength": 250, "description": "A commit it passed on (an id, a branch or a tag), such as the last release. Default: one is looked for, further back each time."},
                 "bad": {"type": "string", "maxLength": 250, "description": "A commit it fails on. Default: the one that is checked out."},
-                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "Files or folders of the checkout that go onto each commit as they are now, named from the folder the command runs in: a test that was changed, for example. A new file that the command names goes by itself."},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this many seconds on each commit. That counts as a failure."}
+                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "Files or folders of the checkout that go onto each commit as they are now, named from the folder the command runs in: a test that was changed, for example. A new file that the command names goes by itself, and so do new tests when the check does not fail without them."},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this many seconds on each commit. That counts as a failure when it is stopped on the bad commit too, and elsewhere as a commit that cannot be checked."}
             },
             "required": ["command"],
             "additionalProperties": false
@@ -1076,6 +1076,7 @@ impl MachineStream {
             tool: "check",
             green: scope.green.clone(),
             at,
+            held: None,
             short_lived: false,
             sessions: !scope.http,
         };
@@ -1123,6 +1124,7 @@ impl MachineStream {
                     tool: "check_parallel",
                     green: scope.green.clone(),
                     at,
+                    held: None,
                     short_lived: false,
                     sessions: !scope.http,
                 };
@@ -1622,9 +1624,8 @@ impl MachineStream {
             .meta
             .get_progress_token()
             .map(|token| tokio::spawn(forward_progress(context.peer.clone(), token, 1, inbox)));
-        let hears = |looked: &bisect::Looked, left: Option<usize>| {
-            let left = left.map(|left| format!("  [{left} left]"));
-            let message = format!("{}{}", looked.line(), left.unwrap_or_default());
+        let hears = |said: bisect::Said<'_>| {
+            let message = said.line();
             let _ = events.send(CheckEvent::Notice { index: 0, message });
         };
         let (store, green) = (&scope.store, scope.green.clone());

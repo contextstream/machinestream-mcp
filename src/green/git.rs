@@ -419,6 +419,30 @@ impl Repo {
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
+    /// The commit from which `one` and `other` went their own ways.
+    pub async fn where_they_part(&self, one: &str, other: &str) -> Option<String> {
+        let lines = self.listed(&["merge-base", one, other]).await.ok()?;
+        lines.into_iter().next()
+    }
+
+    /// The commits that `tip` has and none of `others`: the newest `most` of them, and how many
+    /// they are.
+    pub async fn only_in(
+        &self,
+        tip: &str,
+        others: &[String],
+        most: usize,
+    ) -> Result<(Vec<Commit>, usize), String> {
+        let mut asked = vec!["rev-list", tip, "--not"];
+        asked.extend(others.iter().map(String::as_str));
+        let ids = self.listed(&asked).await?;
+        let mut newest = Vec::new();
+        for id in ids.iter().take(most) {
+            newest.push(self.commit(id).await?);
+        }
+        Ok((newest, ids.len()))
+    }
+
     /// Whether `one` is `other`, or in its history.
     pub async fn leads_to(&self, one: &str, other: &str) -> bool {
         let asked = ["merge-base", "--is-ancestor", one, other];
@@ -435,11 +459,14 @@ impl Repo {
         let seconds = when.split_whitespace().rev().nth(1);
         let seconds = seconds.and_then(|seconds| seconds.parse::<i64>().ok());
         let at = seconds.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
-        let before = match commit.parents.first() {
-            Some(parent) => self.commit(parent).await?.tree,
-            None => EMPTY_TREE.to_string(),
+        let mut files = match commit.parents.first() {
+            None => self.names_between(EMPTY_TREE, &commit.tree).await?,
+            // A clone without its whole history may not have it. Then nobody can say.
+            Some(parent) => match self.commit(parent).await {
+                Ok(before) => self.names_between(&before.tree, &commit.tree).await?,
+                Err(_) => Vec::new(),
+            },
         };
-        let mut files = self.names_between(&before, &commit.tree).await?;
         let files_count = files.len();
         files.truncate(NAMED);
         Ok(About {

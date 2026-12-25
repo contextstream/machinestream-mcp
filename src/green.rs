@@ -75,6 +75,41 @@ pub async fn commit_of(folder: &Path, name: &str) -> Result<Commit, String> {
     repo.commit(name).await
 }
 
+/// How a command came out on the files of a tree, by every run that is remembered.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    /// The newest.
+    pub seen: Seen,
+    /// So many runs passed, and so many failed.
+    pub passes: u32,
+    pub failures: u32,
+    /// One of those that passed was on the files of a checkout, and not on a commit that was
+    /// asked for.
+    pub passed_in_a_checkout: bool,
+}
+
+impl Outcome {
+    fn of(seen: &Seen) -> Self {
+        Self {
+            seen: seen.clone(),
+            passes: 0,
+            failures: 0,
+            passed_in_a_checkout: false,
+        }
+    }
+
+    fn add(&mut self, other: &Seen, in_a_checkout: bool) {
+        match other.passed {
+            true => self.passes += other.runs,
+            false => self.failures += other.runs,
+        }
+        self.passed_in_a_checkout |= other.passed && in_a_checkout;
+        if self.seen.at < other.at {
+            self.seen = other.clone();
+        }
+    }
+}
+
 /// A finished check, for the record.
 #[derive(Debug, Clone, Copy)]
 pub struct Ran<'a> {
@@ -83,6 +118,10 @@ pub struct Ran<'a> {
     pub exit: i32,
     pub run_id: &'a str,
     pub beside: &'a Beside,
+    /// It was answered from an earlier run.
+    pub cached: bool,
+    /// The time limit it was given, in seconds.
+    pub limit: Option<u64>,
 }
 
 /// For a command that fails: the last time it passed, and what is different since.
@@ -194,7 +233,7 @@ impl GreenStore {
             let mut index = shelf.load();
             let now = stamp(Utc::now());
             for run in ran {
-                index.add_result_on_a_commit(Seen {
+                let seen = Seen {
                     tree: tree.to_string(),
                     command: run.command.to_string(),
                     cwd: run.cwd.to_string(),
@@ -208,7 +247,10 @@ impl GreenStore {
                     },
                     clean: at.with.is_empty(),
                     beside: Some(run.beside.clone()),
-                });
+                    runs: 1,
+                    limit: run.limit,
+                };
+                index.add_result_on_a_commit(seen, !run.cached);
             }
             shelf.save(&mut index)
         };
@@ -218,20 +260,27 @@ impl GreenStore {
         }
     }
 
-    /// How `command`, run in the folder `cwd`, last came out on the files of each tree, in every
-    /// checkout of this machine. One that had other files with it says nothing of the tree.
-    pub fn outcomes(&self, cwd: &str, command: &str) -> HashMap<String, Seen> {
+    /// How `command`, run in the folder `cwd` with the time limit `limit`, came out on the files of
+    /// each tree, in every checkout of this machine. One that had other files with it says nothing
+    /// of the tree.
+    pub fn outcomes(
+        &self,
+        cwd: &str,
+        command: &str,
+        limit: Option<u64>,
+    ) -> HashMap<String, Outcome> {
         let what = index::what_of(cwd, command);
-        let mut known: HashMap<String, Seen> = HashMap::new();
+        let mut known: HashMap<String, Outcome> = HashMap::new();
         for index in shelf::indexes(&self.dir) {
             let is_about_it = |seen: &&Seen| {
                 let had_nothing_else = seen.beside.as_ref().is_some_and(|it| it.files.is_empty());
-                seen.what() == what && had_nothing_else
+                seen.what() == what && had_nothing_else && seen.holds_with(limit)
             };
-            for seen in index.results().filter(is_about_it) {
-                let is_newer = |old: &Seen| old.at < seen.at;
-                if known.get(&seen.tree).is_none_or(is_newer) {
-                    known.insert(seen.tree.clone(), seen.clone());
+            for (all, in_a_checkout) in [(&index.seen, true), (&index.on_commits, false)] {
+                for seen in all.iter().filter(is_about_it) {
+                    let outcome = known.entry(seen.tree.clone());
+                    let outcome = outcome.or_insert_with(|| Outcome::of(seen));
+                    outcome.add(seen, in_a_checkout);
                 }
             }
         }
@@ -264,7 +313,7 @@ impl GreenStore {
         let tree = &snapshot.target_tree;
         let clean = *tree == snapshot.base_tree;
         for run in ran {
-            index.add_result(Seen {
+            let seen = Seen {
                 tree: tree.clone(),
                 command: run.command.to_string(),
                 cwd: run.cwd.to_string(),
@@ -275,7 +324,10 @@ impl GreenStore {
                 head: head.clone(),
                 clean,
                 beside: Some(run.beside.clone()),
-            });
+                runs: 1,
+                limit: run.limit,
+            };
+            index.add_result(seen, !run.cached);
         }
         let mut added = false;
         if ran.iter().any(|run| run.exit == 0) {

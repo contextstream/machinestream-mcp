@@ -13,7 +13,7 @@ impl Project {
         let mut snapshot = CheckoutSnapshot::capture(&self.root).await.unwrap();
         let with: Vec<String> = with.iter().map(|path| path.to_string()).collect();
         let at = At::named(&self.root, None, name, &with).await?;
-        place(&mut snapshot, &at).await?;
+        place(&mut snapshot, &at, None).await?;
         Ok(snapshot)
     }
 
@@ -100,17 +100,64 @@ async fn files_of_the_checkout_go_onto_it() {
             project.tree_with(name, files),
             "{name} {with:?}"
         );
-        // Known beforehand, without a snapshot.
+        // The tree is known beforehand.
         let repo = Repo::open(&project.root).await.unwrap();
         let with: Vec<String> = with.iter().map(|path| path.replace("./", "")).collect();
-        let files = here(&repo, &with).await.unwrap();
+        let held = Held::of(&project.root, with, Vec::new()).await.unwrap();
         let commit = repo.commit(name).await.unwrap();
-        let tree = tree_of(&repo, &commit, &files).await.unwrap();
-        assert_eq!(tree, snapshot.target_tree, "{name} {with:?}");
+        let tree = tree_of(&repo, &commit, &held.going).await.unwrap();
+        assert_eq!(tree, snapshot.target_tree, "{name} {:?}", held.with);
     }
     let snapshot = project.placed("HEAD", &["src/new.rs"]).await.unwrap();
     assert_eq!(snapshot.target_tree, project.id("HEAD^{tree}"));
     assert!(snapshot.overlay.is_empty());
+}
+
+/// Somebody goes on working in the checkout while a search goes from commit to commit.
+#[tokio::test]
+async fn what_goes_along_with_a_search_stays_as_it_was() {
+    let project = project();
+    let root = &project.root;
+    project.write("tests/tax.rs", "as it was\n");
+    let new = ["tests/deep/more.rs", ".env", "none.rs"].map(str::to_string);
+    let held = Held::of(root, vec!["tests/tax.rs".to_string()], new.to_vec());
+    let held = Arc::new(held.await.unwrap());
+    // Of the new files those that may be sent.
+    assert_eq!(held.with, ["tests/deep/more.rs", "tests/tax.rs"]);
+    project.write("tests/tax.rs", "as it is now\n");
+    project.write("tests/another.rs", "new\n");
+    let mut lent = Vec::new();
+    for name in ["HEAD", "HEAD~1"] {
+        let at = At {
+            commit: Repo::open(root).await.unwrap().commit(name).await.unwrap(),
+            with: held.with.clone(),
+        };
+        let mut snapshot = held.clone().lend().await.unwrap();
+        place(&mut snapshot, &at, Some(&held)).await.unwrap();
+        assert_eq!(paths(&snapshot), held.with, "{name}");
+        let entry = snapshot
+            .overlay
+            .iter()
+            .find(|one| one.path == "tests/tax.rs");
+        let entry = entry.unwrap().clone();
+        let text = snapshot.read_overlay_blob(&entry, 100).await.unwrap();
+        assert_eq!(String::from_utf8(text).unwrap(), "as it was\n", "{name}");
+        lent.push(snapshot);
+    }
+    // Two runs at a time are the most there are, and each gives its copy back.
+    let error = held.clone().lend().await.err().unwrap();
+    assert_eq!(error, "no copy of the checkout is left");
+    lent.clear();
+    held.clone().lend().await.unwrap();
+    // Without any of it, a copy is taken when one is needed, and used again.
+    let none = Arc::new(Held::of(root, Vec::new(), Vec::new()).await.unwrap());
+    drop((
+        none.clone().lend().await.unwrap(),
+        none.clone().lend().await.unwrap(),
+    ));
+    assert_eq!(none.free.lock().unwrap().len(), 2);
+    let error = Held::of(root, vec!["none.rs".to_string()], Vec::new()).await;
+    assert_eq!(error.err().unwrap(), "there is no none.rs in the checkout");
 }
 
 #[tokio::test]
@@ -231,23 +278,27 @@ async fn generated_files_go_along_where_they_fit() {
 #[test]
 fn what_a_command_names_is_found() {
     for (command, folder, names) in [
-        ("cargo test --test total", "", &["test", "total"][..]),
+        // What a tool is to do is no path, whatever is in the repository.
+        ("cargo test --test total", "", &[][..]),
+        ("npm test", "", &[]),
+        ("go test ./...", "", &[]),
         (
             "npx vitest run src/tax.test.ts:12",
             "web",
-            &["web/run", "web/src/tax.test.ts", "web/vitest"],
+            &["web/src/tax.test.ts"],
         ),
         (
             "cd web && npx jest 'src/tax.test.ts' -t \"adds tax\"",
             "",
-            &["web", "web/adds tax", "web/jest", "web/src/tax.test.ts"],
+            &["web", "web/src/tax.test.ts"],
         ),
+        ("python check.py --all", "api", &["api/check.py"]),
         (
             "pytest tests/test_tax.py::TestTax::test_total ../lib",
             "api",
             &["api/tests/test_tax.py", "lib"],
         ),
-        ("go test ./tax/... ./money", "", &["money", "tax", "test"]),
+        ("go test ./tax/... ./money", "", &["money", "tax"]),
         (
             "CI=true ./scripts/check.sh --config=conf/ci.toml > out.txt",
             "",
@@ -255,17 +306,7 @@ fn what_a_command_names_is_found() {
         ),
         ("eslint . 'src/**/*.ts' /etc/hosts ../../else", "web", &[]),
     ] {
-        let named = named_in(command, folder);
-        for name in names {
-            assert!(
-                named.iter().any(|one| one == name),
-                "{command}: {name} is not in {named:?}"
-            );
-        }
-        let odd = named
-            .iter()
-            .find(|one| one.contains(['*', '\'']) || one.starts_with(['/', '.']));
-        assert_eq!(odd, None, "{command}");
+        assert_eq!(named_in(command, folder), names, "{command}");
     }
 }
 
@@ -286,10 +327,35 @@ fn the_files_of_commits_are_kept_apart_whatever_the_folder_is_called() {
 }
 
 #[test]
+fn a_test_is_told_by_its_path() {
+    for path in [
+        "tests/receipt.rs",
+        "src/total.test.ts",
+        "pkg/total_test.go",
+        "test_total.py",
+        "spec/total_spec.rb",
+        "src/test/java/shop/Cart.java",
+        "web/e2e/cart.ts",
+        "Shop/CartTests.cs",
+        "CartSpec.scala",
+    ] {
+        assert!(is_a_test(path), "{path}");
+    }
+    for path in [
+        "src/receipt.rs",
+        "notes.md",
+        "src/latest.ts",
+        "contest/cart.py",
+        "inspect.sh",
+    ] {
+        assert!(!is_a_test(path), "{path}");
+    }
+}
+
+#[test]
 fn a_new_test_is_found_by_its_name() {
     let new = [
         "tests/receipt.rs",
-        "src/receipt.rs",
         "src/total.test.ts",
         "pkg/total_test.go",
         "tests/test_total.py",
@@ -322,7 +388,7 @@ fn a_new_test_is_found_by_its_name() {
         ("npm run test:unit -- all", &[]),
         ("cargo test --test totals", &[]),
     ] {
-        assert_eq!(new_tests_named(command, &new), names, "{command}");
+        assert_eq!(named_among(command, &new), names, "{command}");
     }
 }
 
@@ -336,7 +402,8 @@ async fn what_a_commit_lacks_for_a_command_is_named() {
             let (project, repo) = (&project, &repo);
             async move {
                 let at = At::named(&project.root, None, name, &with).await.unwrap();
-                lacks(repo, &at, folder, command).await
+                let needed = needed(repo, folder, command, None).await;
+                lacks(repo, &at, folder, &needed).await
             }
         };
     let none = None::<String>;

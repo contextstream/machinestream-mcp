@@ -572,6 +572,128 @@ async fn a_new_test_goes_onto_each_commit_of_a_search() {
     assert!(with.out.contains(went), "{}", with.out);
 }
 
+/// A run that its time limit stopped says nothing, unless that is what the search is about.
+#[tokio::test]
+async fn a_time_limit_is_no_failure_of_a_commit() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let commits = broken_at(&sandbox, &fake, 6);
+    // On its way from the newest one back, the search comes by these.
+    for at in [5, 1] {
+        let tree = tree_of(&sandbox, &commits[at]);
+        fake.state.slow_trees.lock().unwrap().insert(tree);
+    }
+    let limited = ["bisect", "--timeout-seconds", "5", "fixture", "gate"];
+    let found = cli(&sandbox, &fake, &limited).await;
+    assert_eq!(found.code, 0, "{}{}", found.out, found.err);
+    for part in [
+        format!("\n  unknown {} (Step 5): its time limit of 5 s stopped it", &commits[5][..10]),
+        format!("\n{} (Step 6) is the first commit on which it fails.\n", &commits[6][..10]),
+        format!("\nIt could not be checked on these, so what broke it may be in one of them: {} (Step 5).\n", &commits[5][..10]),
+    ] {
+        assert!(found.out.contains(&part), "{part:?}\n{}", found.out);
+    }
+    // Without a limit it is another question. What failed within one might have been stopped by
+    // it, and what passed within one passes.
+    let before = fake.hellos().len();
+    let found = cli(&sandbox, &fake, &["bisect", "fixture", "gate"]).await;
+    let named = format!(
+        "\n{} (Step 6) is the first commit on which it fails.\nIt",
+        &commits[6][..10]
+    );
+    assert!(!found.out.contains("could not be checked"), "{}", found.out);
+    let lines: Vec<&str> = found
+        .out
+        .lines()
+        .filter(|line| !line.starts_with("  Fixture") && !line.starts_with("  src/"))
+        .collect();
+    assert!(lines.join("\n").contains(&named), "{}", found.out);
+    let ran = fake.hellos()[before..].to_vec();
+    let on = |commit: &str| {
+        ran.iter()
+            .any(|hello| hello["base_tree"] == tree_of(&sandbox, commit))
+    };
+    assert!(
+        on(&commits[9]) && on(&commits[5]) && !on(&commits[4]),
+        "{ran:?}"
+    );
+
+    // It takes too long since that commit.
+    let slow = commits[7..].iter().map(|commit| tree_of(&sandbox, commit));
+    *fake.state.slow_trees.lock().unwrap() = slow.collect();
+    fake.state.broken_trees.lock().unwrap().clear();
+    let limited = ["bisect", "--timeout-seconds", "6", "fixture", "gate"];
+    let found = cli(&sandbox, &fake, &limited).await;
+    let named = format!(
+        "\n{} (Step 7) is the first commit on which it fails.\n",
+        &commits[7][..10]
+    );
+    assert!(found.out.contains(&named), "{}", found.out);
+}
+
+/// The service counts the checks of a minute, and a search of quick ones may come to more.
+#[tokio::test]
+async fn a_search_waits_when_the_service_takes_no_more() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let commits = broken_at(&sandbox, &fake, 5);
+    let words =
+        "Too many requests: Too many checks were started in the last minute; wait a moment.";
+    fake.refuse_calls(Some((429, words)));
+    let lifted = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        fake.refuse_calls(None);
+    };
+    let args = ["bisect", "fixture", "gate"];
+    let (found, ()) = tokio::join!(cli(&sandbox, &fake, &args), lifted);
+    assert_eq!(found.code, 0, "{}{}", found.out, found.err);
+    for part in [
+        "\n  The service takes no more checks for the moment. So this waits, and goes on.\n  fails   ".to_string(),
+        format!("\n{} (Step 5) is the first commit on which it fails.\n", &commits[5][..10]),
+    ] {
+        assert!(found.out.contains(&part), "{part:?}\n{}", found.out);
+    }
+}
+
+/// The command names no test, as `npm test` does not, and it passes without the new one.
+#[tokio::test]
+async fn new_tests_go_along_when_it_passes_without_them() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let commits = broken_at(&sandbox, &fake, 5);
+    let broken = std::mem::take(&mut *fake.state.broken_trees.lock().unwrap());
+    fake.state.untested_trees.lock().unwrap().extend(broken);
+    std::fs::create_dir_all(sandbox.project.join("tests")).unwrap();
+    write(&sandbox, "tests/receipt.rs", "a new test\n");
+    write(&sandbox, "notes.md", "not a test\n");
+    let found = cli(&sandbox, &fake, &["bisect", "fixture", "gate"]).await;
+    assert_eq!(found.code, 0, "{}", found.out);
+    for part in [
+        format!("\n  passes  {} (Step 9), 0.2 s\n  It passes there without the new tests of the checkout. So they go along: tests/receipt.rs\n  fails   ", &commits[9][..10]),
+        format!("\n{} (Step 5) is the first commit on which it fails.\n", &commits[5][..10]),
+        "\nOnto each commit went, as it is in the checkout: tests/receipt.rs. Without that, the check passes.\n".to_string(),
+    ] {
+        assert!(found.out.contains(&part), "{part:?}\n{}", found.out);
+    }
+
+    // When it passes with them too, something else in the checkout breaks it.
+    fake.state.untested_trees.lock().unwrap().clear();
+    let passes = cli(&sandbox, &fake, &["bisect", "fixture", "gate", "all"]).await;
+    assert_eq!(passes.code, 1, "{}", passes.out);
+    assert!(
+        passes.out.contains(", so no commit broke it.\n"),
+        "{}",
+        passes.out
+    );
+    assert!(
+        passes
+            .out
+            .contains("\nNext: When it fails in your checkout, what is not committed"),
+        "{}",
+        passes.out
+    );
+}
+
 #[tokio::test]
 async fn an_unsteady_check_finds_nobody() {
     let fake = Fake::start().await;

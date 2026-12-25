@@ -41,7 +41,10 @@ src/
     say.rs         what it says, as text and as structured content
     proof.rs       what passed on exactly the files of a commit
   on_commit.rs   what a check of a commit runs on, and what of the checkout goes along
-  bisect.rs      the search for the commit that broke a check
+  bisect.rs      the search for the commit that broke a check: what is asked, and what goes along
+    search.rs      which commit to look at next, and what to make of how it comes out there
+    there.rs       the service, asked commit by commit, and what a run says of its commit
+    report.rs      what a search found, in words and in its structured form
   nothing_there.rs how tools say that what they were asked for is not there
   how_it_fails.rs what a check's output says of its failure, and whether two are the same
   for_others.rs  a command as others may read it: without what belongs to a person or a machine
@@ -104,11 +107,17 @@ The service keeps the files of one state for each name of a repository, with the
 
 Such a command never runs on this machine, which holds other files, and its result is kept apart (`Index::on_commits`). It says nothing of what fails in the checkout now, so `last_green` does not go by it. `proof` does, since that is about the commit.
 
-`bisect` asks for one commit after another. When nobody names a good one, it goes back along the first parents, twice as far each time. Between the two ends it asks `git rev-list --bisect-all`, so merges are treated as git's own `bisect` treats them. What it knows of a tree it does not run again.
+`bisect` asks for one commit after another. When nobody names a good one, it goes back along the first parents, twice as far each time. A good one that did not lead to the bad one, such as a release on its own branch, stands for the commit where the two ways parted. Between the two ends it asks `git rev-list --bisect-all`, so merges are treated as git's own `bisect` treats them. What it knows of a tree it does not run again.
 
-It does not go by the exit status alone. What it looks for is the first commit on which the check fails *as it does on the one it began with*. A new test does not compile on a commit from before the code it is about, so a search by exit status would jump over the stretch where it passed. The folder and the files that a command names are looked up in a commit first, and the output is read for the words that tools have for a test, a script or a package that does not exist (`nothing_there.rs`). For the rest, the lines that name a failure are compared without their numbers (`how_it_fails.rs`): two outputs that share none of them tell of two failures. When one of them says nothing that can be compared, it counts as the same one, and the search is what `git bisect run` makes of it. When the commit just before the one that was found fails in another way, it is also looked up since when.
+What is known only answers a question that is asked. A failure from before a repair must not become the end of the search, however well it is known. So a search takes the same way each time, and one that is made again, or goes on, finds its answers there. There is one short cut: the newest commit whose files passed in somebody's checkout is as good as any that would be found.
 
-A check that comes out in two ways on the same files would blame whom it happens to. So it runs once more on both sides of the place, and the answer names no commit when it comes out differently.
+A commit that cannot be checked says nothing, and the ones beside it are likely to say nothing either. So the search does not try its neighbours one after another. It goes to the middle of the longest way from there to one of the ends, until the commits that cannot be checked are fenced in. Those that lie between them come last, and only a few of them are tried. When what broke the check may be in there, the answer names them, tried or not. A commit with nothing to check is one of these, once the check has passed somewhere: a test that was away for a while hides what happened meanwhile. Before it ever passed, it only says that the test had not come yet.
+
+It does not go by the exit status alone. What it looks for is the first commit on which the check fails *as it does on the one it began with*. A new test does not compile on a commit from before the code it is about, so a search by exit status would jump over the stretch where it passed. The folder and the files that a command names are looked up in a commit first, and the output is read for the words that tools have for a test, a script or a package that does not exist (`nothing_there.rs`). For the rest, the lines that name a failure are compared without their numbers (`how_it_fails.rs`): two outputs that share none of them tell of two failures. When one of them says nothing that can be compared, it counts as the same one, and the search is what `git bisect run` makes of it. Where a runner names the tests that failed, only the names count, because every test of it fails with the same words. When the commit just before the one that was found fails in another way, it is also looked up since when: a test that got another name fails otherwise since then, and what broke it is older.
+
+A check that comes out in two ways on the same files would blame whom it happens to. So it runs once more on both sides of the place, unless it came out so there more than once already, and the answer names no commit when it comes out differently. When it fails both times, but in two ways, the way says nothing: then any failure counts, and the search looks once more.
+
+Somebody goes on working in the checkout meanwhile. What goes onto the commits is therefore held for the whole search (`on_commit::Held`): two commits that were checked with two versions of a test cannot be compared.
 
 ## How a typed check goes there by itself
 

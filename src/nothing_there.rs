@@ -1,8 +1,9 @@
 //! How tools say that what they were asked for is not there: a test, a script, a package.
 //!
 //! On a commit from before a test came, its check fails, and that says nothing of what broke it
-//! later. So whoever looks for the commit that broke a check goes by this list. It is read there
-//! and nowhere else, and only when the check fails in another way on the commit that is broken.
+//! later. Or it passes, because no test is left to fail. So whoever looks for the commit that
+//! broke a check goes by this list. It is read there and nowhere else, and a failure is only read
+//! so when the check fails in another way on the commit that is broken.
 
 use std::sync::LazyLock;
 
@@ -46,7 +47,8 @@ const LINES: &[(&str, &str)] = &[
     ("error TS5058: ", ""),
     ("error TS18003: ", ""),
     ("tsc: The TypeScript Compiler - Version ", ""),
-    // pytest
+    // node and pytest
+    ("Could not find '", "'"),
     ("ERROR: file or directory not found: ", ""),
     ("ERROR: not found: ", ""),
     // go
@@ -68,26 +70,61 @@ const LINES: &[(&str, &str)] = &[
     ("Don't know how to build task '", ""),
 ];
 
-/// What `output` says is not there, when that is why the check failed: the line that says it.
-pub fn nothing_there(output: &str) -> Option<String> {
-    // pytest sums up with this when no test was left to run. A target that make needs for another
-    // one is not what it was asked for.
-    static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
-        let no_test = r"^=*\s*(?:no tests ran|\d+ deselected) in [\d.]+s\b[^a-z]*$";
-        let no_target = r"^make: \*\*\* No rule to make target '[^']*'\.\s+Stop\.$";
-        Regex::new(&format!("{no_test}|{no_target}")).expect("a valid pattern")
+/// What `output` says is not there, when that is why the check ended with `exit`: the line that
+/// says it.
+pub fn nothing_there(exit: i32, output: &str) -> Option<String> {
+    // A target that make needs for another one is not what it was asked for.
+    static NO_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+        let whole = r"^make: \*\*\* No rule to make target '[^']*'\.\s+Stop\.$";
+        Regex::new(whole).expect("a valid pattern")
     });
+    // pytest sums up with this. It ends with 5 then, and with 3 when it broke down itself.
+    static NO_TEST: LazyLock<Regex> = LazyLock::new(|| {
+        let whole = r"^=*\s*(?:no tests ran|\d+ deselected) in [\d.]+s\b[^a-z]*$";
+        Regex::new(whole).expect("a valid pattern")
+    });
+    let plain = strip_ansi(output);
+    if exit == 0 {
+        return ran_nothing(&plain);
+    }
     let is_one = |line: &&str| {
         let says = |(start, then): &(&str, &str)| {
             let rest = line.strip_prefix(start);
             rest.is_some_and(|rest| rest.contains(then))
         };
-        LINES.iter().any(says) || WHOLE.is_match(line)
+        let is_no_test = matches!(exit, 4 | 5) && NO_TEST.is_match(line);
+        LINES.iter().any(says) || NO_TARGET.is_match(line) || is_no_test
     };
-    let plain = strip_ansi(output);
     let mut lines = plain.lines().map(str::trim);
     let found = lines.find(is_one)?;
     Some(crate::status::one_line(found.trim_matches(['=', ' ']), 160))
+}
+
+/// That a check passed because it ran no test at all: `cargo test total` where no test has that
+/// name, `go test ./... -run Total`.
+fn ran_nothing(output: &str) -> Option<String> {
+    let mut nothing = None;
+    for line in output.lines().map(str::trim) {
+        let sums_up = |start: &str| line.starts_with(start);
+        let is_nothing = if sums_up("test result: ") {
+            line.contains("ok. 0 passed; 0 failed; 0 ignored")
+        } else if sums_up("ok  \t") {
+            line.contains("[no tests to run]")
+        } else if sums_up("?   \t") {
+            line.contains("[no test files]")
+        } else if sums_up("# tests ") || sums_up("ℹ tests ") {
+            line.ends_with(" 0")
+        } else if sums_up("No test files found, ") || sums_up("No tests found, ") {
+            line.contains("exiting with code 0")
+        } else {
+            continue;
+        };
+        if !is_nothing {
+            return None;
+        }
+        nothing.get_or_insert("no test ran");
+    }
+    nothing.map(str::to_string)
 }
 
 #[cfg(test)]
@@ -140,7 +177,7 @@ mod tests {
                 "make: *** No rule to make target 'lint'. Stop.",
             ),
         ] {
-            assert_eq!(nothing_there(output).as_deref(), Some(line), "{output}");
+            assert_eq!(nothing_there(5, output).as_deref(), Some(line), "{output}");
         }
         for output in [
             "",
@@ -152,7 +189,35 @@ mod tests {
             "tax/tax.go:3:8: no required module provides package example.test/money\n",
             "error TS2307: Cannot find module './tax' or its corresponding type declarations.\n",
         ] {
-            assert_eq!(nothing_there(output), None, "{output}");
+            assert_eq!(nothing_there(1, output), None, "{output}");
         }
+    }
+
+    #[test]
+    fn a_check_that_ran_no_test_did_not_pass() {
+        let none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s\n";
+        let some = "running 1 test\ntest adds ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n";
+        for (output, is_nothing) in [
+            (none.to_string(), true),
+            (format!("{none}{none}"), true),
+            (format!("{none}{some}{none}"), false),
+            ("ok  \texample.test/shop/cart\t0.002s [no tests to run]\n?   \texample.test/shop\t[no test files]\n".to_string(), true),
+            ("ok  \texample.test/shop/cart\t0.002s\n?   \texample.test/shop\t[no test files]\n".to_string(), false),
+            ("TAP version 13\n1..0\n# tests 0\n# suites 0\n# pass 0\n".to_string(), true),
+            ("# tests 10\n# pass 10\n".to_string(), false),
+            ("No test files found, exiting with code 0\n".to_string(), true),
+            ("Checked 12 files, no issues.\n".to_string(), false),
+            (String::new(), false),
+        ] {
+            let said = nothing_there(0, &output);
+            assert_eq!(said.as_deref(), is_nothing.then_some("no test ran"), "{output}");
+        }
+        // pytest that broke down itself says the same words.
+        let broke = "INTERNALERROR> ZeroDivisionError: division by zero\n\n===== no tests ran in 0.01s =====\n";
+        assert_eq!(nothing_there(3, broke), None);
+        assert_eq!(
+            nothing_there(5, broke).as_deref(),
+            Some("no tests ran in 0.01s")
+        );
     }
 }

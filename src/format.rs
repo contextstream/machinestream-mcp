@@ -140,6 +140,10 @@ pub fn status_line(result: &CheckResult) -> String {
         (place, exit) => {
             let verdict = match exit {
                 Some(0) => "Passed (exit 0)".to_string(),
+                Some(code) if result.was_stopped().is_some() => {
+                    let limit = result.was_stopped().unwrap_or_default();
+                    format!("Stopped by its time limit of {limit} s (exit {code})")
+                }
                 Some(code) => format!("Failed (exit {code})"),
                 None => "Ran".to_string(),
             };
@@ -188,9 +192,26 @@ pub fn before_the_changes(result: &CheckResult) -> Option<String> {
     }
 }
 
-/// What to type when `command` fails on what is committed.
-pub fn how_to_find_the_commit(command: &str) -> String {
-    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: machinestream-mcp bisect {command}")
+/// What to type when `command`, run in the folder `cwd` with a time limit, fails on what is
+/// committed.
+pub fn how_to_find_the_commit(
+    command: &str,
+    cwd: Option<&str>,
+    timeout_seconds: Option<u64>,
+) -> String {
+    let as_typed = |text: &str, plain: &str| {
+        let is_plain = |c: char| c.is_ascii_alphanumeric() || plain.contains(c);
+        match text.chars().all(is_plain) {
+            true => text.to_string(),
+            false => format!("'{}'", text.replace('\'', "'\\''")),
+        }
+    };
+    let cwd = cwd.map(|cwd| format!("--cwd {} ", as_typed(cwd, "_-./")));
+    let limit = timeout_seconds.map(|limit| format!("--timeout-seconds {limit} "));
+    let options = [cwd, limit].map(Option::unwrap_or_default).concat();
+    // Words are put together again, and what the shell would read is not.
+    let command = as_typed(command, " _-./:=@%+,");
+    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: machinestream-mcp bisect {options}{command}")
 }
 
 /// How many output lines to show for `result` when the caller asked for `asked`.
@@ -289,6 +310,10 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
     }
     if result.ran {
         let next = match (result.exit_code, result.cached, truncated) {
+            _ if result.was_stopped().is_some() => Some(
+                "Next: it was stopped, so nobody knows how it comes out. Give it more time with `timeout_seconds`, or run a part of it."
+                    .to_string(),
+            ),
             (Some(0), true, _) => Some(
                 "Next: nothing to fix. This is the saved result for these exact files; pass fresh: true to run it again."
                     .to_string(),
@@ -302,9 +327,14 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
         };
         if let Some(mut next) = next {
             let nobody_knows = result.last_passed.is_none() && result.on_last_commit.is_none();
-            if result.fails_as_committed() {
+            let was_stopped = result.was_stopped().is_some();
+            if result.fails_as_committed() && !was_stopped {
                 next.push_str(" The checkout is as it was committed: if this passed once, `bisect` finds the commit that broke it.");
-            } else if result.place == Place::Remote && result.at.is_none() && nobody_knows {
+            } else if result.place == Place::Remote
+                && result.at.is_none()
+                && nobody_knows
+                && !was_stopped
+            {
                 next.push_str(" To see whether it failed before your changes, run it with `commit: \"HEAD\"`: nothing has to be stashed.");
             }
             lines.push(String::new());
@@ -325,6 +355,7 @@ pub fn structured_check(result: &CheckResult, truncated: bool) -> Value {
         "ran": result.ran,
         "exit_code": result.exit_code,
         "passed": result.passed(),
+        "timed_out": result.was_stopped().is_some(),
         "seconds": result.seconds,
         "wall_seconds": result.wall_seconds.map(|wall| (wall * 100.0).round() / 100.0),
         "cached": result.cached,
@@ -357,6 +388,7 @@ pub fn check_output_schema() -> Value {
             "ran": {"type": "boolean", "description": "Whether the command ran (remotely, or here when the local fallback is on). False means: run it locally."},
             "exit_code": {"anyOf": [{"type": "integer"}, {"type": "null"}], "description": "The command's own exit status."},
             "passed": {"anyOf": [{"type": "boolean"}, {"type": "null"}], "description": "exit_code is 0. Null when it did not run."},
+            "timed_out": {"type": "boolean", "description": "Its timeout_seconds stopped it, so nobody knows how it comes out."},
             "seconds": {"anyOf": [{"type": "number"}, {"type": "null"}], "description": "Seconds the service reports for the check."},
             "wall_seconds": {"anyOf": [{"type": "number"}, {"type": "null"}], "description": "Seconds the whole call took as seen from this machine, with the snapshot and transfer."},
             "cached": {"type": "boolean", "description": "The result was saved from an earlier run of the same command on exactly these files."},
@@ -413,10 +445,13 @@ pub fn parallel_summary(results: &[CheckResult], wall: Duration) -> String {
     if not_run > 0 {
         parts.push(format!("{not_run} not run remotely"));
     }
+    let on = results.iter().find_map(|result| result.at.as_ref());
+    let on = on.map(|at| format!("all on commit {}", at.text()));
     format!(
-        "{} ({} wall, one snapshot of the checkout).",
+        "{} ({} wall, {}).",
         parts.join(", "),
-        seconds_text(wall.as_secs_f64())
+        seconds_text(wall.as_secs_f64()),
+        on.unwrap_or("one snapshot of the checkout".to_string())
     )
 }
 
@@ -647,6 +682,7 @@ mod tests {
             diagnostic_report: None,
             withheld: Vec::new(),
             at: None,
+            time_limit: None,
             last_passed: None,
             as_committed: false,
             on_last_commit: None,
