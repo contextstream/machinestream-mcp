@@ -287,7 +287,10 @@ fn a_build_and_the_checks_after_it_stay_on_one_side() {
     let checkout = place.checkout();
     assert_eq!(place.route("tool build"), Route::there(Why::Build));
     // It was built there: a check here would run on older files, however quick it is.
-    place.machine.memory.built(&checkout, Side::There);
+    place
+        .machine
+        .memory
+        .built(&checkout, Side::There, "tool build");
     place.took("pytest", Outcome::RanHere(secs(0.1)));
     assert_eq!(place.route("pytest"), Route::there(Why::BuiltThere));
     // On one line the checks after a build go with it, though nothing was built yet.

@@ -622,7 +622,7 @@ pub fn ran_there(folder: &Path, command: &str, took: Duration, cached: bool, bui
     Memory::change(|memory| {
         memory.go_on(Some(&checkout));
         if builds {
-            memory.built(&checkout, Side::There);
+            memory.built(&checkout, Side::There, command);
         }
     });
 }
@@ -672,7 +672,7 @@ pub fn ran_here(machine: &Machine, line: &str, cwd: &Path, took: Duration, passe
         if built || on_purpose {
             Memory::change(|memory| {
                 if built {
-                    memory.built(&checkout, Side::Here);
+                    memory.built(&checkout, Side::Here, &check.command);
                 }
                 if on_purpose {
                     memory.keep_here(

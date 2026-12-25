@@ -252,6 +252,30 @@ async fn a_check_that_passed_before_names_what_changed_since() {
 }
 
 #[tokio::test]
+async fn a_build_says_where_its_files_are_and_a_check_after_it_how_to_have_them() {
+    let desk = Desk::routed().await;
+    let built = desk.types("fixture build").await;
+    assert_eq!(built.code, 0, "{}", built.out);
+    assert!(
+        built
+            .out
+            .contains("The files it built are there, not here."),
+        "{}",
+        built.out
+    );
+    let hint = "run both on one line: fixture build && fixture fail";
+    let failed = desk.types("fixture fail").await;
+    assert!(failed.out.contains(hint), "{}", failed.out);
+    // Built here since, it is this machine that has the files.
+    assert_eq!(
+        desk.types("MACHINESTREAM=off fixture build").await.out,
+        "here: build\n"
+    );
+    let failed = desk.cli(&["check", "fixture fail"]).await;
+    assert!(!failed.out.contains(hint), "{}", failed.out);
+}
+
+#[tokio::test]
 async fn what_the_service_does_not_run_runs_here_when_it_is_typed_again() {
     let desk = Desk::routed().await;
     let refused = desk.types("fixture refuse this").await;

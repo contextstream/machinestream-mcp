@@ -45,11 +45,13 @@ pub struct Pause {
 struct Checkout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pause: Option<Pause>,
-    /// When it was last built here, and there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    built_here: Option<u64>,
+    /// When it was last built there, by which command, and whether it was built here since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     built_there: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    built_here_since: bool,
     /// Commands that stay here for a while.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     here: BTreeMap<String, Pause>,
@@ -175,13 +177,20 @@ impl Memory {
             .find(|pause| pause.until > now)
     }
 
-    pub fn built(&mut self, checkout: &str, side: Side) {
+    pub fn built(&mut self, checkout: &str, side: Side, command: &str) {
         let checkout = self.checkout(checkout);
-        let at = Some(now());
-        match side {
-            Side::Here => checkout.built_here = at,
-            Side::There => checkout.built_there = at,
+        checkout.built_here_since = side == Side::Here;
+        if side == Side::There {
+            checkout.built_there = Some(now());
+            checkout.build = Some(command.to_string());
         }
+    }
+
+    /// The command that built this checkout there, when that build is the newest.
+    pub fn build_there(&self, checkout: &str) -> Option<&str> {
+        self.newest_build(checkout)
+            .filter(|side| *side == Side::There)?;
+        self.checkouts.get(checkout)?.build.as_deref()
     }
 
     /// The side whose build is the newer one, once the service has built this checkout: the
@@ -190,10 +199,11 @@ impl Memory {
     pub fn newest_build(&self, checkout: &str) -> Option<Side> {
         let checkout = self.checkouts.get(checkout)?;
         let since = now().saturating_sub(BUILD_MATTERS.as_secs());
-        let there = checkout.built_there.filter(|at| *at >= since)?;
-        Some(match checkout.built_here {
-            Some(here) if here > there => Side::Here,
-            _ => Side::There,
+        checkout.built_there.filter(|at| *at >= since)?;
+        Some(if checkout.built_here_since {
+            Side::Here
+        } else {
+            Side::There
         })
     }
 
@@ -263,17 +273,18 @@ mod tests {
     fn the_newest_build_says_which_side_has_the_right_files() {
         let mut memory = Memory::default();
         assert_eq!(memory.newest_build("/a"), None);
-        memory.built("/a", Side::Here);
+        memory.built("/a", Side::Here, "npm run build");
         assert_eq!(
             memory.newest_build("/a"),
             None,
             "the service never built it"
         );
-        memory.built("/a", Side::There);
+        memory.built("/a", Side::There, "npm run build");
         assert_eq!(memory.newest_build("/a"), Some(Side::There));
-        let checkout = memory.checkouts.get_mut("/a").unwrap();
-        checkout.built_here = checkout.built_there.map(|at| at + 5);
+        assert_eq!(memory.build_there("/a"), Some("npm run build"));
+        memory.built("/a", Side::Here, "npm run build");
         assert_eq!(memory.newest_build("/a"), Some(Side::Here));
+        assert_eq!(memory.build_there("/a"), None);
         assert_eq!(memory.newest_build("/b"), None);
         let checkout = memory.checkouts.get_mut("/a").unwrap();
         checkout.built_there = Some(now() - 8 * 24 * 3600);

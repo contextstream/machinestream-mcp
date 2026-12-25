@@ -7,6 +7,7 @@
 //! - `fixture echo <text>`: prints the text, exits 0. An exact repeat on the same tree is a cache hit.
 //! - `fixture slow <ms> <label>`: prints `<label> tick N` every 50 ms for that long, exits 0.
 //! - `fixture fail`: prints a compiler-style error and exits 101, with one extracted failure.
+//! - `fixture build`: a build that passes; its files stay with the service.
 //! - `fixture gate`: exits 1 when a changed file has `broken` in its name, else 0.
 //! - `fixture refuse`, or any command holding `#refuse`: the stream declines it (exit 75).
 //! - `fixture break`: prints some output, then drops the connection.
@@ -644,6 +645,12 @@ where
                 json!({"ran": true, "exit": 101, "seconds": 0.3, "ran_seconds": 0.25, "cache": "miss",
                 "failures": failures, "failing_on_base": Value::Null}),
             );
+            send_frame(&mut sink, b'J', &frame).await;
+        }
+        Some("build") => {
+            send_frame(&mut sink, b'O', b"built\n").await;
+            let frame = result(json!({"ran": true, "exit": 0, "seconds": 0.3,
+                "ran_seconds": 0.2, "cache": "miss", "engine": "build"}));
             send_frame(&mut sink, b'J', &frame).await;
         }
         Some("gate") => {

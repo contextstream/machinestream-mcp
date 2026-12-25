@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::claude::{self, Done, SettingsFile, State};
 use super::memory::{now, Memory, Side};
-use super::{purpose, Keep, Machine, Stays, ENV_SWITCH, PROGRAM};
+use super::{line, purpose, Keep, Machine, Stays, ENV_SWITCH, PROGRAM};
 use crate::check::{CheckResult, CheckSpec, RunOptions, NOT_STOOD_BY};
 use crate::cli::{run_there, say, Ended, Voice, EXIT_NOT_RUN};
 use crate::config::{Settings, ENV_LAUNCHER};
@@ -80,7 +80,8 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
         result.cached,
         result.built,
     );
-    let lines = closing_lines(&result, command);
+    let build = built_there(&folder, command);
+    let lines = closing_lines(&result, command, build.as_deref());
     let most = if voice == Voice::Pipe { 1 } else { lines.len() };
     if let Some(report) = result
         .diagnostic_report
@@ -93,9 +94,18 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
     result.exit_code.unwrap_or(1)
 }
 
+/// The last build of the checkout of `folder`, when it ran there and `command` is not one. Its
+/// files stay where it ran, and the service may have run `command` elsewhere.
+fn built_there(folder: &Path, command: &str) -> Option<String> {
+    let checkout = mcp_client::check_routing::checkout_key(folder);
+    let memory = Memory::read();
+    let build = memory.build_there(&checkout)?;
+    (!line::builds(command)).then(|| build.to_string())
+}
+
 /// What is said after the output, the most important first: how it ended, and what an agent
-/// could not know otherwise.
-fn closing_lines(result: &CheckResult, command: &str) -> Vec<String> {
+/// could not know otherwise. `build` is a build there that `command` may want the files of.
+fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Vec<String> {
     let mut lines = vec![format!(
         "{} (run {})",
         format::status_line(result),
@@ -107,6 +117,11 @@ fn closing_lines(result: &CheckResult, command: &str) -> Vec<String> {
     } else if result.passed() == Some(false) {
         lines.push(format!(
             "If it needs something only this machine has (a service, a database, a build made here), run it here: {ENV_SWITCH}=off {command}"
+        ));
+    }
+    if let Some(build) = build.filter(|_| result.passed() == Some(false)) {
+        lines.push(format!(
+            "If files of the last build are missing, run both on one line: {build} && {command}"
         ));
     }
     if result.built && result.passed() == Some(true) {
