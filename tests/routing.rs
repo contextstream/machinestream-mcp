@@ -965,7 +965,9 @@ async fn the_list_of_commands_is_read_again_in_the_background() {
         assert!(Instant::now() < deadline, "the list was read again");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(desk.types("fixture echo x").await.line.contains(" check "));
+    // Whatever was remembered of the first one, when the list was back in time for that.
+    let again = desk.types("MACHINESTREAM=on fixture echo x").await;
+    assert!(again.line.contains(" check "), "{}", again.line);
 }
 
 #[tokio::test]
