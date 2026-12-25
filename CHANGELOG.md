@@ -8,6 +8,7 @@
 - A check answered from the cache comes back in about 0.7 seconds instead of 1.2: a check like one of the last minutes goes straight to the service.
 - `machinestream-mcp run` and `check` stop the remote run when they are asked to end, also by a time limit or a terminal that closes, and not only by Ctrl-C.
 - A TypeScript check whose config includes generated files that git ignores (`.next/types`, for example) takes them with it, so its answer is the one your machine gives.
+- `status` and `doctor` say when a newer version is out. They ask GitHub at most once a day, and `MACHINESTREAM_UPDATE_CHECK=off` never asks.
 - Last green sees that `npm test` and `npm test 2>&1 | tail -20` are the same check.
 - A run whose output was shown and whose result does not count says so.
 

@@ -52,6 +52,7 @@ toml_edit = "0.25"
 # Edits a settings file in place: comments, order and layout stay as they are.
 jsonc-parser = { version = "0.34", default-features = false, features = ["cst", "serde_json"] }
 open = "5.0"
+reqwest = { version = "0.12", default-features = false }
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

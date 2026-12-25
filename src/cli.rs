@@ -15,6 +15,7 @@ use crate::engine::{Engine, CHECK_TOOL};
 use crate::format;
 use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
+use crate::newer;
 use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
@@ -102,7 +103,12 @@ pub fn logout() -> i32 {
 pub async fn status(root: &Path, json: bool) -> i32 {
     let settings = Settings::resolve();
     let engine = Engine::connect(&settings, root).await;
-    let mut status = Status::gather(&settings, engine.as_deref(), root, &RunStore::default()).await;
+    let store = RunStore::default();
+    let (mut status, newer) = tokio::join!(
+        Status::gather(&settings, engine.as_deref(), root, &store),
+        newer::newer()
+    );
+    status.newer = newer;
     status.sends_checks = routing::claude::sends_checks();
     if status.ready() {
         routing::ready_again();
@@ -662,6 +668,10 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
                 command_hints::ENV_SWITCH
             ),
         );
+    }
+
+    if let Some(version) = newer::newer().await {
+        println!("       {}", newer::sentence(&version));
     }
 
     if explain_upload {

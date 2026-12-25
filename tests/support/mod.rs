@@ -60,6 +60,8 @@ pub struct FakeState {
     pub unknown: Mutex<Vec<String>>,
     /// Bodies of settings changes.
     pub settings_changes: Mutex<Vec<Value>>,
+    /// How often somebody asked for the newest release.
+    pub asked_for_release: AtomicU64,
     /// Whether the API vouches for sessions, and what a session does with a call.
     pub sessions: Mutex<Sessions>,
     /// Bodies of requests for such a word.
@@ -359,6 +361,12 @@ async fn create_key(headers: HeaderMap) -> Answer {
         Some(_) => ok(json!({"id": "key-1", "secret_key": MINTED_KEY})),
         None => unauthorized(),
     }
+}
+
+/// The page of the newest release leads to that release.
+async fn newest_release(State(state): State<Arc<FakeState>>) -> axum::response::Redirect {
+    state.asked_for_release.fetch_add(1, Ordering::SeqCst);
+    axum::response::Redirect::temporary("/releases/tag/v99.1.0")
 }
 
 async fn device_start() -> Json<Value> {
@@ -698,6 +706,7 @@ impl Fake {
             abandoned: Mutex::default(),
             unknown: Mutex::default(),
             settings_changes: Mutex::default(),
+            asked_for_release: AtomicU64::new(0),
             sessions: Mutex::new(Sessions::Off),
             grants: Mutex::default(),
             sessions_opened: AtomicU64::new(0),
@@ -726,6 +735,7 @@ impl Fake {
             )
             .route("/api/v1/mcp/hosted-tools/{name}/call", post(call_tool))
             .route("/api/v1/mcp/hosted-tools/grant", post(grant))
+            .route("/releases/latest", get(newest_release))
             .route("/api/v1/auth/me", get(me))
             .route("/api/v1/auth/api-keys", post(create_key))
             .route("/api/v1/auth/device/start", post(device_start))
@@ -817,6 +827,7 @@ impl Sandbox {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .env("MACHINESTREAM_API_URL", &fake.api_url)
+            .env("MACHINESTREAM_UPDATE_CHECK", "off")
             .current_dir(&self.project)
             .kill_on_drop(true);
         if let Some(key) = key {

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::config::{self, KeySource, Settings};
 use crate::engine::Engine;
 use crate::format::{age_text, seconds_text};
+use crate::newer;
 use crate::routing;
 use crate::runlog::{RunRecord, RunStore};
 
@@ -99,6 +100,8 @@ pub struct Status {
     /// Whether Claude Code hands the checks it types over by itself. `None` where that says
     /// nothing: without Claude Code, or in another client.
     pub sends_checks: Option<bool>,
+    /// A newer version of this program that is out.
+    pub newer: Option<String>,
 }
 
 impl Status {
@@ -146,6 +149,7 @@ impl Status {
             recent,
             local_fallback: config::local_fallback_enabled(),
             sends_checks: None,
+            newer: None,
         }
     }
 
@@ -316,6 +320,9 @@ impl Status {
                 ));
             }
         }
+        if let Some(version) = &self.newer {
+            lines.push(newer::sentence(version));
+        }
         lines.push(format!("Next: {}", self.next_step()));
         lines.join("\n")
     }
@@ -362,6 +369,7 @@ impl Status {
             },
             "local_fallback": self.local_fallback,
             "claude_code_sends_checks": self.sends_checks,
+            "newer_version": self.newer,
             "recent_runs": self.recent.iter().map(|run| json!({
                 "run_id": run.id,
                 "command": run.command,
@@ -395,6 +403,7 @@ pub fn output_schema() -> Value {
             "checkout": {"type": "object"},
             "local_fallback": {"type": "boolean"},
             "claude_code_sends_checks": {"anyOf": [{"type": "boolean"}, {"type": "null"}], "description": "Whether checks typed in Claude Code's shell are sent to MachineStream by themselves."},
+            "newer_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "A newer version of this server that is out. The user upgrades it."},
             "recent_runs": {"type": "array", "items": {"type": "object"}},
             "next_step": {"type": "string"}
         },
@@ -482,6 +491,7 @@ mod tests {
             recent: Vec::new(),
             local_fallback: false,
             sends_checks: None,
+            newer: None,
         }
     }
 

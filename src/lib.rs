@@ -18,6 +18,7 @@ pub mod format;
 pub mod green;
 pub mod http;
 pub mod install;
+pub mod newer;
 pub mod peer;
 pub mod routing;
 pub mod runlog;

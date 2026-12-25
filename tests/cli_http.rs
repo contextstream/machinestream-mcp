@@ -940,3 +940,32 @@ async fn setup_offers_to_let_claude_code_send_its_checks() {
         early.stdout
     );
 }
+
+#[tokio::test]
+async fn a_newer_version_is_named_and_asked_for_once_a_day() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let page = format!("{}/releases/latest", fake.api_url);
+    let ask = |command: &'static str, switch: &'static str| {
+        let mut ran = sandbox.command(&fake, Some(KEY));
+        ran.arg(command)
+            .env("MACHINESTREAM_UPDATE_CHECK", switch)
+            .env("MACHINESTREAM_RELEASE_PAGE", &page)
+            .stdin(Stdio::null());
+        async move { String::from_utf8(ran.output().await.unwrap().stdout).unwrap() }
+    };
+    let asked = || {
+        fake.state
+            .asked_for_release
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert!(!ask("status", "off").await.contains("newer version"));
+    assert_eq!(asked(), 0);
+    let said = ask("status", "on").await;
+    assert!(
+        said.contains("A newer version is out: 99.1.0 (this is "),
+        "{said}"
+    );
+    assert!(ask("doctor", "on").await.contains("99.1.0"));
+    assert_eq!(asked(), 1, "the answer is kept for a day");
+}

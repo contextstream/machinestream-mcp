@@ -291,6 +291,10 @@ machinestream-mcp doctor --explain-upload
 
 - Files of the last commit that the service does not hold yet. On a first check of a repository that can be most of the files git tracks.
 
+**Asked at most once a day, when you or your agent look at the status**
+
+- Which release of this program is the newest, at GitHub. The question holds this program's name and version, and nothing about you. `MACHINESTREAM_UPDATE_CHECK=off` never asks.
+
 **Sent once, when you sign in**
 
 - The API key created for this machine is named after its host name, so you can tell your keys apart in your account.
@@ -372,6 +376,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
 | `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green` and `restore_last_green`. |
+| `MACHINESTREAM_UPDATE_CHECK` | `off` never asks whether a newer version is out. |
 | `MACHINESTREAM_USAGE_LOG` | A file that gets one JSON line per check, for per-use billing (see [docs/marketplaces.md](docs/marketplaces.md)). |
 | `MACHINESTREAM_LOG` | `debug` writes structured logs to stderr. Nothing but protocol is ever written to stdout. |
 | `MACHINESTREAM_CACHE_DIR` | Where saved runs and the states that passed are kept (default `~/.cache/machinestream`). |
@@ -403,7 +408,7 @@ The key is never printed. Logs and error messages show a short fingerprint of it
 
 **Where do checks run?** On Linux, in an isolated environment of your account's own. A project that needs macOS or Windows to build or test should run those checks locally.
 
-**How do I upgrade or remove it?** Run the install command again to upgrade. To remove it, run `machinestream-mcp routing off`, then delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login. What it kept is in `~/.cache/machinestream`.
+**How do I upgrade or remove it?** Run the install command again to upgrade; `status` says when there is something newer. To remove it, run `machinestream-mcp routing off`, then delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login. What it kept is in `~/.cache/machinestream`.
 
 ## Development
 

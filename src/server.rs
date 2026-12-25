@@ -32,6 +32,7 @@ use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
 use crate::green::{self, Ask, GreenStore, Reader};
+use crate::newer;
 use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
@@ -954,13 +955,22 @@ impl MachineStream {
         if let Err(error) = known_arguments(&args, &[]) {
             return tool_error(format!("status takes no arguments ({error})."));
         }
-        let mut status = Status::gather(
-            &scope.settings,
-            scope.engine.as_deref(),
-            &scope.root,
-            &scope.store,
-        )
-        .await;
+        let newer = async {
+            match scope.http {
+                true => None,
+                false => newer::newer().await,
+            }
+        };
+        let (mut status, newer) = tokio::join!(
+            Status::gather(
+                &scope.settings,
+                scope.engine.as_deref(),
+                &scope.root,
+                &scope.store,
+            ),
+            newer
+        );
+        status.newer = newer;
         if self.is_claude_codes_own() {
             status.sends_checks = routing::claude::sends_checks();
         }
