@@ -19,6 +19,7 @@ pub mod first_check;
 pub mod for_others;
 pub mod format;
 pub mod green;
+pub mod how_it_fails;
 pub mod http;
 pub mod install;
 pub mod newer;

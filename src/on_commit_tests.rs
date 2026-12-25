@@ -262,6 +262,63 @@ fn what_a_command_names_is_found() {
     }
 }
 
+#[test]
+fn the_files_of_commits_are_kept_apart_whatever_the_folder_is_called() {
+    use mcp_client::checkout_snapshot::repo_key;
+    let digest = "0123456789abcdef".repeat(4);
+    for name in [
+        "shop",
+        "a-folder-with-a-name-of-more-than-forty-characters",
+        "Käse & Brot",
+        "…",
+    ] {
+        let key = repo_key(&kept_as(name), &digest);
+        assert!(key.ends_with("commits-01234567"), "{key}");
+        assert_ne!(key, repo_key(name, &digest));
+    }
+}
+
+#[test]
+fn a_new_test_is_found_by_its_name() {
+    let new = [
+        "tests/receipt.rs",
+        "src/receipt.rs",
+        "src/total.test.ts",
+        "pkg/total_test.go",
+        "tests/test_total.py",
+        "spec/total_spec.rb",
+        "tests/common/mod.rs",
+        "test.sh",
+        "notes.md",
+    ];
+    let new = new.map(str::to_string);
+    for (command, names) in [
+        ("cargo test --test receipt", &["tests/receipt.rs"][..]),
+        (
+            "cargo test --test=receipt -- --nocapture",
+            &["tests/receipt.rs"],
+        ),
+        (
+            "npx vitest run Total",
+            &[
+                "src/total.test.ts",
+                "pkg/total_test.go",
+                "tests/test_total.py",
+                "spec/total_spec.rb",
+            ],
+        ),
+        (
+            "python -m unittest tests.test_total.T",
+            &["tests/test_total.py"],
+        ),
+        ("cargo test", &[]),
+        ("npm run test:unit -- all", &[]),
+        ("cargo test --test totals", &[]),
+    ] {
+        assert_eq!(new_tests_named(command, &new), names, "{command}");
+    }
+}
+
 #[tokio::test]
 async fn what_a_commit_lacks_for_a_command_is_named() {
     let project = project();

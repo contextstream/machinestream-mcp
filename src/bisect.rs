@@ -6,11 +6,15 @@
 //! not run again: this machine remembers how a command came out on which files, so a search that
 //! was stopped goes on where it was.
 //!
-//! Three things would make a search name the wrong commit, or none. On a commit from before a
-//! test or a script came, the check fails without having checked anything: that is told from a
-//! failure of its own ([`nothing_there`]). A new test is in no commit: it goes onto each of them
-//! as it is in the checkout ([`on_commit`]). And a check that comes out now one way and now the
-//! other blames whom it happens to: so it runs once more on both sides of the place it found.
+//! What is looked for is the first commit on which the check fails as it does now, and not only
+//! that it fails. On a commit from before a test or a script came there is nothing to check
+//! ([`nothing_there`]), a test does not compile on one from before the code it is about, and a
+//! suite may have been red for another reason once: none of them has this failure
+//! ([`Signs`]). When it had begun to fail earlier, in another way, that commit is named too.
+//!
+//! A new test is in no commit: it goes onto each of them as it is in the checkout
+//! ([`on_commit`]). And a check that comes out now one way and now the other blames whom it
+//! happens to: so it runs once more on both sides of the place that was found.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -25,6 +29,7 @@ use crate::check::{self, CheckResult, CheckSpec, RunOptions};
 use crate::engine::Engine;
 use crate::format::{self, age_text, seconds_text};
 use crate::green::{About, Commit, GreenStore, Reader, Repo, Seen};
+use crate::how_it_fails::{failing_part, Signs};
 use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At};
 use crate::own_programs::checkout_of;
@@ -35,7 +40,9 @@ use crate::status::one_line;
 const KNOWN_HISTORY: usize = 2000;
 /// How far back a commit is looked for that it passes on, before the oldest one is tried.
 const FARTHEST: usize = 1024;
-/// Runs that said nothing of their commit, before the search ends.
+/// Commits looked at beyond one without this failure, for one on which it passes.
+const BEYOND: usize = 2;
+/// Commits on which it could not run, before the search ends.
 const MOST_UNKNOWN: usize = 8;
 /// Lines shown of how it fails on the commit that was found.
 const OUTPUT_LINES: usize = 20;
@@ -61,9 +68,31 @@ pub struct Ask {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Passes,
+    /// It fails, and in the way it does on the commit the search began with.
     Fails,
-    /// The command had nothing to check there, or could not run.
+    /// It fails in another way.
+    FailsOtherwise,
+    /// There was nothing to check yet, or not any more.
+    Nothing,
+    /// It could not run there, so nobody knows.
     Unknown,
+}
+
+impl Verdict {
+    /// Whether the failure that is looked for is not there.
+    fn is_without_it(self) -> bool {
+        matches!(self, Self::Passes | Self::FailsOtherwise | Self::Nothing)
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Passes => "passes",
+            Self::Fails => "fails",
+            Self::FailsOtherwise => "fails_otherwise",
+            Self::Nothing => "nothing_to_check",
+            Self::Unknown => "could_not_run",
+        }
+    }
 }
 
 /// A commit that was looked at.
@@ -71,7 +100,8 @@ pub enum Verdict {
 pub struct Looked {
     pub commit: Commit,
     pub verdict: Verdict,
-    /// Why it says nothing of the commit.
+    /// What is to say of a commit on which it neither passes nor fails as it does now: how it
+    /// fails, what is not there, or why it could not run.
     pub why: Option<String>,
     pub run_id: Option<String>,
     /// `None`: nothing had to run.
@@ -82,38 +112,40 @@ impl Looked {
     /// One line of it, as the search goes on.
     pub fn line(&self) -> String {
         let commit = self.commit.text();
-        let how = match (&self.result, &self.why) {
-            (_, Some(why)) => return format!("unknown {commit}: {why}"),
-            (None, None) => "known".to_string(),
-            (Some(result), None) => match result.seconds {
-                Some(seconds) => seconds_text(seconds),
-                None => "ran".to_string(),
-            },
+        let seconds = self.result.as_ref().map(|result| result.seconds);
+        let took = match seconds {
+            None => "known".to_string(),
+            Some(None) => "ran".to_string(),
+            Some(Some(seconds)) => seconds_text(seconds),
         };
-        let word = match self.verdict {
-            Verdict::Passes => "passes",
-            Verdict::Fails => "fails",
-            Verdict::Unknown => "unknown",
-        };
-        format!("{word:<7} {commit}, {how}")
+        let why = self.why.as_deref().unwrap_or("nobody knows why");
+        match self.verdict {
+            Verdict::Passes => format!("passes  {commit}, {took}"),
+            Verdict::Fails => format!("fails   {commit}, {took}"),
+            Verdict::FailsOtherwise => format!("fails   {commit}, {took}, in another way: {why}"),
+            Verdict::Nothing => format!("nothing {commit}: {why}"),
+            Verdict::Unknown => format!("unknown {commit}: {why}"),
+        }
     }
 }
 
 /// How a search came out.
 #[derive(Debug, Clone)]
 pub enum End {
-    /// `first` is the first commit it fails on, or one of `or` is, which could not be checked.
+    /// `first` is the first commit it fails on as it does now, or one of `or` is, on which it
+    /// could not run.
     Broke {
         first: Commit,
         about: About,
         or: Vec<Commit>,
+        /// It had passed before, and then it failed in another way from this one on.
+        began: Option<Commit>,
     },
     /// It passes where it was said to fail.
     Passes(Commit),
     /// It fails on the commit it was said to pass on.
     FailsThere(Commit),
-    /// It failed on every commit that was looked at, back to `oldest`. On `before` it could not
-    /// be checked.
+    /// It fails since `oldest`. On `before` there was nothing to check, or it could not run.
     NeverPassed {
         oldest: Commit,
         before: Option<Commit>,
@@ -145,6 +177,10 @@ pub struct Report {
     pub output: Option<(String, usize)>,
     /// Files that the command names and that are not in the checkout as they are in the commit.
     pub changed: Vec<String>,
+    /// New tests of the checkout that did not go along.
+    pub new_tests: Vec<String>,
+    /// What was not there on the commit the search began with, when that is why it fails.
+    pub nothing: Option<String>,
     pub took: Duration,
 }
 
@@ -183,6 +219,12 @@ struct Search<'a, J> {
     looked: Vec<Looked>,
     again: Vec<Looked>,
     hears: Hears<'a>,
+}
+
+/// What was found between two ends.
+enum Between {
+    Found { first: Commit, or: Vec<Commit> },
+    TooManyUnknown { bad: Commit, left: usize },
 }
 
 impl<'a, J: Judge + Send> Search<'a, J> {
@@ -226,11 +268,11 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         let mut bad = self.repo.commit(bad).await?;
         match self.look(&bad, None).await? {
             Verdict::Passes => return Ok(End::Passes(bad)),
-            Verdict::Unknown => return Ok(End::Unknown(bad)),
             Verdict::Fails => {}
+            _ => return Ok(End::Unknown(bad)),
         }
         self.judge.begins_with(&self.looked[0]);
-        let good = match good {
+        let without_it = match good {
             Some(name) => {
                 let good = self.repo.commit(name).await?;
                 if good.id == bad.id || !self.repo.leads_to(&good.id, &bad.id).await {
@@ -241,29 +283,77 @@ impl<'a, J: Judge + Send> Search<'a, J> {
                     ));
                 }
                 match self.look(&good, None).await? {
-                    Verdict::Passes => good,
                     Verdict::Fails => return Ok(End::FailsThere(good)),
                     Verdict::Unknown => return Ok(End::Unknown(good)),
+                    _ => good,
                 }
             }
-            None => match self.one_that_passes(&mut bad).await? {
-                Ok(good) => good,
-                Err(before) => {
-                    return Ok(End::NeverPassed {
-                        oldest: bad,
-                        before,
-                        is_shallow: self.repo.is_shallow().await,
-                    })
-                }
+            None => match self.one_without_it(&mut bad).await? {
+                Ok(commit) => commit,
+                Err(before) => return Ok(self.never_passed(bad, before).await),
             },
         };
-        let end = self.between(good, bad).await?;
+        let has_it = |verdict: Verdict| !verdict.is_without_it();
+        let (first, or) = match self.between(without_it, bad, &has_it).await? {
+            Between::Found { first, or } => (first, or),
+            Between::TooManyUnknown { bad, left } => return Ok(End::Narrowed { bad, left }),
+        };
+        let end = self.told_of(first, or).await?;
         self.made_sure(end).await
     }
 
-    /// A commit before `bad` that it passes on. The oldest one it fails on becomes `bad`. When
-    /// there is none, the first one before that on which it cannot be checked.
-    async fn one_that_passes(
+    async fn never_passed(&self, oldest: Commit, before: Option<Commit>) -> End {
+        let is_shallow = self.repo.is_shallow().await;
+        End::NeverPassed {
+            oldest,
+            before,
+            is_shallow,
+        }
+    }
+
+    /// What to say of `first`, by the commit just before it.
+    async fn told_of(&mut self, first: Commit, or: Vec<Commit>) -> Result<End, String> {
+        let before = just_before(&first, &self.looked).cloned();
+        let mut passes = None;
+        for one in &self.looked {
+            let passed = one.verdict == Verdict::Passes;
+            if passed && self.repo.leads_to(&one.commit.id, &first.id).await {
+                passes = Some(one.commit.clone());
+            }
+        }
+        let mut found = (first, None);
+        match (before, passes) {
+            // It fails since it came, which is no proof against that commit.
+            (Some(before), None) if before.verdict == Verdict::Nothing => {
+                return Ok(self.never_passed(found.0, Some(before.commit)).await);
+            }
+            // It had failed already, in another way. Since when?
+            (Some(before), Some(passes)) if before.verdict == Verdict::FailsOtherwise => {
+                let fails = |verdict| matches!(verdict, Verdict::Fails | Verdict::FailsOtherwise);
+                let began = self.between(passes, before.commit, &fails).await?;
+                if let Between::Found { first: began, .. } = began {
+                    match self.seen(&began).map(|one| one.verdict) {
+                        Some(Verdict::Fails) => found = (began, None),
+                        _ => found.1 = Some(began),
+                    }
+                }
+            }
+            _ => {}
+        }
+        let (first, began) = found;
+        let about = self.repo.about(&first).await?;
+        Ok(End::Broke {
+            first,
+            about,
+            or,
+            began,
+        })
+    }
+
+    /// A commit before `bad` that does not have its failure, and that it passes on, if one is
+    /// near. The oldest one on the way that has it becomes `bad`. When there is none, the first
+    /// one on which it could not run.
+    async fn one_without_it(
         &mut self,
         bad: &mut Commit,
     ) -> Result<Result<Commit, Option<Commit>>, String> {
@@ -284,34 +374,37 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         places.extend((line.len() > 1).then_some(line.len() - 1));
         places.dedup();
         let mut fails_at = 0;
+        let mut without_it = None;
         let mut unknown: Option<(usize, Commit)> = None;
-        let mut in_a_row = 0;
+        let mut beyond = 0;
         for at in places {
             let commit = self.repo.commit(&line[at]).await?;
             match self.look(&commit, None).await? {
                 Verdict::Passes => return Ok(Ok(commit)),
                 Verdict::Fails => {
                     (fails_at, *bad) = (at, commit);
-                    (unknown, in_a_row) = (None, 0);
+                    (without_it, unknown, beyond) = (None, None, 0);
+                    continue;
                 }
-                Verdict::Unknown => {
-                    unknown.get_or_insert((at, commit));
-                    in_a_row += 1;
-                    // One may be odd. Two say that there was nothing to check yet.
-                    if in_a_row == 2 {
-                        break;
-                    }
-                }
+                Verdict::Unknown => drop(unknown.get_or_insert((at, commit))),
+                _ => drop(without_it.get_or_insert(commit)),
+            }
+            beyond += 1;
+            if beyond > BEYOND {
+                break;
             }
         }
-        // It may have passed for a while after there was something to check.
+        if let Some(commit) = without_it {
+            return Ok(Ok(commit));
+        }
+        // Where it could not run on all that are older, it may have passed for a while.
         while let Some((unknown_at, _)) = unknown.as_ref().filter(|(at, _)| at - fails_at > 1) {
             let at = (fails_at + unknown_at) / 2;
             let commit = self.repo.commit(&line[at]).await?;
             match self.look(&commit, None).await? {
-                Verdict::Passes => return Ok(Ok(commit)),
                 Verdict::Fails => (fails_at, *bad) = (at, commit),
                 Verdict::Unknown => unknown = Some((at, commit)),
+                _ => return Ok(Ok(commit)),
             }
         }
         Ok(Err(unknown.map(|(_, commit)| commit)))
@@ -322,28 +415,41 @@ impl<'a, J: Judge + Send> Search<'a, J> {
     }
 
     /// Bring the two ends together as far as is known already.
-    async fn narrowed(&mut self, good: &mut Vec<String>, bad: &mut Commit) -> Result<(), String> {
+    async fn narrowed(
+        &mut self,
+        good: &mut Vec<String>,
+        bad: &mut Commit,
+        is_bad: &(dyn Fn(Verdict) -> bool + Send + Sync),
+    ) -> Result<(), String> {
         loop {
             let left = self.repo.trees_in(&bad.id, good, KNOWN_HISTORY).await?;
             let mut left = left.iter().filter(|(id, _)| *id != bad.id);
-            // The newest of these stands for those before it, and the oldest of the others for
-            // those after it.
-            let passes = |(_, tree): &&(String, String)| self.knows(tree) == Some(Verdict::Passes);
-            let fails = |(_, tree): &&(String, String)| self.knows(tree) == Some(Verdict::Fails);
-            let next = left.clone().find(passes).or_else(|| left.rfind(fails));
+            let is = |tree: &str, wanted: bool| {
+                let known = self.knows(tree).filter(|one| *one != Verdict::Unknown);
+                known.is_some_and(|one| is_bad(one) == wanted)
+            };
+            // The newest of the good ones stands for those before it, and the oldest of the bad
+            // ones for those after it.
+            let next = left.clone().find(|(_, tree)| is(tree, false));
+            let next = next.or_else(|| left.rfind(|(_, tree)| is(tree, true)));
             let Some((id, _)) = next else { return Ok(()) };
             let commit = self.repo.commit(id).await?;
-            match self.look(&commit, None).await? {
-                Verdict::Passes => good.push(commit.id),
-                _ => *bad = commit,
+            match is_bad(self.look(&commit, None).await?) {
+                false => good.push(commit.id),
+                true => *bad = commit,
             }
         }
     }
 
-    /// The first commit it fails on, after `good` and up to `bad`.
-    async fn between(&mut self, good: Commit, mut bad: Commit) -> Result<End, String> {
+    /// The first commit after `good` and up to `bad` for which `is_bad` holds.
+    async fn between(
+        &mut self,
+        good: Commit,
+        mut bad: Commit,
+        is_bad: &(dyn Fn(Verdict) -> bool + Send + Sync),
+    ) -> Result<Between, String> {
         let mut good = vec![good.id];
-        self.narrowed(&mut good, &mut bad).await?;
+        self.narrowed(&mut good, &mut bad, is_bad).await?;
         let mut unknown: HashSet<String> = HashSet::new();
         loop {
             let left = self.repo.halves(&bad.id, &good).await?;
@@ -354,25 +460,17 @@ impl<'a, J: Judge + Send> Search<'a, J> {
                 for id in left.iter().filter(|id| unknown.contains(*id)) {
                     or.push(self.repo.commit(id).await?);
                 }
-                let about = self.repo.about(&bad).await?;
-                return Ok(End::Broke {
-                    first: bad,
-                    about,
-                    or,
-                });
+                return Ok(Between::Found { first: bad, or });
             };
-            // One that nothing ran for costs nothing.
-            let ran_for_nothing =
-                |one: &&Looked| one.verdict == Verdict::Unknown && one.result.is_some();
-            if self.looked.iter().filter(ran_for_nothing).count() > MOST_UNKNOWN {
+            if unknown.len() > MOST_UNKNOWN {
                 let left = left.len();
-                return Ok(End::Narrowed { bad, left });
+                return Ok(Between::TooManyUnknown { bad, left });
             }
             let commit = self.repo.commit(&next).await?;
             match self.look(&commit, Some(open)).await? {
-                Verdict::Passes => good.push(next),
-                Verdict::Fails => bad = commit,
                 Verdict::Unknown => drop(unknown.insert(next)),
+                verdict if is_bad(verdict) => bad = commit,
+                _ => good.push(next),
             }
         }
     }
@@ -384,7 +482,9 @@ impl<'a, J: Judge + Send> Search<'a, J> {
             return Ok(end);
         };
         let mut both = vec![first.clone()];
-        both.extend(just_before(first, &self.looked).cloned());
+        let before = just_before(first, &self.looked);
+        let ran = |one: &&Looked| matches!(one.verdict, Verdict::Passes | Verdict::FailsOtherwise);
+        both.extend(before.filter(ran).map(|one| one.commit.clone()));
         // What was known before this search ran more than once already.
         let ran = |commit: &Commit| self.seen(commit).is_some_and(|one| one.result.is_some());
         if !both.iter().any(ran) {
@@ -393,7 +493,8 @@ impl<'a, J: Judge + Send> Search<'a, J> {
         self.again = self.judge.again(&both).await?;
         let is_other = |one: &&Looked| {
             let before = self.seen(&one.commit).map(|before| before.verdict);
-            one.verdict != Verdict::Unknown && before != Some(one.verdict)
+            let passes = |verdict| verdict == Verdict::Passes;
+            one.verdict != Verdict::Unknown && before.map(passes) != Some(passes(one.verdict))
         };
         match self.again.iter().find(is_other) {
             Some(other) => Ok(End::Unsteady(other.commit.clone())),
@@ -402,11 +503,12 @@ impl<'a, J: Judge + Send> Search<'a, J> {
     }
 }
 
-/// The parent of `first` that it passes on.
-fn just_before<'a>(first: &Commit, looked: &'a [Looked]) -> Option<&'a Commit> {
-    let good = looked.iter().filter(|one| one.verdict == Verdict::Passes);
-    let mut good = good.map(|one| &one.commit);
-    good.find(|commit| first.parents.contains(&commit.id))
+/// The parent of `first` that was looked at: one that it passes on, or else one of the others.
+fn just_before<'a>(first: &Commit, looked: &'a [Looked]) -> Option<&'a Looked> {
+    let is_parent = |one: &&Looked| first.parents.contains(&one.commit.id);
+    let mut parents = looked.iter().filter(is_parent);
+    let passes = parents.clone().find(|one| one.verdict == Verdict::Passes);
+    passes.or_else(|| parents.find(|one| one.verdict != Verdict::Unknown))
 }
 
 /// The service, asked commit by commit.
@@ -424,10 +526,16 @@ struct There<'a> {
     known: HashMap<String, Seen>,
     /// The service has run it, so it is one that can be run.
     has_run: bool,
-    /// Whether the failure that is looked for is that there is nothing to check. `None`: it is
-    /// not known yet how it fails.
-    is_about_nothing: Option<bool>,
+    /// How it fails on the commit that the search began with. `None`: that is not known yet.
+    looked_for: Option<Failure>,
     stop: Stop,
+}
+
+/// How a check fails.
+struct Failure {
+    /// There was nothing to check, or no program for it, as this says.
+    nothing: Option<String>,
+    signs: Signs,
 }
 
 impl There<'_> {
@@ -455,8 +563,8 @@ impl There<'_> {
         run.await.remove(0)
     }
 
-    /// What a run that ended with `exit` says of its commit, and why when it says nothing.
-    /// `None`: its output is gone, so nobody can tell.
+    /// What a run that ended with `exit` says of its commit, and why when it neither passes nor
+    /// fails as it does now. `None`: its output is gone, so nobody can tell.
     fn reads(&self, exit: i32, run_id: &str) -> Option<(Verdict, Option<String>)> {
         match exit {
             0 => return Some((Verdict::Passes, None)),
@@ -464,22 +572,31 @@ impl There<'_> {
             125 => return Some((Verdict::Unknown, Some("exit 125".to_string()))),
             _ => {}
         }
-        if self.is_about_nothing != Some(false) {
+        let Some(looked_for) = &self.looked_for else {
             return Some((Verdict::Fails, None));
-        }
-        Some(match self.found_nothing(exit, run_id)? {
-            Some(why) => (Verdict::Unknown, Some(why)),
-            None => (Verdict::Fails, None),
+        };
+        let here = self.failure(exit, run_id)?;
+        Some(match (here.nothing, &looked_for.nothing) {
+            (Some(_), Some(_)) => (Verdict::Fails, None),
+            (Some(why), None) if matches!(exit, 126 | 127) => (Verdict::Unknown, Some(why)),
+            (Some(why), None) => (Verdict::Nothing, Some(why)),
+            (None, Some(_)) => (Verdict::FailsOtherwise, here.signs.first),
+            (None, None) if here.signs.is_another(&looked_for.signs) => {
+                (Verdict::FailsOtherwise, here.signs.first)
+            }
+            (None, None) => (Verdict::Fails, None),
         })
     }
 
-    /// Why a run that failed had nothing to check. `None`: its output is gone.
-    fn found_nothing(&self, exit: i32, run_id: &str) -> Option<Option<String>> {
-        if matches!(exit, 126 | 127) {
-            return Some(Some(format!("exit {exit}, so a program was not there")));
-        }
+    /// `None`: the run's output is gone.
+    fn failure(&self, exit: i32, run_id: &str) -> Option<Failure> {
         let output = self.store.read_log(run_id)?;
-        Some(nothing_there(&output))
+        let nothing = match exit {
+            126 | 127 => Some(format!("exit {exit}, so a program was not there")),
+            _ => nothing_there(&output),
+        };
+        let signs = Signs::of(&output);
+        Some(Failure { nothing, signs })
     }
 
     fn looked(&self, commit: &Commit, result: CheckResult) -> Looked {
@@ -528,7 +645,7 @@ impl Judge for There<'_> {
         if let Some(path) = lacks.await {
             return Ok(Looked {
                 commit: commit.clone(),
-                verdict: Verdict::Unknown,
+                verdict: Verdict::Nothing,
                 why: Some(format!("it has no {}", one_line(&path, 200))),
                 run_id: None,
                 result: None,
@@ -562,8 +679,8 @@ impl Judge for There<'_> {
             None => self.known.get(&looked.commit.tree).map(|seen| seen.exit),
         };
         let run = exit.zip(looked.run_id.as_deref());
-        let found_nothing = run.and_then(|(exit, run_id)| self.found_nothing(exit, run_id));
-        self.is_about_nothing = Some(found_nothing.flatten().is_some());
+        // Without its output any failure is this one.
+        self.looked_for = run.and_then(|(exit, run_id)| self.failure(exit, run_id));
     }
 
     async fn again(&mut self, commits: &[Commit]) -> Result<Vec<Looked>, String> {
@@ -602,8 +719,12 @@ pub async fn find(
     let named = on_commit::of_the_checkout(&repo, named).await;
     let there = repo.there(&tree, &named).await?;
     with.extend(named.iter().filter(|path| !there.contains(*path)).cloned());
+    let mut new_tests = repo.new_files().await;
+    new_tests.retain(|path| path.contains("test") || path.contains("spec"));
+    with.extend(on_commit::new_tests_named(&ask.command, &new_tests));
     with.sort();
     with.dedup();
+    new_tests.retain(|path| !with.iter().any(|one| on_commit::is_below(path, one)));
     let known = green.as_ref().filter(|_| with.is_empty());
     let known = known.map(|green| green.outcomes(&cwd, &ask.command));
     let judge = There {
@@ -621,7 +742,7 @@ pub async fn find(
         timeout_seconds: ask.timeout_seconds,
         known: known.unwrap_or_default(),
         has_run: false,
-        is_about_nothing: None,
+        looked_for: None,
         stop,
     };
     let mut search = Search::new(&repo, judge, hears);
@@ -635,13 +756,15 @@ pub async fn find(
         end,
         output: None,
         changed: Vec::new(),
+        new_tests,
+        nothing: search.judge.looked_for.and_then(|failure| failure.nothing),
         took: started.elapsed(),
     };
     if let End::Broke { first: commit, .. } | End::Unknown(commit) = &report.end {
         // Also when it ran before this search.
         let run = report.of(commit).and_then(|one| one.run_id.as_deref());
         report.output = run.and_then(|run| store.read_log(run)).map(|text| {
-            let part = format::failing_part(&text, OUTPUT_LINES);
+            let part = failing_part(&text, OUTPUT_LINES);
             (part.text, text.lines().count())
         });
     }
@@ -677,12 +800,10 @@ impl Report {
         let End::Broke { first, .. } = &self.end else {
             return None;
         };
-        let good = self
-            .looked
-            .iter()
-            .filter(|one| one.verdict == Verdict::Passes);
-        let last = good.map(|one| &one.commit).next_back();
-        just_before(first, &self.looked).or(last)
+        let passes = |one: &&Looked| one.verdict == Verdict::Passes;
+        let last = self.looked.iter().rfind(passes);
+        let before = just_before(first, &self.looked).filter(passes);
+        before.or(last).map(|one| &one.commit)
     }
 
     /// Whether the commit that was found came out the same a second time, and the one before it
@@ -710,6 +831,11 @@ impl Report {
         }
     }
 
+    /// Whether there was nothing to check, as far as anybody can tell: it says so, or it passes.
+    fn is_about_nothing(&self) -> bool {
+        self.nothing.is_some() || matches!(self.end, End::Passes(_))
+    }
+
     fn next_step(&self, reader: Reader) -> String {
         match &self.end {
             End::Broke { first, .. } => match reader {
@@ -724,6 +850,15 @@ impl Report {
                 match reader {
                     Reader::Agent => format!("{changed} is not in the checkout as it is in the commit. To look with it as it is now, on each commit, name it in `with`."),
                     Reader::Person => format!("{changed} is not in your checkout as it is in the commit. To look with it as it is now, on each commit, add --with and its name."),
+                }
+            }
+            End::Passes(_) | End::NeverPassed { .. }
+                if !self.new_tests.is_empty() && self.is_about_nothing() =>
+            {
+                let new = on_commit::listed(&self.new_tests);
+                match reader {
+                    Reader::Agent => format!("No commit has the new files of the checkout: {new}. To look with one of them on each commit, name it in `with`."),
+                    Reader::Person => format!("No commit has the new files of your checkout: {new}. To look with one of them on each commit, add --with and its name."),
                 }
             }
             End::Passes(_) => match reader {
@@ -754,9 +889,17 @@ impl Report {
         let what = self.what();
         let mut lines = Vec::new();
         match &self.end {
-            End::Broke { first, about, or } => {
+            End::Broke {
+                first,
+                about,
+                or,
+                began,
+            } => {
+                let before = just_before(first, &self.looked);
+                let before = before.filter(|one| one.verdict != Verdict::Passes);
+                let so = if before.is_some() { " like this" } else { "" };
                 lines.push(format!(
-                    "{} is the first commit on which {what} fails.",
+                    "{} is the first commit on which {what} fails{so}.",
                     first.text()
                 ));
                 let author = one_line(&about.author, 80);
@@ -768,13 +911,27 @@ impl Report {
                 if more > 0 {
                     lines.push(format!("  and {more} more files"));
                 }
-                if let Some(good) = self.last_good() {
-                    let sure = match self.again.len() {
-                        0 => "",
-                        1 => " Run again on the first, it failed again.",
-                        _ => " Run again on both, it came out the same.",
-                    };
-                    lines.push(format!("It passes on {}.{sure}", good.text()));
+                let sure = match self.again.len() {
+                    0 => "",
+                    1 => " Run again on the first, it failed again.",
+                    _ => " Run again on both, it came out the same.",
+                };
+                match before {
+                    None => lines.extend(
+                        self.last_good()
+                            .map(|good| format!("It passes on {}.{sure}", good.text())),
+                    ),
+                    Some(before) => {
+                        let (commit, why) = (before.commit.text(), self.why(&before.commit));
+                        lines.push(match before.verdict {
+                            Verdict::Nothing => format!("On the one before it, {commit}, there was nothing to check: {why}.{sure}"),
+                            _ => format!("On the one before it, {commit}, it fails in another way: {why}.{sure}"),
+                        });
+                    }
+                }
+                if let Some(began) = began {
+                    let (commit, why) = (began.text(), self.why(began));
+                    lines.push(format!("It had passed until {commit}, and failed in another way from there on: {why}."));
                 }
                 if !or.is_empty() {
                     let each: Vec<String> =
@@ -784,7 +941,7 @@ impl Report {
                         more => format!("; and {more} more"),
                     };
                     lines.push(format!(
-                        "It could not be checked on these, so what broke it may be in one of them: {}{more}.",
+                        "It could not run on these, so what broke it may be in one of them: {}{more}.",
                         each.join("; ")
                     ));
                 }
@@ -799,13 +956,25 @@ impl Report {
                 commit.text()
             )),
             End::NeverPassed { oldest, before, .. } => {
-                lines.push(format!(
-                    "{what} fails on every commit that was looked at, back to {}.",
-                    oldest.text()
-                ));
+                lines.push(match &self.nothing {
+                    Some(why) => format!(
+                        "There was nothing to check for {what} on any commit that was looked at, back to {}: {}.",
+                        oldest.text(),
+                        why.trim_end_matches('.')
+                    ),
+                    None => format!(
+                        "{what} fails on every commit that was looked at, back to {}.",
+                        oldest.text()
+                    ),
+                });
                 if let Some(before) = before {
+                    let nothing = self.of(before).map(|one| one.verdict) == Some(Verdict::Nothing);
+                    let so = match nothing {
+                        true => "there was nothing to check yet",
+                        false => "it could not run",
+                    };
                     lines.push(format!(
-                        "Before that it cannot be checked. On {}: {}.",
+                        "Before that, on {}, {so}: {}.",
                         before.text(),
                         self.why(before)
                     ));
@@ -899,9 +1068,14 @@ impl Report {
     /// The structured form.
     pub fn structured(&self) -> Value {
         let named = |commit: &Commit| json!({"commit": commit.id, "subject": commit.subject});
-        let (first, about, or) = match &self.end {
-            End::Broke { first, about, or } => (Some(first), Some(about), or.as_slice()),
-            _ => (None, None, &[][..]),
+        let (first, about, or, began) = match &self.end {
+            End::Broke {
+                first,
+                about,
+                or,
+                began,
+            } => (Some(first), Some(about), or.as_slice(), began.as_ref()),
+            _ => (None, None, &[][..], None),
         };
         let first = first.zip(about).map(|(commit, about)| {
             let looked = self.of(commit);
@@ -927,17 +1101,14 @@ impl Report {
             "outcome": outcome,
             "first_failing": first,
             "last_passing": self.last_good().map(named),
+            "failed_otherwise_since": began.map(named),
             "could_also_be": or.iter().map(named).collect::<Vec<_>>(),
             "made_sure": self.is_sure(),
             "looked_at": self.looked.iter().map(|one| json!({
                 "commit": one.commit.id,
                 "subject": one.commit.subject,
-                "passed": match one.verdict {
-                    Verdict::Passes => Some(true),
-                    Verdict::Fails => Some(false),
-                    Verdict::Unknown => None,
-                },
-                "why_not": one.why,
+                "outcome": one.verdict.word(),
+                "why": one.why,
                 "known_before": one.result.is_none() && one.run_id.is_some(),
                 "run_id": one.run_id,
                 "seconds": one.result.as_ref().and_then(|result| result.seconds),
@@ -971,12 +1142,13 @@ pub fn schema() -> Value {
                 "run_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Pass to run_output to read how it fails there."},
                 "failures": {"anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}]}}}), "The commit that broke it."),
             "last_passing": or_null(commit.clone(), "The commit before it, or the nearest one that was looked at."),
-            "could_also_be": {"type": "array", "items": commit, "description": "Commits that could not be checked and may hold what broke it."},
+            "failed_otherwise_since": or_null(commit.clone(), "When it had begun to fail earlier, in another way: the first commit of that."),
+            "could_also_be": {"type": "array", "items": commit, "description": "Commits on which it could not run and that may hold what broke it."},
             "made_sure": {"type": "boolean", "description": "It ran once more on the commit that was found and on the one before it, and came out the same."},
             "looked_at": {"type": "array", "items": {"type": "object", "properties": {
                 "commit": {"type": "string"}, "subject": {"type": "string"},
-                "passed": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
-                "why_not": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Why the commit cannot be checked."},
+                "outcome": {"type": "string", "enum": ["passes", "fails", "fails_otherwise", "nothing_to_check", "could_not_run"], "description": "fails: as it does on the bad commit. fails_otherwise: in another way. nothing_to_check: a test, a script or a folder was not there."},
+                "why": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "For the last three: how it fails, what was not there, or why it could not run."},
                 "known_before": {"type": "boolean", "description": "Nothing had to run."},
                 "run_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "seconds": {"anyOf": [{"type": "number"}, {"type": "null"}]}}}},

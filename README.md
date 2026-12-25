@@ -341,10 +341,11 @@ It passes on dbbb8181cd (Offer gift wrap). Run again on both, it came out the sa
 ```
 
 - **Your checkout is not touched.** `git bisect` needs it for itself, and a clean one. This does not, so you and your agent go on working there.
-- **A new test finds an old bug.** Write one that shows it, and name its file in the command. No commit has that file yet, so it goes onto each of them as it is in your checkout. `with` takes other files along.
-- **What was not there yet misleads nobody.** On a commit from before a test, a script or a package came, the check cannot say anything. Such a commit is passed over, and the answer says which one it was.
+- **A new test finds an old bug.** Write one that shows it, and look with that. No commit has its file yet, so it goes onto each of them as it is in your checkout. `with` takes other files along.
+- **It looks for this failure, not for any.** On an old commit the test may not exist yet, or the code it is about, or the suite was red for another reason. None of that counts, and the answer says so. When the check had begun to fail earlier in another way, it names that commit too.
 - **It makes sure.** The check runs once more on the commit it found and on the one before it. One that passes and fails on the same files blames nobody, and the answer says that instead.
 - **It remembers.** What is known of a commit's files is not run again. A search that was stopped goes on where it was.
+- **Your own checks do not wait for it.** The files of commits are kept apart from your checkout's on MachineStream too, with packages and builds of their own.
 
 It ends with 0 when it found the commit, with 1 when no commit broke the check, and with 2 when it could not look. The narrower the command, the sooner it knows: one test file rather than the whole suite. Each run is billed as any check is.
 

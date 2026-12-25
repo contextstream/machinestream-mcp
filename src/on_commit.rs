@@ -100,6 +100,16 @@ pub fn listed(paths: &[String]) -> String {
     }
 }
 
+/// The name under which the service keeps the files of commits, for a repository in the folder
+/// `name`. It keeps those of one state for each name, with their packages and builds. So the
+/// checkout's stay as they are, and its next check does not wait for them.
+pub fn kept_as(name: &str) -> String {
+    /// The service cuts a name after 40 characters.
+    const LONGEST: usize = 32;
+    let start: String = name.chars().take(LONGEST).collect();
+    format!("{start}-commits")
+}
+
 /// Make of `snapshot`, which is of the checkout, one of the files that `at` says.
 pub async fn place(snapshot: &mut CheckoutSnapshot, at: &At) -> Result<(), String> {
     let repo = Repo::open(&snapshot.root).await?;
@@ -178,7 +188,7 @@ async fn taken_along(
 }
 
 /// Whether `file` is `path`, or in it.
-fn is_below(file: &str, path: &str) -> bool {
+pub fn is_below(file: &str, path: &str) -> bool {
     let rest = file.strip_prefix(path);
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
@@ -318,6 +328,52 @@ pub fn named_in(command: &str, cwd: &str) -> Vec<String> {
     named.sort();
     named.dedup();
     named
+}
+
+/// Those of the checkout's `new` files that are tests and that `command` names, though not by
+/// their path: `cargo test --test total`, `npx vitest run total`, `python -m unittest
+/// tests.test_total`. No commit has them, so a search would look for a test that is nowhere.
+pub fn new_tests_named(command: &str, new: &[String]) -> Vec<String> {
+    /// Words that name no test in particular.
+    const ANY: &[&str] = &[
+        "all",
+        "check",
+        "e2e",
+        "index",
+        "integration",
+        "lib",
+        "main",
+        "mod",
+        "run",
+        "spec",
+        "src",
+        "test",
+        "tests",
+        "unit",
+    ];
+    let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut words: HashSet<String> = HashSet::new();
+    for command in line::commands(command) {
+        for word in command.iter().skip(1).map(|word| unquoted(word)) {
+            let parts = word.split(|c| !is_part(c)).map(str::to_lowercase);
+            words.extend(parts.filter(|part| part.len() > 2 && !ANY.contains(&part.as_str())));
+        }
+    }
+    let is_named = |file: &&String| {
+        let file = file.to_lowercase();
+        let name = file.rsplit('/').next().unwrap_or(&file);
+        let stem = name.split('.').next().unwrap_or(name);
+        let bare = ["test_", "test-"]
+            .iter()
+            .find_map(|start| stem.strip_prefix(start));
+        let bare = bare.or_else(|| {
+            let ends = ["_test", "-test", "_spec", "-spec"];
+            ends.iter().find_map(|end| stem.strip_suffix(end))
+        });
+        let is_a_test = file.contains("test") || file.contains("spec");
+        is_a_test && (words.contains(stem) || bare.is_some_and(|name| words.contains(name)))
+    };
+    new.iter().filter(is_named).cloned().collect()
 }
 
 fn unquoted(word: &str) -> &str {

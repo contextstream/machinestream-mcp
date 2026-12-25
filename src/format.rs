@@ -1,7 +1,6 @@
 //! What a result looks like: one status line first, then failures, then a bounded tail of
 //! the output, then the next step. Also the structured form of the same result.
 
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
@@ -86,45 +85,6 @@ pub fn tail(text: &str, max_lines: usize) -> Tail {
         shown: kept.len(),
         truncated: kept.len() < total,
         text: kept.join("\n"),
-    }
-}
-
-/// What of a failed check's output tells the failure: from the first line that looks like one on,
-/// without the stack below it. The end of the output, when no line does.
-pub fn failing_part(text: &str, max_lines: usize) -> Tail {
-    static SAYS_IT: LazyLock<Regex> = LazyLock::new(|| {
-        let signs = [
-            r"\bpanicked at\b",
-            r"^error(?:\[|:)",
-            r"\berror TS\d+:",
-            r"^\s*(?:FAIL|FAILED)\b",
-            r"^\s*--- FAIL: ",
-            r"^E\s{2,}\S",
-            r"\b[A-Z][A-Za-z]*(?:Error|Exception)\b",
-            r"^\s*[✖✗×●]\s",
-            r"^\s+\d+:\d+\s+error\s",
-            r":\d+(?::\d+)?:?\s+(?:fatal )?error\b",
-        ];
-        Regex::new(&signs.join("|")).expect("a valid pattern")
-    });
-    static FRAME: LazyLock<Regex> = LazyLock::new(|| {
-        let frame = r"^stack backtrace:$|^\s+\d+: \S|^\s+at \S|^note: Some details are omitted";
-        Regex::new(frame).expect("a valid pattern")
-    });
-    let plain = strip_ansi(text);
-    let lines = plain
-        .trim_end()
-        .lines()
-        .skip_while(|line| !SAYS_IT.is_match(line));
-    let told = lines.filter(|line| !FRAME.is_match(line)).take(max_lines);
-    let told: Vec<String> = told.map(cut_line).collect();
-    if told.is_empty() {
-        return tail(text, max_lines);
-    }
-    Tail {
-        shown: told.len(),
-        truncated: told.len() < plain.trim_end().lines().count(),
-        text: told.join("\n").trim_end().to_string(),
     }
 }
 
@@ -705,35 +665,6 @@ mod tests {
         );
         assert_eq!(strip_ansi("\x1b]0;title\x07plain"), "plain");
         assert_eq!(strip_ansi("no codes"), "no codes");
-    }
-
-    #[test]
-    fn the_part_that_tells_the_failure_is_found() {
-        for (output, part) in [
-            (
-                "   Compiling prices v0.1.0 (/srv/prices)\nrunning 1 test\ntest adds ... FAILED\n\nfailures:\n\n---- adds stdout ----\n\nthread 'adds' (7) panicked at tests/total.rs:3:13:\nassertion `left == right` failed\n  left: 5\n right: 6\nstack backtrace:\n   0: __rustc::rust_begin_unwind\n             at /rustc/59807616/library/std/src/panicking.rs:689:5\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n\n\nfailures:\n    adds\n",
-                "thread 'adds' (7) panicked at tests/total.rs:3:13:\nassertion `left == right` failed\n  left: 5\n right: 6",
-            ),
-            (
-                " RUN  v5.1.2 /srv/web\n\n \u{1b}[31m❯\u{1b}[39m src/tax.test.ts (1 test | 1 failed) 4ms\n\n FAIL  src/tax.test.ts > total\nAssertionError: expected 5 to be 6\n",
-                " FAIL  src/tax.test.ts > total\nAssertionError: expected 5 to be 6",
-            ),
-            (
-                "src/tax.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
-                "src/tax.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.",
-            ),
-            (
-                "collected 1 item\n\ntests/test_tax.py F\n\n    def test_total():\n>       assert total() == 6\nE       assert 5 == 6\n",
-                "E       assert 5 == 6",
-            ),
-            (
-                "--- FAIL: TestTotal (0.00s)\n    tax_test.go:7: got 5\nFAIL\n",
-                "--- FAIL: TestTotal (0.00s)\n    tax_test.go:7: got 5\nFAIL",
-            ),
-            ("one\ntwo\nthree\nfour\nfive\n", "two\nthree\nfour\nfive"),
-        ] {
-            assert_eq!(failing_part(output, 4).text, part);
-        }
     }
 
     #[test]

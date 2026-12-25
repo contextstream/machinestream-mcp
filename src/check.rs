@@ -693,7 +693,7 @@ async fn remote_attempt(
     };
     // One snapshot for the whole call. It is begun first: who the repository is comes at
     // once, and the rest is taken while the API is asked.
-    let pending = match begin_snapshot(&engine.session, &tool).await {
+    let mut pending = match begin_snapshot(&engine.session, &tool).await {
         Ok(Some(pending)) => pending,
         Ok(None) => {
             return all(
@@ -713,6 +713,11 @@ async fn remote_attempt(
         .and_then(Value::as_str)
     {
         *repo_name = name.to_string();
+    }
+    if options.at.is_some() {
+        if let Some(name) = pending.identity.pointer_mut("/repo/name") {
+            *name = json!(on_commit::kept_as(repo_name));
+        }
     }
     // Where the checkout stands is read while the snapshot is taken, not when the runs end:
     // somebody may commit meanwhile.

@@ -345,6 +345,19 @@ impl Repo {
         said.is_ok_and(|lines| lines.first().is_some_and(|line| line == "true"))
     }
 
+    /// The files of the checkout that git does not know yet and does not ignore.
+    pub async fn new_files(&self) -> Vec<String> {
+        let args = [
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--full-name",
+        ];
+        let out = run(&self.root, &[], None, &args).await;
+        nul_separated(&out.unwrap_or_default()).collect()
+    }
+
     /// Those of `paths` at which `tree` has something, a file or a folder.
     pub async fn there(&self, tree: &str, paths: &[String]) -> Result<HashSet<String>, String> {
         // A name that git cannot read from a line is none that is found.

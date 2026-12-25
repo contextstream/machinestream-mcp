@@ -43,6 +43,7 @@ src/
   on_commit.rs   what a check of a commit runs on, and what of the checkout goes along
   bisect.rs      the search for the commit that broke a check
   nothing_there.rs how tools say that what they were asked for is not there
+  how_it_fails.rs what a check's output says of its failure, and whether two are the same
   for_others.rs  a command as others may read it: without what belongs to a person or a machine
   routing.rs     checks typed in a shell that go to the service by themselves: where each one runs, and why
     line.rs        reading a shell line for its checks, and replacing them in it
@@ -99,9 +100,15 @@ Cancelling the MCP request drops the run's future, which closes its stream.
 
 The service asks for what it lacks of a tree, and a repository has the trees of all its commits. So a check can run on any of them: the snapshot of step 4 says the commit's tree in place of the checkout's, with nothing on top (`on_commit.rs`). Files that somebody names go on top of it, as the snapshot found them, and so do the generated files of a type check. Those are of the checkout, though: Next.js, for example, writes one that imports every page, and a page that the commit does not have would fail the check there. So one that imports a file of the checkout which the commit lacks stays out.
 
+The service keeps the files of one state for each name of a repository, with their packages and builds, so a run on another commit would make the checkout's next check wait. A check of a commit therefore says another name (`shop-commits`).
+
 Such a command never runs on this machine, which holds other files, and its result is kept apart (`Index::on_commits`). It says nothing of what fails in the checkout now, so `last_green` does not go by it. `proof` does, since that is about the commit.
 
-`bisect` asks for one commit after another. When nobody names a good one, it goes back along the first parents, twice as far each time. Between the two ends it asks `git rev-list --bisect-all`, so merges are treated as git's own `bisect` treats them. What it knows of a tree it does not run again. Two things could make it name the wrong commit. A check that fails on an old commit because its test, script or package came later is not a failure of its own: the folder and the files a command names are looked up in the commit first, and the output is read for the words that tools have for it (`nothing_there.rs`), unless the check fails with those words on the commit the search began with. And a check that comes out in two ways: it runs once more on both sides of the place, and the answer names no commit when it comes out differently.
+`bisect` asks for one commit after another. When nobody names a good one, it goes back along the first parents, twice as far each time. Between the two ends it asks `git rev-list --bisect-all`, so merges are treated as git's own `bisect` treats them. What it knows of a tree it does not run again.
+
+It does not go by the exit status alone. What it looks for is the first commit on which the check fails *as it does on the one it began with*. A new test does not compile on a commit from before the code it is about, so a search by exit status would jump over the stretch where it passed. The folder and the files that a command names are looked up in a commit first, and the output is read for the words that tools have for a test, a script or a package that does not exist (`nothing_there.rs`). For the rest, the lines that name a failure are compared without their numbers (`how_it_fails.rs`): two outputs that share none of them tell of two failures. When one of them says nothing that can be compared, it counts as the same one, and the search is what `git bisect run` makes of it. When the commit just before the one that was found fails in another way, it is also looked up since when.
+
+A check that comes out in two ways on the same files would blame whom it happens to. So it runs once more on both sides of the place, and the answer names no commit when it comes out differently.
 
 ## How a typed check goes there by itself
 

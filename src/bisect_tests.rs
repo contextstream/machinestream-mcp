@@ -1,7 +1,6 @@
 //! The search, on real repositories in temporary folders and with a judge that knows the answer.
 
 use std::process::Command;
-use std::sync::Mutex;
 
 use super::*;
 
@@ -70,6 +69,8 @@ struct Rule<F> {
     says: F,
     known: HashMap<String, Known>,
     asked: usize,
+    /// Of which commits, without those it was asked for once more.
+    ids: Vec<String>,
     /// What it says when it is asked once more; of the first commit first.
     again: Option<Vec<Verdict>>,
 }
@@ -83,7 +84,8 @@ impl<F: Fn(&str) -> Verdict + Send> Rule<F> {
         Looked {
             commit: commit.clone(),
             verdict,
-            why: (verdict == Verdict::Unknown).then(|| "it has none".to_string()),
+            why: (!matches!(verdict, Verdict::Passes | Verdict::Fails))
+                .then(|| "it has none".into()),
             run_id: Some(format!("run-{}", self.asked)),
             result: Some(Box::new(check::not_signed_in(&spec))),
         }
@@ -97,6 +99,7 @@ impl<F: Fn(&str) -> Verdict + Send> Judge for &mut Rule<F> {
 
     async fn judge(&mut self, commit: &Commit) -> Result<Looked, String> {
         self.asked += 1;
+        self.ids.push(commit.id.clone());
         Ok(self.looked(commit, (self.says)(&commit.id)))
     }
 
@@ -121,6 +124,7 @@ fn rule<F: Fn(&str) -> Verdict>(says: F) -> Rule<F> {
         says,
         known: HashMap::new(),
         asked: 0,
+        ids: Vec::new(),
         again: None,
     }
 }
@@ -302,41 +306,98 @@ async fn a_commit_that_cannot_be_checked_is_passed_over() {
     assert!(matches!(end, End::Narrowed { .. }), "{end:?}");
 }
 
+/// Before there was something to check, before the code it is about, or where it cannot run.
 #[tokio::test]
 async fn a_check_that_came_later_is_looked_for_where_it_is() {
     let (history, commits) = History::line(60);
     let repo = history.repo().await;
-    // There is something to check from `came` on, and from `broke` on it fails.
-    let since = |came: usize, broke: usize| {
+    // It comes out like `before` until `came`, then it passes, and from `broke` on it fails.
+    let since = |before: Verdict, came: usize, broke: usize| {
         let commits = &commits;
         move |id: &str| match commits.iter().position(|one| one == id).unwrap() < came {
-            true => Verdict::Unknown,
+            true => before,
             false => broken_at(commits, broke)(id),
         }
     };
-    for (came, broke) in [
-        (20, 21),
-        (20, 35),
-        (31, 32),
-        (45, 57),
-        (57, 58),
-        (58, 59),
-        (1, 2),
-    ] {
-        let mut judge = rule(since(came, broke));
-        let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
-        assert_eq!(found(&end), commits[broke], "{came} {broke}");
-        assert!(judge.asked <= 16, "{came} {broke}: {} times", judge.asked);
+    let (nothing, otherwise) = (Verdict::Nothing, Verdict::FailsOtherwise);
+    for before in [nothing, otherwise, Verdict::Unknown] {
+        for (came, broke) in [
+            (20, 21),
+            (20, 35),
+            (31, 32),
+            (45, 57),
+            (57, 58),
+            (58, 59),
+            (1, 2),
+        ] {
+            let mut judge = rule(since(before, came, broke));
+            let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+            assert_eq!(found(&end), commits[broke], "{before:?} {came} {broke}");
+            assert!(judge.asked <= 16, "{came} {broke}: {}", judge.asked);
+        }
     }
-    // When it never passed, the commit it came with is named, and the one before that.
+    // When it never passed, the commit it came with is named, and the one before that. That says
+    // nothing against the commit, unless the check was there and failed in another way.
     for came in [1, 7, 31, 58, 59] {
-        let mut judge = rule(since(came, came));
-        let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
-        let End::NeverPassed { oldest, before, .. } = end else {
-            panic!("{end:?}")
+        for before in [nothing, Verdict::Unknown] {
+            let mut judge = rule(since(before, came, came));
+            let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+            let End::NeverPassed { oldest, before, .. } = end else {
+                panic!("{end:?}")
+            };
+            assert_eq!(oldest.id, commits[came], "{came}");
+            assert_eq!(before.unwrap().id, commits[came - 1], "{came}");
+        }
+        let mut judge = rule(since(otherwise, came, came));
+        let (end, looked) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+        assert_eq!(found(&end), commits[came], "{came}");
+        let End::Broke { first, began, .. } = &end else {
+            unreachable!()
         };
-        assert_eq!(oldest.id, commits[came], "{came}");
-        assert_eq!(before.unwrap().id, commits[came - 1], "{came}");
+        assert_eq!(*began, None);
+        let before = just_before(first, &looked).unwrap();
+        assert_eq!(
+            (&before.commit.id, before.verdict),
+            (&commits[came - 1], otherwise)
+        );
+    }
+}
+
+/// A suite that was red once for another reason, and a failure that changed its looks.
+#[tokio::test]
+async fn another_failure_on_the_way_is_not_the_one_that_is_looked_for() {
+    use Verdict::{Fails, FailsOtherwise as Otherwise, Passes};
+    let (history, commits) = History::line(40);
+    let repo = history.repo().await;
+    // From each of these on it comes out so.
+    for (since, first, began) in [
+        // It was repaired in between.
+        (vec![(5, Otherwise), (12, Passes), (30, Fails)], 30, None),
+        (vec![(20, Otherwise), (37, Passes), (38, Fails)], 38, None),
+        // It never was, and looks different since.
+        (vec![(25, Otherwise), (36, Fails)], 36, Some(25)),
+        (vec![(12, Otherwise), (13, Fails)], 13, Some(12)),
+        // For a while something else hid it.
+        (vec![(10, Fails), (34, Otherwise), (36, Fails)], 10, None),
+    ] {
+        let comes_out = |id: &str| {
+            let at = commits.iter().position(|one| one == id).unwrap();
+            let last = since.iter().rfind(|(from, _)| at >= *from);
+            last.map_or(Passes, |(_, verdict)| *verdict)
+        };
+        let mut judge = rule(comes_out);
+        let (end, _) = search(&repo, &mut judge, None, "HEAD").await.unwrap();
+        assert_eq!(found(&end), commits[first], "{since:?}");
+        let End::Broke { began: earlier, .. } = end else {
+            unreachable!()
+        };
+        let earlier = earlier.map(|commit| commit.id);
+        assert_eq!(
+            earlier,
+            began.map(|at: usize| commits[at].clone()),
+            "{since:?}"
+        );
+        assert!(judge.asked <= 16, "{since:?}: {}", judge.asked);
     }
 }
 
@@ -432,6 +493,11 @@ async fn any_history_gives_the_commit_that_broke_it() {
             continue;
         }
         let culprit = here[roll(here.len())];
+        // What it is about came with that commit, or with one before it.
+        let leads_there = |commit: &&&String| history.leads_to(commit, culprit);
+        let before: Vec<&&String> = here.iter().filter(leads_there).collect();
+        let came = before[roll(before.len())];
+        let without = [Verdict::Nothing, Verdict::FailsOtherwise, Verdict::Passes][roll(3)];
         // It fails where all of that commit's files are: wherever the commit went. For a merge
         // that may be another one of the same two.
         let files = |id: &str| -> HashSet<String> {
@@ -439,34 +505,36 @@ async fn any_history_gives_the_commit_that_broke_it() {
             files.lines().map(str::to_string).collect()
         };
         let bad_files = files(culprit);
+        let came_with = files(came);
         let is_broken = |id: &str| files(id).is_superset(&bad_files);
-        let asked = Mutex::new(Vec::new());
-        let mut judge = rule(|id: &str| {
-            asked.lock().unwrap().push(id.to_string());
-            match is_broken(id) {
-                true => Verdict::Fails,
-                false => Verdict::Passes,
-            }
-        });
-        judge.again = Some(vec![Verdict::Fails, Verdict::Passes]);
+        let mut judge = rule(
+            |id: &str| match (is_broken(id), files(id).is_superset(&came_with)) {
+                (true, _) => Verdict::Fails,
+                (false, true) => Verdict::Passes,
+                (false, false) => without,
+            },
+        );
         let repo = history.repo().await;
         let good = [None, Some(commits[0].as_str())][roll(2)];
         let (end, _) = search(&repo, &mut judge, good, "HEAD").await.unwrap();
-        let End::Broke { first, or, .. } = &end else {
-            panic!("seed {seed}: {end:?}")
+        let first = match &end {
+            End::Broke { first, or, .. } => {
+                assert!(or.is_empty(), "seed {seed}: {or:?}");
+                first
+            }
+            End::NeverPassed { oldest, .. } if without == Verdict::Nothing => oldest,
+            _ => panic!("seed {seed}: {end:?}"),
         };
         let parents_pass = !first.parents.iter().any(|parent| is_broken(parent));
         assert!(is_broken(&first.id) && parents_pass, "seed {seed}: {end:?}");
-        assert!(or.is_empty(), "seed {seed}: {or:?}");
         let culprit = repo.commit(culprit).await.unwrap();
         if culprit.parents.len() == 1 {
             assert_eq!(first.id, culprit.id, "seed {seed}");
         }
-        let mut asked = asked.into_inner().unwrap();
-        let count = asked.len();
-        asked.sort();
-        asked.dedup();
-        assert_eq!(asked.len(), count, "seed {seed}: one was asked twice");
+        let count = judge.ids.len();
+        judge.ids.sort();
+        judge.ids.dedup();
+        assert_eq!(judge.ids.len(), count, "seed {seed}: one was asked twice");
     }
 }
 
@@ -496,6 +564,8 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
         with: vec!["api/tests/tax.rs".to_string()],
         again: vec![looked(first.clone(), Verdict::Fails)],
         changed: Vec::new(),
+        new_tests: Vec::new(),
+        nothing: None,
         looked: vec![
             looked(commit("c", "Add \u{1b}[31mred", "b"), Verdict::Fails),
             looked(commit("a", "Start", "0"), Verdict::Passes),
@@ -510,6 +580,7 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
                 files_count: 3,
             },
             or: Vec::new(),
+            began: None,
         },
         output: Some(("left: 5\nright: 6".to_string(), 40)),
         took: Duration::from_millis(2100),
@@ -548,7 +619,7 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
     }
 
     // The other ways it may end.
-    let mut never = looked(commit("9", "Before", "8"), Verdict::Unknown);
+    let mut never = looked(commit("9", "Before", "8"), Verdict::Nothing);
     never.why = Some("it has no api".to_string());
     report.looked.push(never);
     report.with.clear();
@@ -561,18 +632,41 @@ fn a_report_leads_with_the_commit_and_says_the_next_step() {
     assert!(
         said.starts_with(
             "`cargo test` in api fails on every commit that was looked at, back to aaaaaaaaaa (Start).\n\
-             Before that it cannot be checked. On 9999999999 (Before): it has no api.\nLooked at:\n"
+             Before that, on 9999999999 (Before), there was nothing to check yet: it has no api.\nLooked at:\n"
         ),
         "{said}"
     );
     assert!(
-        said.contains("\n  unknown 9999999999 (Before): it has no api\n"),
+        said.contains("\n  nothing 9999999999 (Before): it has no api\n"),
         "{said}"
     );
     assert!(
         said.contains("\nNext: To look further back, put what the older commits lack onto"),
         "{said}"
     );
+    // It failed in another way before.
+    report.looked[1] = Looked {
+        why: Some("error[E0432]: unresolved import `shop::tax`".to_string()),
+        ..looked(commit("a", "Start", "9"), Verdict::FailsOtherwise)
+    };
+    report.end = End::Broke {
+        first: commit("b", "Add taxes", "a"),
+        about: About::default(),
+        or: vec![commit("e", "Move", "d")],
+        began: Some(commit("a", "Start", "9")),
+    };
+    let said = report.text(Reader::Person, now);
+    for part in [
+        "bbbbbbbbbb (Add taxes) is the first commit on which `cargo test` in api fails like this.\n",
+        "\nOn the one before it, aaaaaaaaaa (Start), it fails in another way: error[E0432]: unresolved import `shop::tax`. Run again on the first, it failed again.\n",
+        "\nIt had passed until aaaaaaaaaa (Start), and failed in another way from there on: error[E0432]",
+        "\nIt could not run on these, so what broke it may be in one of them: eeeeeeeeee (Move).\n",
+    ] {
+        assert!(said.contains(part), "{part:?}\n{said}");
+    }
+    let structured = report.structured();
+    assert_eq!(structured["failed_otherwise_since"]["subject"], "Start");
+    assert_eq!(structured["looked_at"][1]["outcome"], "fails_otherwise");
     report.end = End::Unsteady(commit("b", "Add taxes", "a"));
     assert_eq!(report.structured()["outcome"], "unsteady");
     report.changed = vec!["api/tests/tax.rs".to_string()];

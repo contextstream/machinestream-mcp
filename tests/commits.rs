@@ -78,6 +78,8 @@ async fn a_commit_is_checked_while_the_checkout_holds_something_else() {
         let hello = fake.hellos().pop().unwrap();
         assert_eq!(hello["target_tree"], tree_of(&sandbox, name));
         assert_eq!(hello["base_tree"], hello["target_tree"]);
+        let kept_as = &fake.calls().pop().unwrap()["checkout"]["repo"]["name"];
+        assert_eq!(kept_as, "fixture-project-commits");
         assert_eq!(
             (&hello["overlay"], &hello["deletes"]),
             (&json!([]), &json!([]))
@@ -428,7 +430,7 @@ async fn a_search_is_not_misled_by_what_was_not_there_yet() {
     assert!(found.out.contains(&named), "{}", found.out);
     let unknown = "): error: no test target named `gate` in default-run packages\n";
     assert!(
-        found.out.contains("\n  unknown ") && found.out.contains(unknown),
+        found.out.contains("\n  nothing ") && found.out.contains(unknown),
         "{}",
         found.out
     );
@@ -448,7 +450,7 @@ async fn a_search_is_not_misled_by_what_was_not_there_yet() {
         .insert(tree_of(&sandbox, &commits[3]));
     let never = cli(&sandbox, &fake, &["bisect", "fixture", "gate", "all"]).await;
     assert_eq!(never.code, 1, "{}", never.out);
-    let oldest = format!(" back to {} (Step 4).\nBefore that it cannot be checked. On {} (Step 3): error: no test target", &commits[4][..10], &commits[3][..10]);
+    let oldest = format!(" back to {} (Step 4).\nBefore that, on {} (Step 3), there was nothing to check yet: error: no test target", &commits[4][..10], &commits[3][..10]);
     assert!(never.out.contains(&oldest), "{}", never.out);
 }
 
