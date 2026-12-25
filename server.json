@@ -23,7 +23,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/contextstream/machinestream-mcp/releases/download/v0.5.0/machinestream-mcp.mcpb",
       "version": "0.5.0",
-      "fileSha256": "631c7cedfb9766c2c0df0c028ebf19a36bb41a535831b0920ef462266578a661",
+      "fileSha256": "8f586e57527497e7d927f3287d05c6b4f8a48083a482881b25712cf14c3add74",
       "transport": {
         "type": "stdio"
       },
