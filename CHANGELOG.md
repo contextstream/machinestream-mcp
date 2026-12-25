@@ -2,11 +2,13 @@
 
 ## 0.3.0
 
-- Claude Code can send the checks it types to MachineStream by itself, on macOS and Linux. Setup asks for it, and `machinestream-mcp routing on` turns it on. Then `npm test` in Claude Code's shell runs remotely, with its pipes, its exit status and the rest of its line as they were, and without a permission question, because nothing of it can run on your machine. What changes files, watches them or needs your machine stays there, and so does a check that is quicker there.
+- Claude Code can send the checks it types to MachineStream by itself, on macOS and Linux. Setup asks for it, and `machinestream-mcp routing on` turns it on. Then `npm test` in Claude Code's shell runs remotely, with its pipes, its exit status and the rest of its line as they were, and without a permission question, because nothing of it can run on your machine. What changes files, watches them or needs your machine stays there, and so does a check that is quicker there. In a session that skips permission prompts, a check that MachineStream does not run runs on your machine at once.
 - `machinestream-mcp routing why '<command>'` says where a command would run, and why. `MACHINESTREAM=off` in front of a command keeps it on your machine.
 - `machinestream-mcp check '<command>'` runs a command remotely or not at all.
 - A check answered from the cache comes back in about 0.7 seconds instead of 1.2: a check like one of the last minutes goes straight to the service.
-- `machinestream-mcp run` and `check` stop the remote run when they are asked to end, also by a time limit or a terminal that closes, and not only by Ctrl-C.
+- `machinestream-mcp run` and `check` stop the remote run when they are asked to end, also by a time limit or a terminal that closes, and not only by Ctrl-C. Under `nohup` they go on.
+- A command with what looks like a secret typed in front of it (`STRIPE_SECRET_KEY=sk_live_... npm test`) is not sent, whoever asks for it. It is one for your machine.
+- A tool for which the checkout names a program by its path, such as a Rust toolchain in `rust-toolchain.toml`, is not asked for its version any more, because asking started that program.
 - A TypeScript check whose config includes generated files that git ignores (`.next/types`, for example) takes them with it, so its answer is the one your machine gives.
 - `status` and `doctor` say when a newer version is out. They ask GitHub at most once a day, and `MACHINESTREAM_UPDATE_CHECK=off` never asks.
 - Last green sees that `npm test` and `npm test 2>&1 | tail -20` are the same check.

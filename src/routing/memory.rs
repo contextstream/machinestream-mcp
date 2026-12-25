@@ -17,6 +17,10 @@ const MOST_COMMANDS: usize = 64;
 
 /// How long nothing is handed over after the service could not be used.
 pub const PAUSE: Duration = Duration::from_secs(10 * 60);
+/// How long it lasts when the service has too much to do just now.
+pub const MOMENT: Duration = Duration::from_secs(60);
+/// How long what is settled for an account or a command is taken for settled.
+pub const A_DAY: Duration = Duration::from_secs(24 * 3600);
 /// How long a command stays here after it was run here on purpose.
 pub const ON_PURPOSE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long it matters where a project was built last.
@@ -145,10 +149,10 @@ impl Memory {
         checkout
     }
 
-    /// Hand nothing over for a while: from this checkout, or from any.
-    pub fn pause(&mut self, checkout: Option<&str>, why: &str) {
+    /// Hand nothing over for `time`: from this checkout, or from any.
+    pub fn pause(&mut self, checkout: Option<&str>, why: &str, time: Duration) {
         let pause = Some(Pause {
-            until: now() + PAUSE.as_secs(),
+            until: now() + time.as_secs(),
             why: why.to_string(),
         });
         match checkout {
@@ -218,6 +222,13 @@ impl Memory {
             .insert(command.to_string(), stay);
     }
 
+    /// Whether a command other than `command` stays here for this very reason.
+    pub fn said_of_another(&self, checkout: &str, command: &str, why: &str) -> bool {
+        self.all_kept_here(checkout)
+            .iter()
+            .any(|(other, stay)| *other != command && stay.why == why)
+    }
+
     /// `command` is wanted there again.
     pub fn send_again(&mut self, checkout: &str, command: &str) {
         if let Some(checkout) = self.checkouts.get_mut(checkout) {
@@ -251,10 +262,10 @@ mod tests {
     fn a_pause_holds_for_one_checkout_or_for_all_and_ends() {
         let mut memory = Memory::default();
         assert_eq!(memory.paused("/a"), None);
-        memory.pause(Some("/a"), "too many files");
+        memory.pause(Some("/a"), "too many files", PAUSE);
         assert_eq!(memory.paused("/a").unwrap().why, "too many files");
         assert_eq!(memory.paused("/b"), None);
-        memory.pause(None, "not reachable");
+        memory.pause(None, "not reachable", PAUSE);
         assert_eq!(memory.paused("/b").unwrap().why, "not reachable");
         memory.go_on(Some("/a"));
         assert_eq!(memory.paused("/a"), None);

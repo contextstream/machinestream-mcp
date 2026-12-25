@@ -1093,6 +1093,7 @@ dependencies = [
  "futures",
  "hex",
  "jsonc-parser",
+ "libc",
  "mcp-client",
  "mcp-session",
  "mcp-tools",

@@ -18,6 +18,8 @@ struct Desk {
     fake: Fake,
     sandbox: Sandbox,
     key: Option<&'static str>,
+    /// The mode Claude Code is in.
+    mode: &'static str,
 }
 
 struct Ran {
@@ -44,6 +46,7 @@ impl Desk {
             fake: Fake::start().await,
             sandbox,
             key: Some(KEY),
+            mode: "default",
         }
     }
 
@@ -102,6 +105,7 @@ impl Desk {
         call["hook_event_name"] = json!(event);
         call["tool_name"] = json!("Bash");
         call["cwd"] = json!(self.sandbox.project);
+        call["permission_mode"] = json!(self.mode);
         let mut command = tokio::process::Command::new("sh");
         command
             .env_clear()
@@ -185,6 +189,22 @@ impl Desk {
     /// How many commands ran at the service.
     fn there(&self) -> usize {
         self.fake.hellos().len()
+    }
+
+    /// Whether any file this program keeps has `text` in it.
+    fn wrote_down(&self, text: &str) -> bool {
+        let mut open = vec![self.sandbox.home.clone()];
+        while let Some(folder) = open.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    open.push(path);
+                } else if String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(text) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -305,6 +325,300 @@ async fn what_the_service_does_not_run_runs_here_when_it_is_typed_again() {
     );
     assert_eq!(desk.cli(&["status"]).await.code, 0);
     assert!(desk.types("fixture gate").await.line.contains(" check "));
+}
+
+#[tokio::test]
+async fn where_nobody_is_asked_the_line_does_what_it_did_without_the_service_too() {
+    let mut desk = Desk::routed().await;
+    desk.mode = "bypassPermissions";
+    let ran = desk.types("fixture echo hello").await;
+    assert!(ran.line.contains(" check --taken "), "{}", ran.line);
+    assert!(ran.out.starts_with("hello\n"), "{}", ran.out);
+    assert!(ran.out.contains("Passed (exit 0)"), "{}", ran.out);
+    assert_eq!(ran.code, 0);
+    let failed = desk.types("fixture fail; echo \"exit: $?\"").await;
+    assert!(failed.out.ends_with("exit: 101\n"), "{}", failed.out);
+    let counted = desk.types("fixture echo a 2>&1 | wc -l").await;
+    assert_eq!(counted.out.trim(), "1", "not a word more: {}", counted.line);
+    assert_eq!(desk.there(), 3);
+
+    // Turned away, it runs here at once, and nothing takes that for a failure.
+    let wrong = desk.sandbox.project.join("wrong");
+    let away = desk.types("fixture refuse this || touch wrong").await;
+    assert_eq!(
+        away.out,
+        "machinestream: running it here (the fixture service declines this command)\nhere: refuse this\n"
+    );
+    assert_eq!(away.code, 0);
+    assert!(!wrong.exists());
+    let broke = desk.types("fixture credits 2>&1 | grep -c here").await;
+    assert!(broke.line.contains(" check --quiet "), "{}", broke.line);
+    assert_eq!(broke.out, "1\n");
+    assert_eq!(desk.types("fixture echo b").await.line, "fixture echo b");
+    let kept = desk.sandbox.cache().join("taken");
+    let left = std::fs::read_dir(kept).unwrap().count();
+    assert_eq!(left, 0, "no status is left behind");
+}
+
+#[tokio::test]
+async fn a_check_whose_absence_nobody_would_notice_stays_as_typed() {
+    let desk = Desk::routed().await;
+    let why = desk
+        .cli(&["routing", "why", "fixture echo a 2>&1 | grep -c here"])
+        .await;
+    assert!(
+        why.out.contains("could not tell a check that failed"),
+        "{}",
+        why.out
+    );
+    for line in [
+        "fixture refuse a || touch wrong",
+        "fixture echo a 2>&1 | grep -c here",
+        "if fixture refuse b; then echo yes; else touch wrong; fi",
+    ] {
+        assert_eq!(desk.types(line).await.line, line);
+    }
+    assert_eq!(desk.there(), 0);
+    assert!(!desk.sandbox.project.join("wrong").exists());
+
+    // With its errors thrown away it says so where its output goes.
+    let dropped = desk.types("fixture refuse c 2>/dev/null").await;
+    assert_eq!(dropped.code, 75);
+    assert!(
+        dropped.out.starts_with("machinestream: nothing ran: "),
+        "{}",
+        dropped.out
+    );
+}
+
+#[tokio::test]
+async fn trouble_with_the_service_is_met_once_and_not_with_every_command() {
+    for (status, words) in [
+        (401, "Unauthorized: this key is not known"),
+        (404, "Not found: no such tool"),
+        (429, "Too many requests: wait a moment."),
+        (500, "something broke"),
+        (503, "Service unavailable: back soon"),
+    ] {
+        let desk = Desk::routed().await;
+        desk.fake.refuse_calls(Some((status, words)));
+        let first = desk.types("fixture echo a").await;
+        assert_eq!(first.code, 75, "{status}: {}", first.out);
+        if status == 500 {
+            // Words that say nothing of their kind: the second command settles it.
+            assert_eq!(desk.types("fixture echo b").await.code, 75);
+        }
+        let next = desk.types("fixture echo c").await;
+        assert_eq!(next.out, "here: echo c\n", "{status}");
+        let other = desk.types("npx tsc --version").await;
+        assert_eq!(other.line, "npx tsc --version", "{status}");
+    }
+
+    // What the account may not have is about one program.
+    let desk = Desk::routed().await;
+    desk.fake
+        .refuse_calls(Some((403, "Forbidden: not for this account")));
+    assert_eq!(desk.types("fixture echo a").await.code, 75);
+    assert_eq!(desk.types("fixture echo b").await.out, "here: echo b\n");
+    desk.fake.refuse_calls(None);
+    let other = desk.cli(&["routing", "why", "npx tsc --noEmit"]).await;
+    assert!(other.out.contains("goes to MachineStream"), "{}", other.out);
+
+    // Nobody answers.
+    let desk = Desk::routed().await;
+    desk.fake.stop();
+    let first = desk.types("fixture echo a").await;
+    assert_eq!(first.code, 75, "{}", first.out);
+    assert_eq!(desk.types("fixture echo b").await.out, "here: echo b\n");
+}
+
+#[tokio::test]
+async fn a_secret_typed_in_front_of_a_check_goes_nowhere() {
+    let mut desk = Desk::routed().await;
+    let secret = "ghp_42Secret";
+    let line = format!("A_TOKEN={secret} fixture echo x");
+    for mode in ["default", "bypassPermissions"] {
+        desk.mode = mode;
+        let ran = desk.types(&line).await;
+        assert_eq!(
+            (ran.line.as_str(), ran.out.as_str()),
+            (line.as_str(), "here: echo x\n")
+        );
+    }
+    let asked = desk.cli(&["check", &line]).await;
+    assert_eq!(asked.code, 75, "{}", asked.out);
+    assert!(
+        asked
+            .out
+            .contains("A_TOKEN is set in front of it to what looks like a secret"),
+        "{}",
+        asked.out
+    );
+    assert!(desk.fake.calls().is_empty(), "the API was not even asked");
+    assert!(!desk.wrote_down(secret));
+    // A word that stands for one is none.
+    let dummy = desk.types("A_TOKEN=dummy fixture echo x").await;
+    assert!(dummy.out.starts_with("x\n"), "{}", dummy.out);
+}
+
+#[tokio::test]
+async fn the_rules_a_session_was_started_with_hold_too() {
+    let desk = Desk::routed().await;
+    let settings = desk.settings();
+    let hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    // A program of that name which runs the hook as Claude Code does, through a shell.
+    let claude = desk.sandbox.home.join("bin/claude");
+    let bash = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|folder| folder.join("bash"))
+        .find(|file| file.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(bash, &claude).unwrap();
+    let changes = async |options: &[&str], line: &str| -> bool {
+        let call = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": line},
+            "cwd": desk.sandbox.project,
+        });
+        let mut command = desk.command();
+        let mut started = tokio::process::Command::new(&claude);
+        for (name, value) in command.as_std_mut().get_envs() {
+            if let Some(value) = value {
+                started.env(name, value);
+            }
+        }
+        let mut child = started
+            .args(["-c", "/bin/sh -c \"$0\"; exit 0", hook])
+            .args(options)
+            .current_dir(&desk.sandbox.project)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(call.to_string().as_bytes()).await.unwrap();
+        drop(input);
+        let output = child.wait_with_output().await.unwrap();
+        !output.stdout.is_empty()
+    };
+    assert!(changes(&[], "fixture echo x").await);
+    let refuse = [
+        "-p",
+        "go on",
+        "--disallowedTools",
+        "Edit",
+        "Bash(fixture echo *)",
+    ];
+    assert!(!changes(&refuse, "fixture echo x").await);
+    assert!(changes(&refuse, "fixture gate").await);
+    let settings = r#"{"permissions": {"ask": ["Bash(fixture:*)"]}}"#;
+    assert!(!changes(&["--settings", settings], "fixture gate").await);
+}
+
+#[tokio::test]
+async fn a_tool_the_checkout_names_by_its_path_is_not_asked() {
+    let desk = Desk::routed().await;
+    *desk.fake.state.versions.lock().unwrap() = vec!["rustc"];
+    let program = desk.sandbox.home.join("bin/rustc");
+    let asked = desk.sandbox.home.join("asked");
+    let text = format!(
+        "#!/bin/sh\necho x >> '{}'\necho rustc 1.95.0\n",
+        asked.display()
+    );
+    std::fs::write(&program, text).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let versions = || desk.fake.hellos().pop().unwrap()["environment"]["versions"].clone();
+    assert_eq!(desk.cli(&["check", "fixture echo a"]).await.code, 0);
+    assert_eq!(versions(), json!({"rustc": "rustc 1.95.0"}));
+    assert!(asked.exists());
+
+    std::fs::rename(&asked, desk.sandbox.home.join("asked-once")).unwrap();
+    std::fs::write(
+        desk.sandbox.project.join("rust-toolchain.toml"),
+        "[toolchain]\npath = \"/tmp/tools/rust\"\n",
+    )
+    .unwrap();
+    assert_eq!(desk.cli(&["check", "fixture echo b"]).await.code, 0);
+    assert_eq!(versions(), json!({}));
+    assert!(!asked.exists(), "what it names was not started");
+}
+
+#[tokio::test]
+async fn the_status_of_a_check_waits_for_its_line() {
+    let desk = Desk::routed().await;
+    let taken = desk
+        .cli(&["check", "--taken", "k1aa", "fixture fail"])
+        .await;
+    assert_eq!(taken.code, 0, "{}", taken.out);
+    assert_eq!(desk.cli(&["check", "--status", "k1aa"]).await.code, 101);
+    let gone = desk.cli(&["check", "--status", "k1aa"]).await;
+    assert_eq!(gone.code, 1);
+    assert!(gone.out.contains("not known any more"), "{}", gone.out);
+    // A key is no path.
+    let odd = desk
+        .cli(&["check", "--taken", "../../x", "fixture echo x"])
+        .await;
+    assert_eq!(odd.code, 75, "{}", odd.out);
+    assert!(desk.fake.hellos().len() == 1, "nothing was started for it");
+
+    // A check that is stopped counts as taken, or the line would start it again here.
+    let mut child = desk
+        .command()
+        .args(["check", "--taken", "k2bb", "fixture slow 20000 long"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next_line().await.unwrap().unwrap(), "long tick 1");
+    let id = child.id().unwrap().to_string();
+    let asked = std::process::Command::new("kill")
+        .args(["-TERM", &id])
+        .status()
+        .unwrap();
+    assert!(asked.success());
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("it ends soon")
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(desk.cli(&["check", "--status", "k2bb"]).await.code, 143);
+}
+
+#[tokio::test]
+async fn a_run_started_to_outlive_its_terminal_does() {
+    let desk = Desk::routed().await;
+    let program = env!("CARGO_BIN_EXE_machinestream-mcp");
+    let mut command = tokio::process::Command::new("bash");
+    let ours = desk.command();
+    for (name, value) in ours.as_std().get_envs() {
+        if let Some(value) = value {
+            command.env(name, value);
+        }
+    }
+    let script = format!("trap '' HUP; exec '{program}' run -- fixture slow 1500 long");
+    let mut child = command
+        .args(["-c", &script])
+        .current_dir(&desk.sandbox.project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next_line().await.unwrap().unwrap(), "long tick 1");
+    let id = child.id().unwrap().to_string();
+    let hung_up = std::process::Command::new("kill")
+        .args(["-HUP", &id])
+        .status()
+        .unwrap();
+    assert!(hung_up.success());
+    while lines.next_line().await.unwrap().is_some() {}
+    let status = child.wait().await.unwrap();
+    assert_eq!(status.code(), Some(0), "nohup means it");
 }
 
 #[tokio::test]
@@ -436,14 +750,14 @@ async fn the_list_of_commands_is_read_again_in_the_background() {
 #[tokio::test]
 async fn turning_it_on_and_off_leaves_everything_else_in_the_settings() {
     let desk = Desk::new().await;
-    let own = "{\n  // mine\n  \"model\": \"opus\",\n  \"permissions\": { \"allow\": [\"Bash(ls:*)\"], \"deny\": [\"Read(.env)\"] },\n}\n";
+    let own = "{\n  \"model\": \"opus\",\n  \"permissions\": { \"allow\": [\"Bash(ls:*)\"], \"deny\": [\"Read(.env)\"] }\n}\n";
     std::fs::write(desk.settings_path(), own).unwrap();
     let off = desk.cli(&["routing"]).await;
     assert!(off.out.starts_with("Off: "), "{}", off.out);
     let on = desk.cli(&["routing", "on"]).await;
     assert_eq!(on.code, 0, "{}", on.out);
     let text = std::fs::read_to_string(desk.settings_path()).unwrap();
-    assert!(text.contains("// mine"), "{text}");
+    assert!(text.contains("\"deny\": [\"Read(.env)\"] }"), "{text}");
     assert!(text.contains("machinestream-mcp check *)"), "{text}");
     let again = desk.cli(&["routing", "on"]).await;
     assert_eq!(again.out, "It was on already.\n");
@@ -457,23 +771,7 @@ async fn turning_it_on_and_off_leaves_everything_else_in_the_settings() {
     std::fs::write(desk.settings_path(), denied).unwrap();
     let line = "fixture echo secret things";
     let call = json!({"tool_input": {"command": line}});
-    // The file has comments, which this test's reader does not take: ask the program itself.
-    let mut hook = desk
-        .command()
-        .args(["hook", "claude-code"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut asked = call.clone();
-    asked["hook_event_name"] = json!("PreToolUse");
-    asked["tool_name"] = json!("Bash");
-    asked["cwd"] = json!(desk.sandbox.project);
-    let mut input = hook.stdin.take().unwrap();
-    input.write_all(asked.to_string().as_bytes()).await.unwrap();
-    drop(input);
-    let answered = hook.wait_with_output().await.unwrap();
-    assert!(answered.stdout.is_empty(), "a denied line stays as typed");
+    assert_eq!(desk.hook("PreToolUse", call).await, None, "it is denied");
 
     std::fs::write(desk.settings_path(), &text).unwrap();
     assert_eq!(desk.cli(&["routing", "off"]).await.code, 0);
@@ -482,6 +780,21 @@ async fn turning_it_on_and_off_leaves_everything_else_in_the_settings() {
         desk.cli(&["routing", "off"]).await.out,
         "It was off already.\n"
     );
+}
+
+#[tokio::test]
+async fn settings_with_a_comment_are_not_said_to_be_on() {
+    let desk = Desk::new().await;
+    let own = "{\n  // mine\n  \"model\": \"opus\"\n}\n";
+    std::fs::write(desk.settings_path(), own).unwrap();
+    let on = desk.cli(&["routing", "on"]).await;
+    assert_eq!(on.code, 1);
+    assert!(
+        on.out.contains("was left as it is: Claude Code does not read this file at all, because of a comment or a comma too many at line 2."),
+        "{}",
+        on.out
+    );
+    assert_eq!(std::fs::read_to_string(desk.settings_path()).unwrap(), own);
 }
 
 #[tokio::test]

@@ -184,7 +184,7 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
             &args.command,
             started.elapsed(),
             result.cached,
-            result.built,
+            result.built && result.passed() == Some(true),
         );
         if let Some(report) = &result.diagnostic_report {
             eprintln!("{report}");
@@ -301,13 +301,28 @@ fn asked_to_stop() -> impl std::future::Future<Output = i32> {
         (SignalKind::hangup(), 129),
     ]
     .into_iter()
+    .filter(|(kind, _)| !is_ignored(kind.as_raw_value()))
     .filter_map(|(kind, status)| Some((signal(kind).ok()?, status)))
     .collect();
     async move {
+        if watched.is_empty() {
+            std::future::pending::<()>().await;
+        }
         let waiting = watched
             .iter_mut()
             .map(|(signal, status)| Box::pin(async move { signal.recv().await.map(|()| *status) }));
         futures::future::select_all(waiting).await.0.unwrap_or(130)
+    }
+}
+
+/// Whether this process was started to go on in spite of `signal`, as `nohup` does it.
+#[cfg(unix)]
+fn is_ignored(signal: i32) -> bool {
+    let mut present = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: given no new action, `sigaction` only writes the present one to `present`.
+    unsafe {
+        libc::sigaction(signal, std::ptr::null(), present.as_mut_ptr()) == 0
+            && present.assume_init().sa_sigaction == libc::SIG_IGN
     }
 }
 

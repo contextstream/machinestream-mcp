@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::own_programs;
+
 /// What the settings files say that a handed-over command must respect.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Rules {
@@ -36,24 +38,30 @@ impl Rules {
     pub fn read(files: &[PathBuf]) -> Self {
         let mut rules = Self::default();
         for file in files {
-            let text = match std::fs::read_to_string(file) {
-                Ok(text) if text.trim().is_empty() => continue,
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    rules.unreadable = Some(file.clone());
-                    continue;
-                }
-            };
-            match serde_json::from_str::<Value>(&text) {
-                Ok(settings) => rules.add(&settings),
-                Err(_) => rules.unreadable = Some(file.clone()),
-            }
+            rules.add_file(file);
         }
         rules
     }
 
-    fn add(&mut self, settings: &Value) {
+    pub fn add_file(&mut self, file: &Path) {
+        let settings = match std::fs::read_to_string(file) {
+            Ok(text) if text.trim().is_empty() => return,
+            Ok(text) => serde_json::from_str::<Value>(without_mark(&text)).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => None,
+        };
+        match settings {
+            Some(settings) => self.add(&settings),
+            None => self.unreadable = Some(file.to_path_buf()),
+        }
+    }
+
+    /// Add one deny or ask rule.
+    pub fn add_rule(&mut self, rule: &str) {
+        self.patterns.extend(Pattern::of(rule));
+    }
+
+    pub fn add(&mut self, settings: &Value) {
         let strings = |pointer: &str| {
             settings
                 .pointer(pointer)
@@ -63,7 +71,7 @@ impl Rules {
                 .filter_map(Value::as_str)
         };
         for rule in strings("/permissions/deny").chain(strings("/permissions/ask")) {
-            self.patterns.extend(Pattern::of(rule));
+            self.add_rule(rule);
         }
         self.sandboxed |= settings
             .pointer("/sandbox/enabled")
@@ -138,6 +146,11 @@ impl Pattern {
     }
 }
 
+/// The text of a file without the mark some editors put at its start.
+pub fn without_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// `text` with every run of blanks, and every line that goes on after a `\`, made one blank.
 fn one_blank(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -154,6 +167,32 @@ fn one_blank(text: &str) -> String {
     out
 }
 
+/// The folders whose settings hold for a session in `project`: itself, those above it up to
+/// the top of its checkout, and in a linked worktree the main one.
+fn folders_with_settings(project: &Path) -> Vec<PathBuf> {
+    let Some(top) = own_programs::checkout_of(project) else {
+        return vec![project.to_path_buf()];
+    };
+    let mut folders: Vec<PathBuf> = project
+        .ancestors()
+        .take_while(|folder| folder.starts_with(top))
+        .map(Path::to_path_buf)
+        .collect();
+    folders.extend(main_checkout(top));
+    folders
+}
+
+/// The main checkout of the repository whose linked worktree `top` is: its `.git` is a file
+/// that names a folder in the main one's.
+fn main_checkout(top: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(top.join(".git")).ok()?;
+    let folder = top.join(text.strip_prefix("gitdir:")?.trim());
+    let common = std::fs::read_to_string(folder.join("commondir")).ok()?;
+    let common = folder.join(common.trim()).canonicalize().ok()?;
+    let main = common.parent().filter(|_| common.ends_with(".git"))?;
+    Some(main.to_path_buf())
+}
+
 /// The settings files Claude Code reads for a session in `project`, as far as they are files.
 pub fn settings_files(config: &Path, project: &Path) -> Vec<PathBuf> {
     let system = if cfg!(target_os = "macos") {
@@ -166,10 +205,13 @@ pub fn settings_files(config: &Path, project: &Path) -> Vec<PathBuf> {
     let mut files = vec![
         config.join("settings.json"),
         config.join("remote-settings.json"),
-        project.join(".claude").join("settings.json"),
-        project.join(".claude").join("settings.local.json"),
         system.join("managed-settings.json"),
     ];
+    for folder in folders_with_settings(project) {
+        for name in ["settings.json", "settings.local.json"] {
+            files.push(folder.join(".claude").join(name));
+        }
+    }
     if let Ok(entries) = std::fs::read_dir(system.join("managed-settings.d")) {
         files.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
             path.extension()
@@ -246,6 +288,40 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_of_the_whole_checkout_hold_in_every_part_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let git = |folder: &Path, args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(folder)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        let main = top.join("main");
+        let inside = main.join("web/src");
+        std::fs::create_dir_all(&inside).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&main, &["worktree", "add", "-q", "../linked"]);
+        let names = |project: &Path| -> Vec<PathBuf> {
+            settings_files(&top.join("config"), project)
+                .into_iter()
+                .filter(|file| file.ends_with(".claude/settings.local.json"))
+                .map(|file| file.strip_prefix(&top).unwrap().to_path_buf())
+                .collect()
+        };
+        let of = |folder: &str| Path::new(folder).join(".claude/settings.local.json");
+        assert_eq!(
+            names(&inside),
+            [of("main/web/src"), of("main/web"), of("main")]
+        );
+        assert_eq!(names(&top.join("linked")), [of("linked"), of("main")]);
+    }
+
+    #[test]
     fn files_are_read_together_and_a_broken_one_is_told() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str, text: &str| {
@@ -266,6 +342,11 @@ mod tests {
         let rules = Rules::read(&[user.clone(), project, empty, missing]);
         assert!(rules.may_mean("npm test") && rules.may_mean("cargo test"));
         assert_eq!(rules.unreadable, None);
+        let marked = file(
+            "marked.json",
+            "\u{feff}{\"permissions\": {\"deny\": [\"Bash(ls *)\"]}}",
+        );
+        assert!(Rules::read(&[marked]).may_mean("ls -la"));
         let broken = file("broken.json", "{ not json");
         let rules = Rules::read(&[user, broken.clone()]);
         assert_eq!(rules.unreadable, Some(broken));

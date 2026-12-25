@@ -63,6 +63,10 @@ pub struct FakeState {
     pub settings_changes: Mutex<Vec<Value>>,
     /// How often somebody asked for the newest release.
     pub asked_for_release: AtomicU64,
+    /// How the API refuses every call of `check`, when it does: the status and the words.
+    pub refuses_calls: Mutex<Option<(u16, &'static str)>>,
+    /// The tools whose version the API asks for with a call.
+    pub versions: Mutex<Vec<&'static str>>,
     /// Whether the API vouches for sessions, and what a session does with a call.
     pub sessions: Mutex<Sessions>,
     /// Bodies of requests for such a word.
@@ -170,7 +174,7 @@ fn catalog(state: &FakeState) -> Value {
             "annotations": {"readOnlyHint": false, "idempotentHint": true},
             "transport": {"kind": "stream"},
             "attachments": ["checkout_snapshot"],
-            "command_hints": {"argument": "command", "cwd_argument": "cwd", "patterns": ["^(fixture|npx tsc)( [^ |&;<>]+)*$"]}
+            "command_hints": {"argument": "command", "cwd_argument": "cwd", "patterns": ["^([A-Z_]+=[^ ]+ )*(fixture|npx tsc)( [^ |&;<>]+)*$"]}
         },
         {
             "name": "echo",
@@ -265,6 +269,10 @@ async fn call_tool(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if let Some((status, message)) = *state.refuses_calls.lock().unwrap() {
+                let status = StatusCode::from_u16(status).unwrap();
+                return refused(status, "FIXTURE", message);
+            }
             if command.starts_with("fixture credits") {
                 return refused(
                     StatusCode::PAYMENT_REQUIRED,
@@ -311,7 +319,7 @@ async fn call_tool(
                         "command": command,
                         "timeout_s": arguments.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(60),
                         "wait_s": 5,
-                        "versions": [],
+                        "versions": state.versions.lock().unwrap().clone(),
                         "env_names": []
                     }
                 }
@@ -551,7 +559,10 @@ where
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let words: Vec<&str> = command.split_whitespace().collect();
+    let words: Vec<&str> = command
+        .split_whitespace()
+        .skip_while(|word| word.contains('='))
+        .collect();
     let result = |fields: Value| {
         let mut frame = json!({"type": "result", "id": hello.get("id")});
         for (key, value) in fields.as_object().into_iter().flatten() {
@@ -714,6 +725,8 @@ impl Fake {
             unknown: Mutex::default(),
             settings_changes: Mutex::default(),
             asked_for_release: AtomicU64::new(0),
+            refuses_calls: Mutex::default(),
+            versions: Mutex::default(),
             sessions: Mutex::new(Sessions::Off),
             grants: Mutex::default(),
             sessions_opened: AtomicU64::new(0),
@@ -759,6 +772,18 @@ impl Fake {
             state,
             tasks: vec![streams, serving],
         }
+    }
+
+    /// Nobody answers any more.
+    pub fn stop(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
+    /// From now on the API refuses every call of `check` so, or takes them again.
+    pub fn refuse_calls(&self, how: Option<(u16, &'static str)>) {
+        *self.state.refuses_calls.lock().unwrap() = how;
     }
 
     pub fn hellos(&self) -> Vec<Value> {

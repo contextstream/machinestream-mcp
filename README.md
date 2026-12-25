@@ -134,11 +134,11 @@ A tool only helps when the agent picks it, and in the shell habits win: it types
 machinestream: Passed (exit 0) in 0.5 s, ran remotely. (run 20261225-022027-6ea2)
 ```
 
-- **Only the check moves.** In `cd web && npm test 2>&1 | tail -20; git status` the rest of the line runs on your machine as typed, and the exit status is the check's own.
-- **No permission question.** The hook makes `machinestream-mcp check 'npm test'` of a check, and that command runs it on MachineStream or not at all, never on your machine. Your own deny and ask rules still count: a line one of them may mean stays as typed.
-- **What belongs here stays here.** That is a command that changes files (`eslint --fix`, `jest -u`), watches them, writes a report you asked for, or needs something only your machine has, such as a script that starts a container. So does a build whose files the rest of the line uses. A script in `package.json` is read for what it really runs.
+- **Only the check moves.** In `cd web && npm test 2>&1 | tail -20; git status` the rest of the line runs on your machine as typed, and the shell ends up where it would have. A failure is no longer hidden by a `| tail` at the end of a line: the exit status is the check's own.
+- **No permission question.** The hook makes `machinestream-mcp check 'npm test'` of a check, and that command runs it on MachineStream or not at all, never on your machine. Your own deny and ask rules still count, also those Claude Code was started with: a line one of them may mean stays as typed.
+- **What belongs here stays here.** That is a command that changes files (`eslint --fix`, `jest -u`), watches them, writes a report you asked for, names a file outside the checkout, or needs something only your machine has, such as a script that starts a container. So does a build whose files the rest of the line uses. A script in `package.json` is read for what it really runs.
 - **Small checks stay too.** A check goes there the first time. After that it runs where it was quicker.
-- **It never gets in the way.** When the service does not run a command, the answer says so, and the same command typed again runs on your machine.
+- **It never gets in the way.** When the service does not run a command, the answer says so, and the same command typed again runs on your machine. Where that could pass for a failed check (`npm test || git checkout .`), or for one with nothing to say (`npx tsc 2>&1 | grep error`), the line stays as typed. In a session that skips permission prompts nothing has to be typed again: the line carries your command too, and the shell runs it right then.
 
 ```sh
 machinestream-mcp routing                    # on or off, and what keeps checks here right now
@@ -283,7 +283,7 @@ machinestream-mcp doctor --explain-upload
 - Who the repository is: its folder name and a SHA-256 digest of its `origin` URL. The URL itself is never sent.
 - Your checkout as git sees it on top of its last commit: the commit's tree id, the checkout's tree id, and for each changed, added or deleted path its name, mode and content hash. The contents of changed and added files go with the call.
 - The checkout's absolute path, so paths in the output name your files.
-- A description of the machine: operating system and CPU architecture, the number of CPUs, whether the process runs as root, the time zone's name, and for each tool the command uses the first line of its `--version` (user name, home folder name and host name removed, path-like words left out).
+- A description of the machine: operating system and CPU architecture, the number of CPUs, whether the process runs as root, the time zone's name, and for each tool the command uses the first line of its `--version` (user name, home folder name and host name removed, path-like words left out). A tool for which the checkout names a program by its path is not asked, so that no program of the checkout is started for this.
 - With a plain TypeScript check (`tsc --noEmit`), the generated files its config includes although git ignores them, for example `.next/types`. Without them it could not give your machine's answer.
 - Environment variables the service names for the command's language (for example `RUSTFLAGS`, `NODE_ENV`, `CI`), only when your session sets them. A variable whose name looks like a credential (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH` and the like) is never sent, nor is a value that holds a URL with a login in it.
 
@@ -302,6 +302,7 @@ machinestream-mcp doctor --explain-upload
 **Never sent**
 
 - Anything else `.gitignore` leaves out, untracked `node_modules` folders, and Cargo's `target` folder.
+- A command with what looks like a secret typed in front of it (`STRIPE_SECRET_KEY=sk_live_... npm test`). None of it is sent, and the command is one for your machine.
 - A changed or new file that looks like a credential: `.env` files, SSH and other private keys, service-account JSON, `.npmrc`, `.pypirc`, `.netrc` and similar. Those paths are withheld, and the result names them. Paths listed in `.contextignore` or `.contextstream/ignore` are withheld too.
 - Your API key. It authenticates to the API only. The stream a check runs on gets a token for that one call, or one that is good for this repository's checks for five minutes.
 

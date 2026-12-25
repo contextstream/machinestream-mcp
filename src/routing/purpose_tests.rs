@@ -26,6 +26,15 @@ fn a_plain_check_is_only_a_check() {
         "go build -o /dev/null ./cmd/api",
         "go test ./... -run 'Test_a|b'",
         "cd web && npm test 2>&1 | tail -20",
+        "npx prettier . -c",
+        "uv run ruff format --check .",
+        "cargo fmt --all -- --check",
+        "npx jest -w 4",
+        "CI=1 FORCE_COLOR=0 npm test",
+        "NO_UPDATE_NOTIFIER=1 npm test",
+        "UPDATE_SNAPSHOTS=0 npm test",
+        "npx jest -t '/api/users' tests/api",
+        "npx vitest run git",
     ] {
         assert_eq!(typed(command), None, "{command}");
     }
@@ -47,6 +56,10 @@ fn a_check_that_waits_for_somebody_stays() {
         "uv run pytest --pdb",
         "cd web && npx jest --watch",
         "npx react-scripts test",
+        "npx pyright -w",
+        "./node_modules/.bin/tsc --noEmit -w",
+        "PWDEBUG=1 npx playwright test",
+        "go test -fuzz=FuzzParse ./parse",
     ] {
         assert_eq!(typed(command), Some(Why::KeepsRunning), "{command}");
     }
@@ -73,8 +86,196 @@ fn a_check_that_changes_files_stays() {
         "npx next typegen && npx tsc --noEmit",
         "npx svelte-kit sync && npx svelte-check",
         "npm run lint && npx eslint . --fix",
+        "npx prettier -w .",
+        "npx prettier . -w",
+        "uv run ruff format .",
+        "python -m black src",
+        "poetry run isort .",
+        "cargo fmt",
+        "gofmt -l -w .",
+        "UPDATE_EXPECT=1 cargo test",
+        "INSTA_UPDATE=always cargo test",
+        "uv run pytest --inline-snapshot=fix",
+        "uv run pytest --force-regen",
+        "uv run pytest --record-mode=once",
+        "bundle exec rubocop --autocorrect",
     ] {
         assert_eq!(typed(command), Some(Why::ChangesFiles), "{command}");
+    }
+    assert_eq!(typed("uv run pytest --record-mode=none"), None);
+}
+
+#[test]
+fn a_check_that_asks_what_was_before_stays() {
+    for command in [
+        "npx vitest run --changed",
+        "npx jest --changedSince=main",
+        "npx jest --onlyFailures",
+        "npx playwright test --only-changed=main",
+        "uv run pytest --lf",
+        "npx turbo run test --affected",
+        "npx nx affected -t test",
+        "npx lint-staged",
+    ] {
+        assert_eq!(typed(command), Some(Why::OnlyHere), "{command}");
+    }
+}
+
+#[test]
+fn a_check_about_something_outside_the_checkout_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(project.join("web/src")).unwrap();
+    std::fs::write(project.join("web/a.test.mjs"), "").unwrap();
+    std::fs::write(dir.path().join("scratch.test.mjs"), "").unwrap();
+    let said = |command: &str| of(command, Some(&project.join("web")));
+    let outside = dir.path().join("scratch.test.mjs");
+    for command in [
+        format!("node --test {}", outside.display()),
+        format!("npx vitest run --config={}", outside.display()),
+        "node --test ../../scratch.test.mjs".to_string(),
+        "node --test '~/x.test.mjs'".replace('\'', ""),
+        "npx playwright test --base-url http://localhost:3000".to_string(),
+        "API=http://127.0.0.1:8080 npm test".to_string(),
+        "DATABASE=$URL npm test".to_string(),
+    ] {
+        assert_eq!(said(&command), Some(Why::OnlyHere), "{command}");
+    }
+    for command in [
+        "node --test a.test.mjs",
+        "node --test ../web/a.test.mjs",
+        // Nothing is there: it is not a path, or the check says so itself.
+        "node --test ../../missing.test.mjs",
+        "npx jest -t '/api/users'",
+        "npx eslint . -o /dev/null",
+    ] {
+        assert_eq!(said(command), None, "{command}");
+    }
+    assert_eq!(
+        typed(&format!("node --test {}", outside.display())),
+        Some(Why::OnlyHere)
+    );
+
+    // A toolchain the checkout names by its path is on this machine alone.
+    let toolchain = "[toolchain]\npath = \"/x/rust\"\n";
+    std::fs::write(project.join("rust-toolchain.toml"), toolchain).unwrap();
+    assert_eq!(said("cargo test"), Some(Why::OnlyHere));
+    assert_eq!(said("npm test"), None);
+}
+
+#[test]
+fn a_secret_is_told_from_a_word_that_stands_for_one() {
+    for (command, name) in [
+        (
+            "STRIPE_SECRET_KEY=sk_live_4242 npm test",
+            "STRIPE_SECRET_KEY",
+        ),
+        ("CI=1 GITHUB_TOKEN='ghp_42Abc99' npm test", "GITHUB_TOKEN"),
+        (
+            "npm run lint && DB_PASSWORD=Hunter2Hunter2 npm test",
+            "DB_PASSWORD",
+        ),
+        (
+            "DATABASE_URL=postgres://me:pw@db.example.com/x npm test",
+            "DATABASE_URL",
+        ),
+        ("env API_KEY=0123456789 npm test", "API_KEY"),
+    ] {
+        assert_eq!(secret_in(command).as_deref(), Some(name), "{command}");
+        assert_eq!(typed(command), Some(Why::Secret), "{command}");
+        assert!(
+            masked(command).contains(&format!("{name}=… npm test")),
+            "{command}"
+        );
+    }
+    for command in [
+        "API_KEY=dummy npm test",
+        "SECRET_KEY=test-key-for-tests npm test",
+        "AUTH=1 npm test",
+        "NODE_ENV=production npm test",
+        "BASE_URL=https://example.com/a@b npm test",
+        "npm test -- API_KEY=0123456789",
+    ] {
+        assert_eq!(secret_in(command), None, "{command}");
+        assert_eq!(masked(command), command);
+    }
+}
+
+#[test]
+fn a_build_is_told_from_a_check_that_has_such_a_word_in_it() {
+    for command in [
+        "npm run build",
+        "npm run build:prod",
+        "yarn web:build",
+        "pnpm --filter web run compile",
+        "npx tsc --build",
+        "npx tsc -b packages/a",
+        "npx vite build",
+        "cargo build --release",
+        "cargo +nightly build",
+        "go build ./...",
+        "npx webpack",
+        "npx turbo run build test",
+        "npx nx build app",
+        "npx nx run-many -t build",
+        "npx nx run app:build",
+        "./gradlew assembleDebug",
+        "mvn -q clean package",
+        "make build",
+        "python -m build",
+        "cd web && CI=1 npm run build 2>&1 | tail -5",
+        "npm run lint && npm run build",
+    ] {
+        assert!(builds(command), "{command}");
+        assert!(makes_files(command, None), "{command}");
+    }
+    for command in [
+        "cargo test --package api",
+        "cargo test build_index",
+        "npx eslint packages",
+        "npm test -- packages/one",
+        "npm test -- build",
+        "npx nx test build-tools",
+        "npx vitest run src/build.test.ts",
+        "npx tsc --noEmit",
+        "go test ./build/...",
+    ] {
+        assert!(!builds(command), "{command}");
+        assert!(!makes_files(command, None), "{command}");
+    }
+    for command in [
+        "npx tsc",
+        "npx tsc -p tsconfig.build.json",
+        "npx vitest run --coverage",
+        "uv run pytest --cov=app",
+        "npx playwright test",
+    ] {
+        assert!(makes_files(command, None), "{command}");
+        assert!(!builds(command), "{command}");
+    }
+    let package = package(serde_json::json!({
+        "ci": "npm run lint && npm run make",
+        "lint": "eslint .",
+        "make": "tsc -p . && node copy.js",
+    }));
+    let folder = Some(package.path());
+    assert!(makes_files("npm run ci", folder));
+    assert!(!makes_files("npm run lint", folder));
+}
+
+#[test]
+fn the_program_of_a_command_is_named_without_what_starts_it() {
+    for (command, name) in [
+        ("npx --yes tsc --noEmit", "tsc"),
+        ("CI=1 timeout 60 npm test", "npm"),
+        ("uv run --frozen pytest -q", "pytest"),
+        ("python3 -m pytest", "pytest"),
+        ("./gradlew test", "gradlew"),
+        ("pnpm exec eslint .", "eslint"),
+        ("", ""),
+    ] {
+        assert_eq!(program(command), name, "{command}");
     }
 }
 
@@ -83,6 +284,8 @@ fn a_check_that_is_asked_for_a_file_stays() {
     for command in [
         "go test ./... -coverprofile=c.out",
         "go test -coverprofile c.out ./...",
+        "go test --coverprofile=c.out ./...",
+        "go test -trace=t.out ./...",
         "go test -c ./pkg",
         "go build -o bin/api ./cmd/api",
         "go build ./cmd/api",
@@ -126,7 +329,14 @@ fn a_script_is_read_for_what_it_runs() {
         "ci": "cross-env CI=true react-scripts test",
         "loop": "npm run loop",
         "build": "next build && aws s3 sync out s3://site",
-        "types": "tsc --noEmit"
+        "types": "tsc --noEmit",
+        "types:api": "openapi-typescript api.yaml -o src/api.ts",
+        "schema": "node tools/schema.js --out schema.json",
+        "report": "vitest run --reporter=junit --outputFile=junit.xml",
+        "bundle": "esbuild src/a.ts --outfile=dist/a.js",
+        "touched": "eslint $(git diff --name-only main)",
+        "local": "BASE_URL=http://localhost:3000 playwright test",
+        "golden": "UPDATE_GOLDEN=1 jest"
     }));
     let inside = package.path().join("src");
     std::fs::create_dir(&inside).unwrap();
@@ -152,10 +362,38 @@ fn a_script_is_read_for_what_it_runs() {
     assert_eq!(said("npm run ci"), None);
     assert_eq!(said("npm run loop"), None);
     assert_eq!(said("npm run missing"), None);
-    // The package of another folder.
+    assert_eq!(said("npm run types:api"), Some(Why::ChangesFiles));
+    assert_eq!(said("npm run schema"), Some(Why::WritesAFile));
+    assert_eq!(said("npm run report"), None, "a report beside the check");
+    assert_eq!(
+        said("npm run bundle"),
+        None,
+        "a build is there for its files"
+    );
+    assert_eq!(said("npm run touched"), Some(Why::OnlyHere));
+    assert_eq!(said("npm run local"), Some(Why::OnlyHere));
+    assert_eq!(said("npm run golden"), Some(Why::ChangesFiles));
+    // The package of another folder, wherever npm is told so.
+    let name = package.path().file_name().unwrap().to_string_lossy();
+    for command in [
+        format!("npm run watch --prefix {name}"),
+        format!("npm run --prefix={name} watch -- --ci"),
+    ] {
+        let said = of(&command, package.path().parent());
+        assert_eq!(said, Some(Why::KeepsRunning), "{command}");
+    }
+    assert_eq!(
+        said("npm run lint:css -w web"),
+        None,
+        "only npm knows where that is"
+    );
+    assert_eq!(
+        said("npm run lint:fix --workspace web"),
+        Some(Why::OnlyHere)
+    );
     let above = of(
-        &format!("npm --prefix {} run watch", package.path().display()),
-        Some(Path::new("/")),
+        &format!("npm --prefix {name} run watch"),
+        package.path().parent(),
     );
     assert_eq!(above, Some(Why::KeepsRunning));
     let beside = of("cd src && timeout 60 npm run watch", Some(package.path()));
@@ -214,7 +452,7 @@ fn installing_and_generating_are_told_from_checking() {
     ] {
         assert!(!generates(&words(text)), "{text}");
     }
-    assert!(leaves_files("npm test -- --coverage"));
-    assert!(!leaves_files("npm test -- --coverage=false"));
-    assert!(!leaves_files("npm test"));
+    assert!(leaves_a_report("npm test -- --coverage"));
+    assert!(!leaves_a_report("npm test -- --coverage=false"));
+    assert!(!leaves_a_report("npm test"));
 }

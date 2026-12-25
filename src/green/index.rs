@@ -89,13 +89,17 @@ impl Seen {
 
 /// What is checked, and where. How the output is shown (`2>&1 | tail -20`) has no part in it.
 pub fn what_of<'a>(cwd: &'a str, command: &'a str) -> (&'a str, &'a str) {
+    (cwd, without_tail(command))
+}
+
+/// A command without how its output is shown.
+pub fn without_tail(command: &str) -> &str {
     let command = command.trim();
     let shown = match command.rsplit_once('|') {
         Some((before, last)) if !before.ends_with('|') && is_plain_tail(last) => before.trim_end(),
         _ => command,
     };
-    let bare = shown.strip_suffix("2>&1").map_or(shown, str::trim_end);
-    (cwd, bare)
+    shown.strip_suffix("2>&1").map_or(shown, str::trim_end)
 }
 
 /// Whether `text` is a `tail` that says at most how many lines it shows.

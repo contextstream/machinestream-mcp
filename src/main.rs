@@ -93,9 +93,18 @@ enum Command {
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
         fresh: bool,
+        /// Say nothing beside the output of a command that ran.
+        #[arg(long)]
+        quiet: bool,
+        /// End with 0 when the service ran the command, and keep its own status under KEY.
+        #[arg(long, value_name = "KEY", hide = true)]
+        taken: Option<String>,
+        /// End with the status that is kept under KEY.
+        #[arg(long, value_name = "KEY", hide = true, conflicts_with = "taken")]
+        status: Option<String>,
         /// The command.
         #[arg(
-            required = true,
+            required_unless_present = "status",
             trailing_var_arg = true,
             allow_hyphen_values = true,
             value_name = "COMMAND"
@@ -280,13 +289,20 @@ fn join_command(words: &[String]) -> String {
 }
 
 /// Answer one hook call from standard input. It comes before every shell command, so nothing
-/// is set up for it that it does not need.
+/// is set up for it that it does not need, and whatever goes wrong in it is no reason to say
+/// a word: the command then runs as it was typed.
 fn answer_hook() {
     let mut call = String::new();
     let read = std::io::stdin()
         .take(MAX_HOOK_CALL)
         .read_to_string(&mut call);
-    if let Some(answer) = read.ok().and_then(|_| routing::claude::answer(&call)) {
+    if read.is_err() {
+        return;
+    }
+    if !config::debug_logging() {
+        std::panic::set_hook(Box::new(|_| {}));
+    }
+    if let Ok(Some(answer)) = std::panic::catch_unwind(|| routing::claude::answer(&call)) {
         println!("{answer}");
     }
 }
@@ -361,9 +377,25 @@ fn main() -> anyhow::Result<()> {
                 )
                 .await
             }
-            Some(Command::Check { fresh, command }) => {
+            Some(Command::Check {
+                status: Some(key), ..
+            }) => routing::cli::status(&key),
+            Some(Command::Check {
+                fresh,
+                quiet,
+                taken,
+                command,
+                ..
+            }) => {
                 if cli.root.is_empty() {
-                    routing::cli::check(&join_command(&command), fresh).await
+                    let command = join_command(&command);
+                    routing::cli::check(routing::cli::CheckArgs {
+                        command,
+                        fresh,
+                        quiet,
+                        taken,
+                    })
+                    .await
                 } else {
                     eprintln!(
                         "check is about the folder it is run in: --root does not go with it."

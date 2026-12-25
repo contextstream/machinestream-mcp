@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::claude::{self, Done, SettingsFile, State};
-use super::memory::{now, Memory, Side};
-use super::{line, purpose, Keep, Machine, Stays, ENV_SWITCH, PROGRAM};
+use super::memory::{self, now, Memory, Side};
+use super::{purpose, Keep, Machine, Session, Stays, ENV_SWITCH, PROGRAM};
 use crate::check::{CheckResult, CheckSpec, RunOptions, NOT_STOOD_BY};
 use crate::cli::{run_there, say, Ended, Voice, EXIT_NOT_RUN};
 use crate::config::{Settings, ENV_LAUNCHER};
@@ -15,15 +15,115 @@ use crate::format;
 use crate::green::{self, GreenStore, Reader};
 use crate::install;
 
+/// Options of `check`.
+#[derive(Debug, Default)]
+pub struct CheckArgs {
+    pub command: String,
+    pub fresh: bool,
+    /// Say nothing beside the output of a command that ran.
+    pub quiet: bool,
+    /// The line goes on with the command itself when this ends with anything but 0. So end
+    /// with 0 when the service ran it, whatever came of it, and keep its own status under this
+    /// key, for [`status`].
+    pub taken: Option<String>,
+}
+
+/// How a command that was handed to `check` came out.
+enum Came {
+    /// It ran, or it was stopped while it did: the status to end with.
+    To(i32),
+    /// The service did not run it.
+    NotRun,
+}
+
 /// `check <command>`: run it remotely, in the folder this process was started in, with its
 /// output as it prints, and end with its own exit status.
 ///
 /// **Nothing is run on this machine**, whatever the command is and however it goes. A client
 /// lets this through without asking, so there must be no way around that, and no option that
 /// makes it about another folder. When the service does not run the command it ends with 75.
-pub async fn check(command: &str, fresh: bool) -> i32 {
+pub async fn check(args: CheckArgs) -> i32 {
+    let slip = match args.taken.as_deref().map(Slip::new) {
+        None => None,
+        Some(Ok(slip)) => Some(slip),
+        // The status could not be told, so nothing is started.
+        Some(Err(_)) => return EXIT_NOT_RUN,
+    };
+    match (run_check(&args).await, slip) {
+        (Came::To(status), None) => status,
+        (Came::To(status), Some(slip)) => match slip.write(status) {
+            Ok(()) => 0,
+            Err(_) => EXIT_NOT_RUN,
+        },
+        (Came::NotRun, slip) => {
+            // Nobody asks for this one.
+            let _ = slip.map(|slip| slip.take());
+            EXIT_NOT_RUN
+        }
+    }
+}
+
+/// `check --status <key>`: the status of the command that was taken under this key.
+pub fn status(key: &str) -> i32 {
+    let status = Slip::at(key).and_then(|slip| slip.take());
+    status.unwrap_or_else(|_| {
+        say("the status of this check is not known any more");
+        1
+    })
+}
+
+/// A key for [`CheckArgs::taken`] that no other line has.
+pub fn new_key() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+/// Where the status of a command waits for the next command of its line.
+struct Slip(PathBuf);
+
+impl Slip {
+    fn at(key: &str) -> std::io::Result<Self> {
+        let plain = (4..=64).contains(&key.len()) && key.chars().all(|c| c.is_ascii_alphanumeric());
+        if !plain {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self(crate::config::cache_dir().join("taken").join(key)))
+    }
+
+    /// One that can be written, which is tried now.
+    fn new(key: &str) -> std::io::Result<Self> {
+        let slip = Self::at(key)?;
+        let folder = slip.0.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(folder)?;
+        // Those whose line was ended before it asked.
+        let old = |path: &Path| {
+            let written = std::fs::metadata(path).and_then(|metadata| metadata.modified());
+            written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > memory::A_DAY))
+        };
+        for entry in std::fs::read_dir(folder)?.flatten() {
+            if old(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        slip.write(EXIT_NOT_RUN)?;
+        Ok(slip)
+    }
+
+    fn write(&self, status: i32) -> std::io::Result<()> {
+        std::fs::write(&self.0, status.to_string())
+    }
+
+    fn take(&self) -> std::io::Result<i32> {
+        let text = std::fs::read_to_string(&self.0)?;
+        let _ = std::fs::remove_file(&self.0);
+        text.parse()
+            .map_err(|_| std::io::ErrorKind::InvalidData.into())
+    }
+}
+
+async fn run_check(args: &CheckArgs) -> Came {
+    let command = args.command.as_str();
     let started = Instant::now();
-    let voice = if stderr_is_read() {
+    let voice = if args.quiet || error_stream() == ErrorStream::Read {
         Voice::Pipe
     } else {
         Voice::Agent
@@ -31,20 +131,15 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
     let folder = match std::env::current_dir() {
         Ok(folder) => folder,
         Err(error) => {
-            say(&format!(
-                "nothing ran: this folder could not be read ({error})"
-            ));
-            return EXIT_NOT_RUN;
+            let why = format!("nothing ran: this folder could not be read ({error})");
+            return not_run(args, voice, &why, None);
         }
     };
     let Some(engine) = Engine::connect(&Settings::resolve(), &folder).await else {
         let why = "this machine is not signed in to MachineStream";
-        super::sent_back(&folder, command, Keep::All, why);
-        return not_run(
-            command,
-            &format!("nothing ran: {why}"),
-            Some("Sign in with: machinestream-mcp login"),
-        );
+        super::sent_back(&folder, command, Keep::All(memory::PAUSE), why);
+        let next = "Sign in with: machinestream-mcp login";
+        return not_run(args, voice, &format!("nothing ran: {why}"), Some(next));
     };
     let spec = CheckSpec {
         command: command.to_string(),
@@ -52,7 +147,7 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
     };
     let options = RunOptions {
         timeout_seconds: None,
-        fresh,
+        fresh: args.fresh,
         local_fallback: false,
         tool: "check",
         green: GreenStore::enabled(),
@@ -61,7 +156,7 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
     };
     let (result, printed) = match run_there(&engine, spec, &options, voice).await {
         Ended::Done { result, printed } => (result, printed),
-        Ended::Stopped(status) => return status,
+        Ended::Stopped(status) => return Came::To(status),
     };
     if !result.ran {
         let why = result.reason.as_deref().unwrap_or("no reason was given");
@@ -71,18 +166,28 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
             _ if printed => format!("that run does not count: {why}"),
             _ => format!("nothing ran: {why}"),
         };
-        return not_run(command, &why, result.next_step.as_deref());
+        // What a person at a shell can do as well, not only an agent with the tools.
+        let next = match result.reason_code {
+            Some("not_signed_in") => Some("Sign in with: machinestream-mcp login"),
+            Some("checks_off") => Some("Turn them on with: machinestream-mcp setup"),
+            _ => result.next_step.as_deref(),
+        };
+        return not_run(args, voice, &why, next);
     }
     super::ran_there(
         &folder,
         command,
         started.elapsed(),
         result.cached,
-        result.built,
+        result.built && result.passed() == Some(true),
     );
     let build = built_there(&folder, command);
     let lines = closing_lines(&result, command, build.as_deref());
-    let most = if voice == Voice::Pipe { 1 } else { lines.len() };
+    let most = match voice {
+        _ if args.quiet => 0,
+        Voice::Pipe => 1,
+        _ => lines.len(),
+    };
     if let Some(report) = result
         .diagnostic_report
         .as_ref()
@@ -91,7 +196,7 @@ pub async fn check(command: &str, fresh: bool) -> i32 {
         eprintln!("{report}");
     }
     lines.iter().take(most).for_each(|line| say(line));
-    result.exit_code.unwrap_or(1)
+    Came::To(result.exit_code.unwrap_or(1))
 }
 
 /// The last build of the checkout of `folder`, when it ran there and `command` is not one. Its
@@ -100,7 +205,7 @@ fn built_there(folder: &Path, command: &str) -> Option<String> {
     let checkout = mcp_client::check_routing::checkout_key(folder);
     let memory = Memory::read();
     let build = memory.build_there(&checkout)?;
-    (!line::builds(command)).then(|| build.to_string())
+    (!purpose::builds(command)).then(|| build.to_string())
 }
 
 /// What is said after the output, the most important first: how it ended, and what an agent
@@ -128,7 +233,7 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
         lines.push(format!(
             "The files it built are there, not here. To build them here: {ENV_SWITCH}=off {command}"
         ));
-    } else if purpose::leaves_files(command) {
+    } else if purpose::leaves_a_report(command) {
         lines.push(format!(
             "The report it wrote is there, not here. To have one here: {ENV_SWITCH}=off {command}"
         ));
@@ -137,44 +242,78 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
 }
 
 /// Say that a command has no result, why, and what to do: the same command typed again is run
-/// here, by the shell it is typed in.
-fn not_run(command: &str, why: &str, next: Option<&str>) -> i32 {
+/// here, by the shell it is typed in. A line that holds the command itself runs it now.
+fn not_run(args: &CheckArgs, voice: Voice, why: &str, next: Option<&str>) -> Came {
+    if args.taken.is_some() {
+        if voice != Voice::Pipe {
+            let why = why.strip_prefix("nothing ran: ").unwrap_or(why);
+            say(&format!("running it here ({})", why.trim_end_matches('.')));
+        }
+        return Came::NotRun;
+    }
     let next = next.map(|next| format!(" {}.", next.trim_end_matches('.')));
-    say(&format!(
-        "{}.{} To run it on this machine, enter it again: {command}",
+    let said = format!(
+        "{}.{} To run it on this machine, enter it again: {}",
         why.trim_end_matches('.'),
-        next.unwrap_or_default()
-    ));
-    EXIT_NOT_RUN
+        next.unwrap_or_default(),
+        args.command
+    );
+    if error_stream() == ErrorStream::Dropped {
+        // Without a word the end of this command could be taken for the check's.
+        println!("machinestream: {said}");
+    } else {
+        say(&said);
+    }
+    Came::NotRun
 }
 
-/// How long a command that was not run there stays here.
+/// How long a command that was not run there stays here, and what stays with it.
 fn how_long(result: &CheckResult) -> Keep {
     match result.reason_code {
         _ if result.lasting => Keep::Command,
         Some("no_snapshot") => Keep::Checkout,
-        Some("declined" | "stream_ended") => Keep::CommandForNow,
-        _ => Keep::All,
+        Some("not_allowed") => Keep::Program,
+        Some("busy") => Keep::All(memory::MOMENT),
+        Some("declined" | "stream_ended" | "secret") => Keep::CommandForNow,
+        _ => Keep::All(memory::PAUSE),
     }
 }
 
-/// Whether something reads what this process says on its error stream (`2>&1 | tail`).
-fn stderr_is_read() -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsFd;
-        use std::os::unix::fs::FileTypeExt;
-        std::io::stderr()
-            .as_fd()
-            .try_clone_to_owned()
-            .map(std::fs::File::from)
-            .and_then(|file| file.metadata())
-            .is_ok_and(|metadata| metadata.file_type().is_fifo())
+/// Where what this process says on its error stream goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorStream {
+    /// To somebody, or into a file.
+    Shown,
+    /// Into a pipe, where something reads it (`2>&1 | tail`).
+    Read,
+    /// Nowhere (`2>/dev/null`).
+    Dropped,
+}
+
+#[cfg(unix)]
+fn error_stream() -> ErrorStream {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|file| file.metadata());
+    let nowhere = std::fs::metadata("/dev/null").map(|null| null.rdev());
+    match (metadata, nowhere) {
+        (Ok(metadata), _) if metadata.file_type().is_fifo() => ErrorStream::Read,
+        (Ok(metadata), Ok(null))
+            if metadata.file_type().is_char_device() && metadata.rdev() == null =>
+        {
+            ErrorStream::Dropped
+        }
+        _ => ErrorStream::Shown,
     }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+}
+
+#[cfg(not(unix))]
+fn error_stream() -> ErrorStream {
+    ErrorStream::Shown
 }
 
 /// What `routing` is to do.
@@ -432,9 +571,13 @@ fn explained(file: &SettingsFile, root: &Path, line: &str) -> Vec<String> {
                 Side::Here => "stays here",
             };
             lines.push(format!("{command}\n  {place}: {}.", route.because()));
+            if route.why == super::Why::Unheard {
+                lines.push("  In a session without permission prompts it goes: there the line holds the command as well, for when MachineStream does not run it.".into());
+            }
         }
     };
-    match machine.hand_over(line, root, PROGRAM, &rules) {
+    // The more careful of the two: a session without permission prompts sends more.
+    match machine.hand_over(line, root, PROGRAM, Session::Asks, &rules) {
         Ok(changed) => {
             each(&changed.checks, &mut lines);
             if file.state() == State::Off {

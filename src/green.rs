@@ -35,7 +35,7 @@ mod tests;
 
 pub use compare::{Change, Left, What};
 pub use git::Head;
-pub use index::{Ask, Choice, Failing, Seen, State};
+pub use index::{without_tail, Ask, Choice, Failing, Seen, State};
 pub use say::{
     before_restore_text, kept_structured, kept_text, last_passed_text, look_schema,
     look_structured, look_text, restored_schema, restored_structured, restored_text, Reader,

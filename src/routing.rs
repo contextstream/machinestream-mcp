@@ -2,13 +2,17 @@
 //!
 //! A client calls this program before it runs a shell line (`claude`, for Claude Code). When
 //! the line holds a check that is better run remotely, the client runs the line with that
-//! check replaced by `machinestream-mcp check '<command>'`. Three rules keep that safe:
+//! check replaced by `machinestream-mcp check '<command>'`. Four rules keep that safe:
 //!
 //! - **`check` runs nothing on this machine.** It runs its command remotely or not at all, so
 //!   the client can let it through without asking, whatever command it is given.
 //! - **The line does what it did.** Only a check is replaced, with the pipes, the
 //!   redirections and the other commands around it as they were ([`line`]). Whatever is not
 //!   understood, or counts on something only this machine has, stays as typed.
+//! - **A check that did not run is never taken for one that ran.** In a session that runs
+//!   everything without asking, the line also holds the command as it was typed, and the shell
+//!   runs it when the service did not. In any other session a check goes only when the line is
+//!   sure to say so ([`Session`]).
 //! - **The person's own rules hold.** A line that a deny or ask rule may mean stays as typed
 //!   ([`rules`]).
 //!
@@ -21,7 +25,9 @@ pub mod line;
 pub mod memory;
 pub mod purpose;
 pub mod rules;
+mod started;
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -86,8 +92,7 @@ impl Switch {
     pub fn on_line(line: &str) -> Option<Self> {
         let own = switches_in(line)
             .last()
-            .copied()
-            .and_then(|(start, end)| Self::of(&line[start + ENV_SWITCH.len() + 1..end]));
+            .and_then(|word| Self::of(&line[word.clone()][ENV_SWITCH.len() + 1..]));
         if own.is_some() {
             own
         } else if command_hints::off_in_command(line) {
@@ -98,31 +103,23 @@ impl Switch {
     }
 }
 
-/// Where `MACHINESTREAM=<value>` stands in `text`, as a word of its own.
-fn switches_in(text: &str) -> Vec<(usize, usize)> {
-    text.match_indices(&format!("{ENV_SWITCH}="))
-        .filter(|(at, _)| {
-            text[..*at]
-                .chars()
-                .next_back()
-                .is_none_or(|before| before.is_whitespace() || ";|&(".contains(before))
-        })
-        .map(|(at, _)| {
-            let length = text[at..]
-                .find(|c: char| c.is_whitespace() || ";|&)".contains(c))
-                .unwrap_or(text.len() - at);
-            (at, at + length)
-        })
-        .collect()
+/// Where `MACHINESTREAM=<value>` is set in `text`, for a command or from there on.
+fn switches_in(text: &str) -> Vec<Range<usize>> {
+    let is_one = |word: &Range<usize>| {
+        let value = text[word.clone()].strip_prefix(ENV_SWITCH);
+        value.is_some_and(|value| value.starts_with('='))
+    };
+    line::variables(text).into_iter().filter(is_one).collect()
 }
 
 /// `command` as the service is to see it: without the switch in front of it.
 fn without_switch(command: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut at = 0;
-    for (start, end) in switches_in(command) {
-        out.push_str(&command[at..start]);
-        at = end + command[end..].len() - command[end..].trim_start().len();
+    for word in switches_in(command) {
+        out.push_str(&command[at..word.start]);
+        let rest = &command[word.end..];
+        at = word.end + rest.len() - rest.trim_start().len();
     }
     out.push_str(&command[at..]);
     out
@@ -153,6 +150,9 @@ pub enum Why {
     ChangesFiles,
     WritesAFile,
     OnlyHere,
+    Secret,
+    /// The rest of its line would take a check that did not run for one that failed.
+    Unheard,
     Formatter,
     BuiltHere,
     /// Something else on its line may want the files it makes.
@@ -212,6 +212,10 @@ impl Route {
             Why::ChangesFiles => "it changes files, and those are here".into(),
             Why::WritesAFile => "it writes a file that is wanted here".into(),
             Why::OnlyHere => "it counts on something only this machine has".into(),
+            Why::Secret => "a secret is typed in front of it, and that is not sent".into(),
+            Why::Unheard => {
+                "the rest of the line goes by its result, and could not tell a check that failed from one that did not run".into()
+            }
             Why::Formatter => "a formatter takes a moment and is about the files here".into(),
             Why::BuiltHere => {
                 "this project was last built here, and the build files there are older".into()
@@ -255,9 +259,15 @@ fn decide(evidence: &Evidence, known: Known) -> Route {
     if evidence.formatter {
         return Route::here(Why::Formatter);
     }
-    // A build and the checks that read its files belong on one side.
+    // A build and the checks that read its files belong on one side. One that takes a moment
+    // here is not worth taking them all along.
     if known.builds {
-        return Route::there(Why::Build);
+        let quick = evidence.here.is_some_and(|here| here <= SMALL);
+        return if quick && known.newest_build != Some(Side::There) {
+            Route::here(Why::Small)
+        } else {
+            Route::there(Why::Build)
+        };
     }
     match known.newest_build {
         Some(Side::There) => return Route::there(Why::BuiltThere),
@@ -295,6 +305,17 @@ fn decide(evidence: &Evidence, known: Known) -> Route {
         Some(_) => Route::there(Why::NotSmall),
         None => Route::there(Why::FirstTime),
     }
+}
+
+/// What a session does with a line before it runs, which decides how a check is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    /// It may ask the person first. `check` alone needs no question, so nothing else is put on
+    /// the line, and a check that the service does not run has to be typed again.
+    Asks,
+    /// It runs every line at once. The command as it was typed stands behind the check, for
+    /// the shell to run when the service does not: the line does what it did either way.
+    RunsAll,
 }
 
 /// Why a line stays as it was typed.
@@ -382,7 +403,7 @@ impl Machine {
         let checkout = check_routing::checkout_key(folder);
         let evidence = check_routing::evidence_with(
             &self.times,
-            command,
+            bare(command),
             &[],
             folder,
             self.path.as_deref(),
@@ -393,8 +414,12 @@ impl Machine {
         );
         let known = Known {
             purpose: purpose::of(command, Some(folder)),
-            kept_here: self.memory.kept_here(&checkout, &key_of(command)).is_some(),
-            builds: line::builds(command),
+            kept_here: self
+                .memory
+                .kept_here(&checkout, &key_of(command))
+                .or_else(|| self.memory.kept_here(&checkout, &key_of_program(command)))
+                .is_some(),
+            builds: purpose::builds(command),
             newest_build: self.memory.newest_build(&checkout),
         };
         decide(&evidence, known)
@@ -408,6 +433,7 @@ impl Machine {
         line: &str,
         cwd: &Path,
         program: &str,
+        session: Session,
         rules: &dyn Fn() -> Rules,
     ) -> Result<Changed, Stays> {
         let switch = Switch::on_line(line).or_else(Switch::in_env);
@@ -425,6 +451,12 @@ impl Machine {
                 Some(Here::FilesWanted) => Route::here(Why::FilesWantedHere),
                 Some(Here::CountsOnIt) => Route::here(Why::OnlyHere),
                 None => self.route(&check.command, &folder(check), switch),
+            };
+            let goes = route.side == Side::There;
+            let route = if goes && session == Session::Asks && !check.heard {
+                Route::here(Why::Unheard)
+            } else {
+                route
             };
             routed.push((check, route));
         }
@@ -458,8 +490,8 @@ impl Machine {
         if rules.keeps_inside(PROGRAM) {
             return Err(Stays::Sandboxed);
         }
-        let line = line::replaced(line, &going, &|command| {
-            format!("{program} check {}", command_hints::shell_quote(command))
+        let line = line::replaced(line, &going, &|check| {
+            carried(program, check, &line[check.span.clone()], session)
         });
         // Also when the person refused this very program.
         if rules.may_mean(&line) {
@@ -472,12 +504,25 @@ impl Machine {
     }
 }
 
+/// What stands on a line for `check`, which was `typed` there.
+fn carried(program: &str, check: &Check, typed: &str, session: Session) -> String {
+    let command = command_hints::shell_quote(&check.command);
+    let quiet = if check.quiet { "--quiet " } else { "" };
+    match session {
+        Session::Asks => format!("{program} check {quiet}{command}"),
+        Session::RunsAll => {
+            let key = cli::new_key();
+            format!("if {program} check {quiet}--taken {key} {command}; then {program} check --status {key}; else {typed}; fi")
+        }
+    }
+}
+
 /// A build and the checks after it belong on one side: the build's files are there. When one
 /// of them has to stay here, they all do; else the checks after the build go where it goes.
 fn keep_together(routed: &mut [(&Check, Route)]) {
     let Some(build) = routed
         .iter()
-        .position(|(check, _)| line::builds(&check.command))
+        .position(|(check, _)| purpose::builds(&check.command))
     else {
         return;
     };
@@ -491,6 +536,8 @@ fn keep_together(routed: &mut [(&Check, Route)]) {
                 | Why::ChangesFiles
                 | Why::WritesAFile
                 | Why::OnlyHere
+                | Why::Secret
+                | Why::Unheard
         )
     };
     let stays = routed[build..].iter().any(|(_, route)| has_to_stay(route));
@@ -536,9 +583,21 @@ fn is_handed_over(line: &str) -> bool {
     })
 }
 
-/// A command as it is remembered: its blanks made one.
+/// A command without how its output is shown (`2>&1 | tail -20`): what is known of the one
+/// holds for the other.
+fn bare(command: &str) -> &str {
+    crate::green::without_tail(command)
+}
+
+/// A command as it is remembered: bare, and its blanks made one.
 pub fn key_of(command: &str) -> String {
-    check_routing::command_key(command).unwrap_or_else(|| command.trim().to_string())
+    let command = bare(command);
+    check_routing::command_key(command).unwrap_or_else(|| command.to_string())
+}
+
+/// Every command of the same program, as it is remembered.
+fn key_of_program(command: &str) -> String {
+    format!("{} *", purpose::program(command))
 }
 
 fn in_a_checkout(folder: &Path) -> bool {
@@ -613,43 +672,60 @@ pub fn ready_again() {
     Memory::change(|memory| memory.go_on(None));
 }
 
-/// Remember that a check ran there, and how long the whole call took.
-pub fn ran_there(folder: &Path, command: &str, took: Duration, cached: bool, builds: bool) {
+/// Remember that a check ran there, and how long the whole call took. `built`: it made files
+/// there that the checks after it may want.
+pub fn ran_there(folder: &Path, command: &str, took: Duration, cached: bool, built: bool) {
     if !cached {
-        check_routing::remember(folder, command, Outcome::RanHosted(took));
+        check_routing::remember(folder, bare(command), Outcome::RanHosted(took));
     }
     let checkout = check_routing::checkout_key(folder);
     Memory::change(|memory| {
         memory.go_on(Some(&checkout));
-        if builds {
+        if built {
             memory.built(&checkout, Side::There, command);
         }
     });
 }
 
-/// How long a check that was not run there stays here.
+/// How long a check that was not run there stays here, and what stays with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
     /// This command, for a day: it would be sent back again.
     Command,
-    /// This command, for a while.
+    /// This command, for a while. When the service says the same of another one, it is about
+    /// more than the command, and everything stays.
     CommandForNow,
+    /// Every command of this program, for a day.
+    Program,
     /// Everything in this checkout, for a while.
     Checkout,
-    /// Everything, for a while.
-    All,
+    /// Everything, for this long.
+    All(Duration),
 }
 
 /// Remember that a check was not run there, so that the next try is made here.
 pub fn sent_back(folder: &Path, command: &str, keep: Keep, why: &str) {
+    if purpose::secret_in(command).is_some() {
+        // It is not handed over again, and it is not written down.
+        return;
+    }
     let checkout = check_routing::checkout_key(folder);
+    let key = key_of(command);
     match keep {
-        Keep::Command => check_routing::remember(folder, command, Outcome::HostRefused),
+        Keep::Command => check_routing::remember(folder, bare(command), Outcome::HostRefused),
         Keep::CommandForNow => Memory::change(|memory| {
-            memory.keep_here(&checkout, &key_of(command), memory::PAUSE, why);
+            if memory.said_of_another(&checkout, &key, why) {
+                memory.pause(None, why, memory::PAUSE);
+            }
+            memory.keep_here(&checkout, &key, memory::PAUSE, why);
         }),
-        Keep::Checkout => Memory::change(|memory| memory.pause(Some(&checkout), why)),
-        Keep::All => Memory::change(|memory| memory.pause(None, why)),
+        Keep::Program => Memory::change(|memory| {
+            memory.keep_here(&checkout, &key_of_program(command), memory::A_DAY, why);
+        }),
+        Keep::Checkout => {
+            Memory::change(|memory| memory.pause(Some(&checkout), why, memory::PAUSE));
+        }
+        Keep::All(time) => Memory::change(|memory| memory.pause(None, why, time)),
     }
 }
 
@@ -663,12 +739,16 @@ pub fn ran_here(machine: &Machine, line: &str, cwd: &Path, took: Duration, passe
     };
     let on_purpose = passed && Switch::on_line(line) == Some(Switch::Off);
     for check in &checks {
+        // A command that holds a secret is not written down.
+        if purpose::secret_in(&check.command).is_some() {
+            continue;
+        }
         let folder = check.folder.clone().unwrap_or_else(|| cwd.to_path_buf());
         if check.alone {
-            check_routing::remember(&folder, &check.command, Outcome::RanHere(took));
+            check_routing::remember(&folder, bare(&check.command), Outcome::RanHere(took));
         }
         let checkout = check_routing::checkout_key(&folder);
-        let built = passed && line::builds(&check.command);
+        let built = passed && purpose::builds(&check.command);
         if built || on_purpose {
             Memory::change(|memory| {
                 if built {

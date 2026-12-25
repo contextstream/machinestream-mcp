@@ -31,6 +31,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
 use crate::engine::Engine;
 use crate::green::{GreenStore, Head, LastPassed, Ran};
+use crate::own_programs;
+use crate::routing::purpose::{masked, secret_in};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
 
 /// One command to run.
@@ -405,6 +407,56 @@ struct Issued {
     on_session: bool,
 }
 
+/// What it means that the API did not take a call. Its messages start with their kind.
+fn not_taken(text: Option<String>) -> TurnedAway {
+    let text = text.unwrap_or_else(|| "the call was not taken".to_string());
+    if text.contains("could not be reached") {
+        // What went wrong comes last, after every layer it went through.
+        let cause = text.rsplit(": ").next().unwrap_or("");
+        let cause = cause.split(" (os error").next().unwrap_or("").trim();
+        let why = format!("MachineStream could not be reached ({cause})");
+        return TurnedAway::new("service_unreachable", why);
+    }
+    let trouble = ["(HTTP 5", "Internal"]
+        .iter()
+        .any(|sign| text.contains(sign));
+    let code = match text.split_once(": ").map(|(kind, _)| kind) {
+        Some("Unauthorized") => "not_signed_in",
+        Some("Forbidden") => "not_allowed",
+        Some("Too many requests") => "busy",
+        Some("Payment required") => "payment_required",
+        Some("Not found" | "Service unavailable") => "service_unreachable",
+        _ if trouble => "service_unreachable",
+        _ => "declined",
+    };
+    let turned = TurnedAway::new(code, text);
+    if code == "not_signed_in" {
+        turned.with_next("Call setup to sign in again.")
+    } else {
+        turned
+    }
+}
+
+/// `data`, the API's answer to a call, with only the tools in it that can be asked for their
+/// version: one that the checkout names a program for is left out ([`own_programs`]).
+fn asking_this_machine(data: &Value, root: &Path) -> Value {
+    let mut data = data.clone();
+    let folder = data
+        .pointer("/stream/request/cwd")
+        .and_then(Value::as_str)
+        .map_or_else(|| root.to_path_buf(), |cwd| root.join(cwd));
+    if let Some(tools) = data
+        .pointer_mut("/stream/request/versions")
+        .and_then(Value::as_array_mut)
+    {
+        tools.retain(|tool| {
+            tool.as_str()
+                .is_some_and(|tool| !own_programs::named_for(tool, &folder))
+        });
+    }
+    data
+}
+
 /// Ask the API for a call.
 async fn ask(
     engine: &Engine,
@@ -431,12 +483,9 @@ async fn ask(
             CREDIT_MESSAGE.trim_end_matches('.').to_string(),
         )
         .with_next(ADD_CREDITS),
-        CallRefusal::Other(result) => TurnedAway::new(
-            "declined",
-            refusal_text(&result)
-                .map(|text| engine.redact(&text))
-                .unwrap_or_else(|| "the call was not taken".to_string()),
-        ),
+        CallRefusal::Other(result) => {
+            not_taken(refusal_text(&result).map(|text| engine.redact(&text)))
+        }
     })?;
     if let Some(grant) = grant {
         grant.learn(&answer);
@@ -565,6 +614,18 @@ async fn remote_attempt(
             *outcome = turned(away.clone());
         }
     };
+    for (outcome, spec) in outcomes.iter_mut().zip(specs) {
+        if let Some(name) = secret_in(&spec.command) {
+            let why = format!(
+                "{name} is set in front of it to what looks like a secret, and that is not sent"
+            );
+            *outcome = turned(TurnedAway::new("secret", why));
+        }
+    }
+    let open: Vec<bool> = outcomes.iter().map(Option::is_none).collect();
+    if !open.contains(&true) {
+        return;
+    }
     let kept = if options.short_lived && !options.fresh && options.timeout_seconds.is_none() {
         engine.kept_check_tool().await
     } else {
@@ -615,7 +676,8 @@ async fn remote_attempt(
         grant_session::USABLE_OVER_S
     };
     let checkout = pending.identity.clone();
-    let calls = specs.iter().enumerate().map(|(index, spec)| {
+    let calls = specs.iter().enumerate().filter(|(index, _)| open[*index]);
+    let calls = calls.map(|(index, spec)| {
         let folder = resolve_cwd(&pending.folder, spec.cwd.as_deref());
         let tool = &tool;
         let identity = pending.identity.clone();
@@ -823,7 +885,8 @@ async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
     call_again: impl FnMut() -> Fut,
 ) -> Result<Outcome, Capture> {
     let index = call.index;
-    let stream = match stream_call(&call.data) {
+    let data = asking_this_machine(&call.data, &snapshot.root);
+    let stream = match stream_call(&data) {
         Ok(stream) => stream,
         Err(message) => {
             return Ok(Outcome::TurnedAway {
@@ -1030,7 +1093,7 @@ fn record(
     store.save(&RunRecord {
         id: result.run_id.clone(),
         tool: tool.to_string(),
-        command: result.command.clone(),
+        command: masked(&result.command),
         cwd: result.cwd.clone(),
         repo: repo.to_string(),
         started_at: started_at.to_string(),
@@ -1323,6 +1386,55 @@ mod tests {
             call_arguments(&tool, "echo hi", "web", &all),
             json!({"command": "echo hi"})
         );
+    }
+
+    #[test]
+    fn a_call_the_api_does_not_take_says_what_it_is_about() {
+        let said = |text: &str| {
+            let turned = not_taken(Some(text.to_string()));
+            (turned.code, turned.reason)
+        };
+        for (text, code) in [
+            ("Unauthorized: unknown key", "not_signed_in"),
+            ("Forbidden: not for this account", "not_allowed"),
+            ("Too many requests: wait a moment.", "busy"),
+            ("Payment required: a bill is due", "payment_required"),
+            ("Service unavailable: back soon", "service_unreachable"),
+            ("check failed (HTTP 502)", "service_unreachable"),
+            ("Bad request: this is not a check", "declined"),
+            ("no kind is given", "declined"),
+        ] {
+            assert_eq!(said(text), (code, text.to_string()));
+        }
+        let (code, reason) = said("check could not be reached: Network error: Connection failed: error sending request for url (https://api.example.test/x): Connection refused (os error 111)");
+        assert_eq!(code, "service_unreachable");
+        assert_eq!(
+            reason,
+            "MachineStream could not be reached (Connection refused)"
+        );
+        let (_, reason) = said("check could not be reached: operation timed out");
+        assert_eq!(
+            reason,
+            "MachineStream could not be reached (operation timed out)"
+        );
+        assert_eq!(not_taken(None).code, "declined");
+    }
+
+    #[test]
+    fn a_tool_the_checkout_answers_for_is_left_out_of_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("api")).unwrap();
+        let toolchain = "[toolchain]\npath = \"/x/rust\"\n";
+        std::fs::write(dir.path().join("api/rust-toolchain.toml"), toolchain).unwrap();
+        let asked = |cwd: &str| {
+            let data = json!({"stream": {"request": {"cwd": cwd, "versions": ["rustc", "node"]}}});
+            asking_this_machine(&data, dir.path())["stream"]["request"]["versions"].clone()
+        };
+        assert_eq!(asked(""), json!(["rustc", "node"]));
+        assert_eq!(asked("api"), json!(["node"]));
+        let without = json!({"stream": {"request": {"cwd": ""}}});
+        assert_eq!(asking_this_machine(&without, dir.path()), without);
     }
 
     #[test]

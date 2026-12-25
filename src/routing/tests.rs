@@ -61,8 +61,13 @@ impl Place {
     }
 
     fn hand_over(&self, line: &str) -> Result<Changed, Stays> {
+        self.hand_over_in(Session::Asks, line)
+    }
+
+    fn hand_over_in(&self, session: Session, line: &str) -> Result<Changed, Stays> {
+        let folder = self.project();
         self.machine
-            .hand_over(line, &self.project(), PROGRAM_PATH, &Rules::default)
+            .hand_over(line, &folder, PROGRAM_PATH, session, &Rules::default)
     }
 
     /// The line as it is run.
@@ -89,7 +94,7 @@ fn a_check_goes_there_the_first_time_and_the_rest_of_the_line_stays() {
     );
     assert_eq!(
         place.becomes("cd web && pytest 2>&1 | tail -5"),
-        "/opt/bin/machinestream-mcp check 'cd web && pytest 2>&1 | tail -5'"
+        "cd web && /opt/bin/machinestream-mcp check 'pytest 2>&1 | tail -5'"
     );
     let root = place.project();
     let line = format!("cd {} && pytest tests/a.py; echo $?", root.display());
@@ -122,20 +127,29 @@ fn it_stays_as_typed_for_a_reason() {
         Err(Stays::HandedOver)
     );
     let elsewhere = place.dir.path().join("elsewhere");
-    assert_eq!(
-        place
-            .machine
-            .hand_over("pytest", &elsewhere, PROGRAM_PATH, &Rules::default),
-        Err(Stays::NotInACheckout)
-    );
+    // Some machines have a repository around their temporary folder.
+    if !in_a_checkout(&elsewhere) {
+        let handed = place.machine.hand_over(
+            "pytest",
+            &elsewhere,
+            PROGRAM_PATH,
+            Session::Asks,
+            &Rules::default,
+        );
+        assert_eq!(handed, Err(Stays::NotInACheckout));
+    }
     let checkout = place.checkout();
-    place.machine.memory.pause(None, "not reachable");
+    place
+        .machine
+        .memory
+        .pause(None, "not reachable", memory::PAUSE);
     assert_eq!(
         place.hand_over("pytest"),
         Err(Stays::Paused("not reachable".into()))
     );
     place.machine.memory.go_on(None);
-    place.machine.memory.pause(Some(&checkout), "too large");
+    let memory = &mut place.machine.memory;
+    memory.pause(Some(&checkout), "too large", memory::PAUSE);
     assert_eq!(
         place.hand_over("pytest"),
         Err(Stays::Paused("too large".into()))
@@ -158,11 +172,13 @@ fn the_persons_own_rules_are_kept() {
     let with = |settings: serde_json::Value| {
         let file = dir.join("settings.json");
         std::fs::write(&file, settings.to_string()).unwrap();
-        place
-            .machine
-            .hand_over("CI=1 pytest tests", &place.project(), PROGRAM_PATH, &|| {
-                Rules::read(std::slice::from_ref(&file))
-            })
+        place.machine.hand_over(
+            "CI=1 pytest tests",
+            &place.project(),
+            PROGRAM_PATH,
+            Session::Asks,
+            &|| Rules::read(std::slice::from_ref(&file)),
+        )
     };
     assert!(with(json!({})).is_ok());
     assert!(with(json!({"permissions": {"deny": ["Bash(git push *)"]}})).is_ok());
@@ -181,11 +197,13 @@ fn the_persons_own_rules_are_kept() {
     std::fs::write(dir.join("settings.json"), "{ broken").unwrap();
     let broken = dir.join("settings.json");
     assert_eq!(
-        place
-            .machine
-            .hand_over("pytest", &place.project(), PROGRAM_PATH, &|| Rules::read(
-                std::slice::from_ref(&broken)
-            )),
+        place.machine.hand_over(
+            "pytest",
+            &place.project(),
+            PROGRAM_PATH,
+            Session::Asks,
+            &|| Rules::read(std::slice::from_ref(&broken))
+        ),
         Err(Stays::Unreadable(broken.clone()))
     );
 }
@@ -241,7 +259,9 @@ fn what_the_service_sent_back_stays_and_what_is_not_here_goes() {
         place.route("absent tests"),
         Route::there(Why::NotInstalledHere)
     );
-    assert_eq!(place.route("ruff format ."), Route::here(Why::Formatter));
+    assert_eq!(place.route("ruff format ."), Route::here(Why::ChangesFiles));
+    let looks = "ruff format --check .";
+    assert_eq!(place.route(looks), Route::here(Why::Formatter));
     place.took("pytest", Outcome::HostRefused);
     assert_eq!(place.route("pytest"), Route::here(Why::SentBack));
     assert!(place.route("pytest tests/a.py").side == Side::There);
@@ -270,9 +290,17 @@ fn the_switch_in_front_of_a_command_is_the_persons_word() {
         without_switch("cd web && MACHINESTREAM=always  X=1 pytest"),
         "cd web && X=1 pytest"
     );
+    for text in [
+        "pytest -k MACHINESTREAM",
+        "pytest -k 'x MACHINESTREAM=a(MACHINESTREAM=b'",
+        "pytest -k 'MACHINESTREAM=off'",
+    ] {
+        assert_eq!(without_switch(text), text);
+        assert_eq!(Switch::on_line(text), None, "{text}");
+    }
     assert_eq!(
-        without_switch("pytest -k MACHINESTREAM"),
-        "pytest -k MACHINESTREAM"
+        Switch::on_line("export MACHINESTREAM=off; pytest"),
+        Some(Switch::Off)
     );
     // What was run here on purpose stays here.
     let checkout = place.checkout();
@@ -281,11 +309,134 @@ fn the_switch_in_front_of_a_command_is_the_persons_word() {
     assert_eq!(place.route("pytest tests"), Route::here(Why::KeptHere));
 }
 
+/// `line` without the keys in it, which are new each time.
+fn without_keys(line: &str) -> String {
+    let key = regex::Regex::new("(--taken|--status) [0-9a-f]{12}").unwrap();
+    key.replace_all(line, "$1 KEY").into_owned()
+}
+
+#[test]
+fn where_nobody_is_asked_the_command_stands_behind_the_check() {
+    let place = Place::new();
+    let line = "cd web && pytest 2>&1 | wc -l || git checkout -- a.py";
+    let changed = place.hand_over_in(Session::RunsAll, line).unwrap().line;
+    assert_eq!(
+        without_keys(&changed),
+        "cd web && if /opt/bin/machinestream-mcp check --quiet --taken KEY 'pytest'; \
+         then /opt/bin/machinestream-mcp check --status KEY; else pytest; fi \
+         2>&1 | wc -l || git checkout -- a.py"
+    );
+    // As it was typed, with a key of its own for each.
+    let line = "pytest \\\n  tests; ls; MACHINESTREAM=on pytest";
+    let changed = place.hand_over_in(Session::RunsAll, line).unwrap().line;
+    assert!(changed.contains("check --taken"), "{changed}");
+    assert!(changed.contains("'pytest tests'; then"), "{changed}");
+    assert!(changed.contains("; else pytest \\\n  tests; fi; ls; if "));
+    assert!(changed.ends_with("; else MACHINESTREAM=on pytest; fi"));
+    let keys = regex::Regex::new("--taken ([0-9a-f]{12})").unwrap();
+    let keys: Vec<&str> = keys
+        .captures_iter(&changed)
+        .map(|found| found.get(1).unwrap().as_str())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
+}
+
+#[test]
+fn where_somebody_may_be_asked_a_check_goes_only_when_it_is_heard() {
+    let place = Place::new();
+    for line in ["pytest 2>&1 | grep -c passed", "pytest || git checkout ."] {
+        assert_eq!(
+            place.hand_over(line),
+            Err(Stays::BetterHere(vec![(
+                "pytest".into(),
+                Route::here(Why::Unheard)
+            )])),
+            "{line}"
+        );
+        assert!(place.hand_over_in(Session::RunsAll, line).is_ok());
+    }
+    // One check on the line may go without the other, but not away from its build.
+    assert_eq!(
+        place.becomes("absent; pytest || git stash"),
+        "/opt/bin/machinestream-mcp check 'absent'; pytest || git stash"
+    );
+    let line = "tool build; pytest || git stash";
+    assert_eq!(place.becomes(line), line);
+}
+
+#[test]
+fn a_secret_is_not_handed_over() {
+    let place = Place::new();
+    let mut hints = place.machine.hints.clone();
+    hints.tools[0].hints.patterns = vec!["^([A-Z_]+=[^ ]+ )*pytest$".into()];
+    let machine = Machine {
+        hints,
+        ..Place::new().machine
+    };
+    let route = |line: &str| {
+        let found = machine.hand_over(
+            line,
+            &place.project(),
+            PROGRAM_PATH,
+            Session::RunsAll,
+            &Rules::default,
+        );
+        match found {
+            Err(Stays::BetterHere(checks)) => checks[0].1.why,
+            other => panic!("{line}: {other:?}"),
+        }
+    };
+    assert_eq!(route("STRIPE_SECRET_KEY=sk_live_4242 pytest"), Why::Secret);
+    assert_eq!(
+        route("MACHINESTREAM=on A_TOKEN=ghp_4242x pytest"),
+        Why::Secret
+    );
+    let kept = Machine {
+        memory: Memory::default(),
+        ..machine
+    };
+    assert!(kept
+        .hand_over(
+            "SECRET_KEY=dummy pytest",
+            &place.project(),
+            PROGRAM_PATH,
+            Session::Asks,
+            &Rules::default
+        )
+        .is_ok());
+}
+
+#[test]
+fn what_is_known_of_a_command_holds_with_a_tail_too() {
+    let mut place = Place::new();
+    place.took("pytest tests", Outcome::HostRefused);
+    let shown = "pytest tests 2>&1 | tail -20";
+    assert_eq!(place.route(shown), Route::here(Why::SentBack));
+    let checkout = place.checkout();
+    let memory = &mut place.machine.memory;
+    memory.keep_here(&checkout, &key_of("pytest a 2>&1"), memory::PAUSE, "x");
+    assert_eq!(place.route("pytest  a"), Route::here(Why::KeptHere));
+    assert_eq!(place.route("pytest b").side, Side::There);
+    // What is said of a program holds for all its commands.
+    let memory = &mut place.machine.memory;
+    memory.keep_here(&checkout, &key_of_program("npx tool x"), memory::PAUSE, "x");
+    assert_eq!(place.route("tool lint"), Route::here(Why::KeptHere));
+    assert_eq!(place.route("CI=1 pytest b").side, Side::There);
+}
+
 #[test]
 fn a_build_and_the_checks_after_it_stay_on_one_side() {
     let mut place = Place::new();
     let checkout = place.checkout();
     assert_eq!(place.route("tool build"), Route::there(Why::Build));
+    // One that takes a moment here takes nothing along.
+    place.took("tool build a", Outcome::RanHere(secs(0.3)));
+    assert_eq!(place.route("tool build a"), Route::here(Why::Small));
+    let memory = &mut place.machine.memory;
+    memory.built(&checkout, Side::There, "tool build a");
+    assert_eq!(place.route("tool build a"), Route::there(Why::Build));
+    place.machine.memory = Memory::default();
     // It was built there: a check here would run on older files, however quick it is.
     place
         .machine
@@ -399,6 +550,8 @@ fn every_reason_reads_as_one() {
         Why::ChangesFiles,
         Why::WritesAFile,
         Why::OnlyHere,
+        Why::Secret,
+        Why::Unheard,
         Why::Formatter,
         Why::BuiltHere,
         Why::FilesWantedHere,

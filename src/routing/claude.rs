@@ -15,7 +15,7 @@ use jsonc_parser::ParseOptions;
 use serde_json::{json, Value};
 
 use super::rules::{self, Rules};
-use super::{Changed, Machine, Memory, Stays, Switch, PROGRAM};
+use super::{Changed, Machine, Memory, Session, Stays, Switch, PROGRAM};
 use crate::config::Settings;
 
 /// Where Claude Code keeps its user-wide files, when that is not `~/.claude`.
@@ -89,7 +89,7 @@ impl SettingsFile {
     /// Whether the ContextStream MCP's own hook hands checks over here.
     pub fn contextstream_does_it(&self) -> bool {
         let text = self.text().ok().flatten().unwrap_or_default();
-        let settings: Value = parse(&text)
+        let settings: Value = parse(rules::without_mark(&text))
             .ok()
             .and_then(|root| root.to_serde_value())
             .unwrap_or_default();
@@ -109,13 +109,21 @@ impl SettingsFile {
     /// Hand checks over from now on, through `program`.
     pub fn turn_on(&self, program: &Path) -> Result<Done, String> {
         let text = self.text().map_err(|error| error.to_string())?;
-        self.write(with_routing(text.as_deref(), &super::shell_word(program))?)
+        // An entry in a file that nobody reads would turn nothing on.
+        if let Some(reason) = text.as_deref().and_then(not_read) {
+            return Err(reason);
+        }
+        let program = super::shell_word(program);
+        self.write(match text {
+            Some(text) => beside_its_mark(&text, |text| with_routing(Some(text), &program))?,
+            None => with_routing(None, &program)?,
+        })
     }
 
     /// Stop it, and leave the file as it was without it.
     pub fn turn_off(&self) -> Result<Done, String> {
         match self.text().map_err(|error| error.to_string())? {
-            Some(text) => self.write(without_routing(&text)?),
+            Some(text) => self.write(beside_its_mark(&text, without_routing)?),
             None => Ok(Done::Already),
         }
     }
@@ -140,6 +148,35 @@ impl SettingsFile {
         write().map_err(|error| error.to_string())?;
         Ok(Done::Written)
     }
+}
+
+/// Change a text and leave the mark at its start, which some editors put there, where it is.
+fn beside_its_mark(
+    text: &str,
+    change: impl Fn(&str) -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    let bare = rules::without_mark(text);
+    let mark = &text[..text.len() - bare.len()];
+    Ok(change(bare)?.map(|changed| format!("{mark}{changed}")))
+}
+
+/// Why Claude Code does not read a settings file with this text: it takes plain JSON only, and
+/// passes over a file with a comment in it as a whole.
+fn not_read(text: &str) -> Option<String> {
+    let text = rules::without_mark(text);
+    let error = serde_json::from_str::<Value>(text).err()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let what = if parse(text).is_ok() {
+        "a comment or a comma too many"
+    } else {
+        "a mistake"
+    };
+    let line = error.line();
+    Some(format!(
+        "Claude Code does not read this file at all, because of {what} at line {line}"
+    ))
 }
 
 /// A settings file as JSON that may hold comments, with every character of it kept.
@@ -181,7 +218,10 @@ fn string_of(node: &CstNode) -> Option<String> {
 }
 
 fn state_of(text: &str) -> State {
-    let root = match parse(text) {
+    if let Some(reason) = not_read(text) {
+        return State::Unreadable(reason);
+    }
+    let root = match parse(rules::without_mark(text)) {
         Ok(root) => root,
         Err(reason) => return State::Unreadable(reason),
     };
@@ -298,15 +338,14 @@ fn without_routing(text: &str) -> Result<Option<String>, String> {
             if ours.is_empty() {
                 continue;
             }
-            for hook in ours {
-                hook.remove();
-            }
             for group in groups.elements() {
-                let empty = group
-                    .as_object()
-                    .and_then(|group| group.array_value("hooks"))
-                    .is_some_and(|hooks| hooks.elements().is_empty());
-                if empty {
+                let hooks = || group.as_object()?.array_value("hooks");
+                let count = hooks().map_or(0, |hooks| hooks.elements().len());
+                for hook in hooks().into_iter().flat_map(|hooks| our_among(&hooks)) {
+                    hook.remove();
+                }
+                // One that is empty now, and was not before.
+                if count > 0 && hooks().is_some_and(|hooks| hooks.elements().is_empty()) {
                     group.remove();
                 }
             }
@@ -350,8 +389,16 @@ fn our_hooks(groups: &CstArray) -> Vec<CstObject> {
         .iter()
         .filter_map(CstNode::as_object)
         .filter_map(|group| group.array_value("hooks"))
-        .flat_map(|hooks| hooks.elements())
-        .filter_map(|hook| hook.as_object())
+        .flat_map(|hooks| our_among(&hooks))
+        .collect()
+}
+
+/// Our hooks among those of a group.
+fn our_among(hooks: &CstArray) -> Vec<CstObject> {
+    hooks
+        .elements()
+        .iter()
+        .filter_map(CstNode::as_object)
         .filter(|hook| {
             hook.get("command")
                 .and_then(|entry| entry.value())
@@ -393,12 +440,14 @@ fn finished(before: &str, root: &CstRootNode) -> Result<Option<String>, String> 
 fn leave_ours_out(settings: &mut Value) {
     if let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
         for groups in hooks.values_mut().filter_map(Value::as_array_mut) {
-            for group in groups.iter_mut() {
-                if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-                    hooks.retain(|hook| !hook["command"].as_str().is_some_and(is_our_hook));
-                }
-            }
-            groups.retain(|group| group["hooks"].as_array().is_none_or(|all| !all.is_empty()));
+            groups.retain_mut(|group| {
+                let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    return true;
+                };
+                let count = hooks.len();
+                hooks.retain(|hook| !hook["command"].as_str().is_some_and(is_our_hook));
+                count == hooks.len() || !hooks.is_empty()
+            });
         }
         hooks.retain(|_, groups| groups.as_array().is_none_or(|all| !all.is_empty()));
     }
@@ -455,10 +504,13 @@ pub fn started_us() -> bool {
     std::env::var_os("CLAUDECODE").is_some()
 }
 
-/// The rules that hold for a session in `project`.
+/// The rules that hold for a session in `project`: those of its settings files, and those the
+/// session above this process was started with.
 pub fn rules_for(project: &Path) -> Rules {
     let config = dirs::home_dir().map_or_else(PathBuf::new, |home| config_dir(&home));
-    Rules::read(&rules::settings_files(&config, project))
+    let mut rules = Rules::read(&rules::settings_files(&config, project));
+    super::started::add_to(&mut rules);
+    rules
 }
 
 /// Answer one hook call: what to print, when there is anything to say.
@@ -495,7 +547,14 @@ fn before(call: &Value, line: &str, cwd: &Path) -> Option<String> {
         }
         rules
     };
-    let Changed { line: new, checks } = match machine.hand_over(line, cwd, &program, &rules) {
+    // A session in this mode runs every line at once.
+    let session = if call["permission_mode"] == "bypassPermissions" {
+        Session::RunsAll
+    } else {
+        Session::Asks
+    };
+    let handed = machine.hand_over(line, cwd, &program, session, &rules);
+    let Changed { line: new, checks } = match handed {
         Ok(changed) => changed,
         Err(stays) => {
             if stays != Stays::NoCheck {

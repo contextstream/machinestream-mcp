@@ -35,14 +35,13 @@ fn a_new_file_holds_the_hooks_and_the_one_permission() {
     assert_eq!(value(&without_routing(&text).unwrap().unwrap()), json!({}));
 }
 
-/// A file as people have them: their own order, comments, hooks and rules.
+/// A file as people have them: their own order and layout, hooks and rules.
 const LIVED_IN: &str = r#"{
-    // what I like
     "theme": "dark",
     "permissions": {
         "deny": ["Bash(rm -rf *)"],
         "allow": [
-            "Bash(npm test *)", // ours too
+            "Bash(npm test *)",
             "Read(./docs/**)"
         ]
     },
@@ -110,6 +109,56 @@ fn a_program_that_moved_is_followed_and_not_added_twice() {
         "Bash('/home/A B/machinestream-mcp' check *)"
     );
     assert_eq!(without_routing(&moved).unwrap().as_deref(), Some(LIVED_IN));
+}
+
+#[test]
+fn a_file_that_claude_code_does_not_read_is_not_said_to_be_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = SettingsFile {
+        path: dir.path().join("settings.json"),
+    };
+    let on = with_routing(Some(LIVED_IN), PROGRAM_PATH).unwrap().unwrap();
+    for (text, what) in [
+        (
+            LIVED_IN.replacen('{', "{\n    // mine", 1),
+            "a comment or a comma too many at line 2",
+        ),
+        (
+            LIVED_IN.replace("\"2\" }\n", "\"2\" },\n"),
+            "a comment or a comma too many at line",
+        ),
+        ("{ \"theme\" }".to_string(), "a mistake at line 1"),
+        (
+            on.replacen('{', "{ // mine", 1),
+            "a comment or a comma too many at line 1",
+        ),
+    ] {
+        std::fs::write(&file.path, &text).unwrap();
+        let said = file.turn_on(Path::new(PROGRAM_PATH)).unwrap_err();
+        assert!(said.contains("does not read this file at all"), "{said}");
+        assert!(said.contains(what), "{said}");
+        assert_eq!(std::fs::read_to_string(&file.path).unwrap(), text);
+        assert!(matches!(file.state(), State::Unreadable(_)));
+    }
+    // What is ours still comes out of it.
+    assert_eq!(file.turn_off(), Ok(Done::Written));
+    let left = std::fs::read_to_string(&file.path).unwrap();
+    assert_eq!(left, LIVED_IN.replacen('{', "{ // mine", 1));
+    // The mark some editors put at the start is no reason.
+    std::fs::write(&file.path, format!("\u{feff}{LIVED_IN}")).unwrap();
+    assert_eq!(file.turn_on(Path::new(PROGRAM_PATH)), Ok(Done::Written));
+    assert_eq!(file.state(), State::On(PathBuf::from(PROGRAM_PATH)));
+    assert_eq!(file.turn_off(), Ok(Done::Written));
+    let left = std::fs::read_to_string(&file.path).unwrap();
+    assert_eq!(left, format!("\u{feff}{LIVED_IN}"));
+}
+
+#[test]
+fn a_group_somebody_left_empty_is_theirs() {
+    let own = r#"{"hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": []}]}}"#;
+    let on = with_routing(Some(own), PROGRAM_PATH).unwrap().unwrap();
+    let off = without_routing(&on).unwrap().unwrap();
+    assert_eq!(value(&off), value(own));
 }
 
 #[test]
