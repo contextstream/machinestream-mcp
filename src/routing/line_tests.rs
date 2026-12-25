@@ -703,8 +703,10 @@ echo $status > "$ROOM/$key"
             );
             let kept = self.dir.path().join("kept");
             std::fs::create_dir_all(&kept).unwrap();
-            let done = std::process::Command::new("bash")
-                .args(["-c", "eval \"$LINE\"; status=$?; pwd; exit $status"])
+            // Claude Code types into bash or zsh, whichever the person has.
+            let shell = std::env::var("ROUTING_SHELL").unwrap_or_else(|_| "bash".into());
+            let done = std::process::Command::new(shell)
+                .args(["-c", "eval \"$LINE\"; ended=$?; pwd; exit $ended"])
                 .current_dir(&folder)
                 .env("LINE", line)
                 .env("PATH", path)
@@ -719,8 +721,9 @@ echo $status > "$ROOM/$key"
                 lines.sort_unstable();
                 lines.join("\n")
             };
-            // Bash names the line it was at, and a command written over two is handed over in one.
-            let place = regex::Regex::new(r"line \d+:").unwrap();
+            // The shell names the line it was at, and a command written over two is handed over
+            // in one.
+            let place = regex::Regex::new(r"(line |zsh:|\(eval\):)(\w+:)?\d+:").unwrap();
             let mut said: Vec<String> = [&done.stdout, &done.stderr]
                 .iter()
                 .flat_map(|bytes| {
