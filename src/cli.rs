@@ -16,6 +16,7 @@ use crate::format;
 use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
 use crate::newer;
+use crate::ready;
 use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
@@ -109,6 +110,7 @@ pub async fn status(root: &Path, json: bool) -> i32 {
         newer::newer()
     );
     status.newer = newer;
+    status.reader = Reader::Person;
     status.sends_checks = routing::claude::sends_checks();
     if status.ready() {
         routing::ready_again();
@@ -681,6 +683,7 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         ),
         (None, None) => {}
     }
+    println!("       {}", ready::state(root));
     if command_hints::switched_off(std::env::var(command_hints::ENV_SWITCH).ok().as_deref()) {
         line(
             false,

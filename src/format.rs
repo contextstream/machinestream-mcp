@@ -101,6 +101,17 @@ pub fn seconds_text(seconds: f64) -> String {
     format!("{seconds:.1} s")
 }
 
+/// Milliseconds that may well be hours: `42 s`, `38 min`, `3 h 12 min`.
+pub fn long_text(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => format!("{} s", ms / 1000),
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
+
 /// The first line of a result: what happened, the exit status, how long, and where.
 pub fn status_line(result: &CheckResult) -> String {
     let timing = result

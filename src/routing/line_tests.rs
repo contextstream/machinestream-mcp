@@ -791,6 +791,12 @@ mod random {
         "echo \"in $(basename \"$PWD\")\"",
         "X=2",
         "export X=3",
+        "export CI=true",
+        "export CI=two TZ=UTC",
+        "export PATH=\"$HOME/none/bin:$PATH\"",
+        "[ -s \"$HOME/none/nvm.sh\" ] && \\. \"$HOME/none/nvm.sh\"",
+        "unset CI",
+        "CI=three",
         "touch made.txt",
         "test -f made.txt",
         "grep -c fix fixed.txt",
@@ -905,7 +911,7 @@ mod random {
             // Says what it was given and where, on both streams, and ends as it is told.
             script(
                 "fixture",
-                "#!/bin/bash\necho \"fixture $* in $(basename \"$PWD\") X=$X\"\necho \"errors of $1\" >&2\n[ \"$1\" = build ] && echo built > built.txt\n[ \"$1\" != fail ]\n",
+                "#!/bin/bash\necho \"fixture $* in $(basename \"$PWD\") X=$X CI=$CI\"\necho \"errors of $1\" >&2\n[ \"$1\" = build ] && echo built > built.txt\n[ \"$1\" != fail ]\n",
             );
             // Runs what it is handed as `check` does, without what only the shell of the line
             // knows. The second sends output and errors as one stream, as the service does, and
@@ -979,6 +985,7 @@ echo $status > "$ROOM/$key"
                 .env("ROOM", kept)
                 .env("SERVICE", service)
                 .env_remove("X")
+                .env_remove("CI")
                 .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
@@ -989,7 +996,7 @@ echo $status > "$ROOM/$key"
             };
             // The shell names the line it was at, and a command written over two is handed over
             // in one.
-            let place = regex::Regex::new(r"(line |zsh:|\(eval\):)(\w+:)?\d+:").unwrap();
+            let place = regex::Regex::new(r"(line |zsh:|\(eval\):)([\w.]+:)?\d+:").unwrap();
             let mut said: Vec<String> = [&done.stdout, &done.stderr]
                 .iter()
                 .flat_map(|bytes| {

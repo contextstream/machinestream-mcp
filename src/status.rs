@@ -1,21 +1,89 @@
 //! "Am I ready, and what will it cost": one read-only look at the account and the checkout.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mcp_client::checkout_snapshot::{CheckoutSnapshot, SnapshotError};
 use mcp_client::remote_checks::{local_language_ids, ProjectLanguages, RemoteChecks};
 use mcp_tools::domains::remote_checks::local_languages;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::config::{self, KeySource, Settings};
 use crate::engine::Engine;
-use crate::format::{age_text, seconds_text};
+use crate::first_check;
+use crate::format::{age_text, long_text, seconds_text};
+use crate::green::Reader;
 use crate::newer;
 use crate::routing;
 use crate::runlog::{RunRecord, RunStore};
 
 /// Runs shown in a status.
 pub const RECENT_RUNS: usize = 5;
+
+/// Where the service adds up what it ran for the account.
+const TIME: &str = "/mcp/hosted-tools/time";
+/// A status does not wait longer than this for it.
+const TIME_WAIT: Duration = Duration::from_secs(3);
+
+/// What MachineStream did for the account in the last seven days, by the service's own count.
+/// Both times were measured. How long another machine would have taken nobody knows, so nothing
+/// here says so.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Week {
+    /// Commands that ran there, and how long they ran.
+    pub ran: u64,
+    pub ran_ms: u64,
+    /// Commands answered from the result of an earlier run, and how long that run had taken.
+    pub repeats: u64,
+    pub repeat_ms: u64,
+}
+
+impl Week {
+    async fn of(engine: &Engine) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Totals {
+            week: Week,
+        }
+        let asked = engine.client.get_once::<Totals>(TIME);
+        let totals = tokio::time::timeout(TIME_WAIT, asked).await.ok()?.ok()?;
+        (totals.week.ran + totals.week.repeats > 0).then_some(totals.week)
+    }
+
+    fn line(&self) -> String {
+        let mut line = "Your last 7 days:".to_string();
+        if self.ran > 0 {
+            line.push_str(&match self.ran {
+                1 => " 1 command".to_string(),
+                count => format!(" {count} commands"),
+            });
+            line.push_str(&format!(
+                " ran on MachineStream, {} in all.",
+                long_text(self.ran_ms)
+            ));
+        }
+        if self.repeats > 0 {
+            let more = if self.ran > 0 { "more" } else { "commands" };
+            line.push_str(&match self.repeats {
+                1 => " One".to_string(),
+                count => format!(" {count}"),
+            });
+            line.push_str(&match (self.repeats, self.ran > 0) {
+                (1, true) => " more was".to_string(),
+                (1, false) => " command was".to_string(),
+                _ => format!(" {more} were"),
+            });
+            line.push_str(" answered from an earlier result");
+            if self.repeat_ms >= 1000 {
+                let again = long_text(self.repeat_ms);
+                line.push_str(&format!(": {again} that did not run again"));
+            }
+            line.push('.');
+        }
+        line
+    }
+}
 
 /// What is known about the folder checks would be about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +162,12 @@ pub struct Status {
     pub api_url: String,
     pub checkout: Checkout,
     pub project: Option<ProjectLanguages>,
-    pub language_ids: Vec<String>,
     pub recent: Vec<RunRecord>,
+    pub week: Option<Week>,
+    /// A check of this very project, when one is known.
+    pub first_check: Option<String>,
+    /// The next step is said in what they can do.
+    pub reader: Reader,
     pub local_fallback: bool,
     /// Whether Claude Code hands the checks it types over by itself. `None` where that says
     /// nothing: without Claude Code, or in another client.
@@ -118,7 +190,7 @@ impl Status {
                 return Account::SignedOut;
             };
             let (me, checks) = tokio::join!(
-                tokio::time::timeout(std::time::Duration::from_secs(8), engine.client.me()),
+                tokio::time::timeout(Duration::from_secs(8), engine.client.me()),
                 engine.refresh_status()
             );
             match checks {
@@ -132,7 +204,13 @@ impl Status {
                 Err(error) => Account::Unreachable(short_error(&engine.redact(&error.to_string()))),
             }
         };
-        let (checkout, account) = tokio::join!(checkout, account);
+        let week = async {
+            match engine {
+                Some(engine) => Week::of(engine).await,
+                None => None,
+            }
+        };
+        let (checkout, account, week) = tokio::join!(checkout, account, week);
         let project = match &account {
             Account::Known { checks, .. } => local_languages(Some(folder), checks),
             _ => None,
@@ -145,8 +223,10 @@ impl Status {
             api_url: settings.api_url.clone(),
             checkout,
             project,
-            language_ids: local_language_ids(folder),
+            first_check: first_check(settings, folder),
             recent,
+            week,
+            reader: Reader::Agent,
             local_fallback: config::local_fallback_enabled(),
             sends_checks: None,
             newer: None,
@@ -165,13 +245,47 @@ impl Status {
         self.checks().is_some_and(|checks| checks.enabled) && self.checkout.snapshot
     }
 
-    /// A command worth trying first in this checkout.
-    pub fn first_check(&self) -> &'static str {
-        first_check_for(&self.language_ids)
-    }
-
     /// What is missing, and the exact step that fixes it.
     pub fn next_step(&self) -> String {
+        match self.reader {
+            Reader::Agent => self.next_call(),
+            Reader::Person => self.next_command(),
+        }
+    }
+
+    /// For a person: what to type.
+    fn next_command(&self) -> String {
+        const SETUP: &str = "machinestream-mcp setup";
+        match &self.account {
+            Account::SignedOut => SETUP.to_string(),
+            Account::Rejected => format!("sign in again with {SETUP}"),
+            Account::Unreachable(_) => {
+                "try again shortly. Until then checks run on this machine, as without MachineStream."
+                    .to_string()
+            }
+            Account::Known { checks, .. } if !checks.enabled && checks.available => {
+                format!("{SETUP} (it shows the price and turns remote checks on after a yes)")
+            }
+            Account::Known { checks, .. } if !checks.enabled => {
+                "remote checks are unavailable for this account, so run checks on this machine."
+                    .to_string()
+            }
+            Account::Known { .. } if !self.checkout.snapshot => {
+                "go to a git repository: a check is about the files of one.".to_string()
+            }
+            Account::Known { .. } => {
+                let first = self.first_check.as_deref().unwrap_or("<command>");
+                let agent = match self.sends_checks {
+                    Some(true) => "nothing is left to set up. To run a check yourself:",
+                    _ => "ask your agent for a check, or run one yourself:",
+                };
+                format!("{agent} machinestream-mcp check '{first}'")
+            }
+        }
+    }
+
+    /// For an agent: what to call.
+    fn next_call(&self) -> String {
         match &self.account {
             Account::SignedOut => "Call setup to sign in.".to_string(),
             Account::Rejected => {
@@ -196,10 +310,7 @@ impl Status {
                     .as_deref()
                     .unwrap_or("no snapshot can be taken here")
             ),
-            Account::Known { .. } => format!(
-                "Call check with a command, for example `{}`.",
-                self.first_check()
-            ),
+            Account::Known { .. } => call_check(self.first_check.as_deref()),
         }
     }
 
@@ -297,10 +408,17 @@ impl Status {
                 "Claude Code: sends the checks it types to MachineStream by itself.".to_string(),
             ),
             Some(false) => lines.push(format!(
-                "Claude Code: runs the checks it types on this machine. The user can have them sent by themselves with: {}",
+                "Claude Code: runs the checks it types on this machine. {} have them sent by themselves with: {}",
+                match self.reader {
+                    Reader::Agent => "The user can",
+                    Reader::Person => "You can",
+                },
                 routing::cli::turn_on_command()
             )),
             None => {}
+        }
+        if let Some(week) = &self.week {
+            lines.push(week.line());
         }
         if !self.recent.is_empty() {
             lines.push("Recent runs, each on the files as they were then:".to_string());
@@ -368,6 +486,12 @@ impl Status {
                 })),
             },
             "local_fallback": self.local_fallback,
+            "last_7_days": self.week.as_ref().map(|week| json!({
+                "ran": week.ran,
+                "ran_seconds": week.ran_ms / 1000,
+                "from_earlier_results": week.repeats,
+                "saved_seconds": week.repeat_ms / 1000,
+            })),
             "claude_code_sends_checks": self.sends_checks,
             "newer_version": self.newer,
             "recent_runs": self.recent.iter().map(|run| json!({
@@ -402,6 +526,7 @@ pub fn output_schema() -> Value {
             "extra_languages": {"type": "array", "items": {"type": "string"}},
             "checkout": {"type": "object"},
             "local_fallback": {"type": "boolean"},
+            "last_7_days": {"anyOf": [{"type": "object"}, {"type": "null"}], "description": "What MachineStream did for the account: commands it ran and for how long, commands answered from an earlier result and how long those had taken. Measured, not compared with another machine."},
             "claude_code_sends_checks": {"anyOf": [{"type": "boolean"}, {"type": "null"}], "description": "Whether checks typed in Claude Code's shell are sent to MachineStream by themselves."},
             "newer_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "A newer version of this server that is out. The user upgrades it."},
             "recent_runs": {"type": "array", "items": {"type": "object"}},
@@ -424,14 +549,35 @@ pub fn language_names(checks: &RemoteChecks) -> (Vec<String>, Vec<String>) {
     (names(false), names(true))
 }
 
-/// A check worth trying first for the languages found in a folder.
-pub fn first_check_for(language_ids: &[String]) -> &'static str {
-    match language_ids.first().map(String::as_str) {
-        Some("rust") => "cargo check",
-        Some("typescript") => "npx tsc --noEmit",
-        Some("python") => "pytest -q",
-        Some("go") => "go vet ./...",
-        _ => "cargo check",
+/// A check worth trying first in `folder`: one of the project's own, else the usual one of its
+/// language. `None` where neither is known.
+pub fn first_check(settings: &Settings, folder: &Path) -> Option<String> {
+    let machine = routing::Machine::read(settings);
+    let takes = |command: &str| match &machine {
+        Some(machine) => machine.takes(command, folder),
+        None => routing::purpose::of(command, Some(folder)).is_none(),
+    };
+    first_check::of(folder, &takes)
+        .or_else(|| usual_check(&local_language_ids(folder)).map(str::to_string))
+}
+
+fn usual_check(language_ids: &[String]) -> Option<&'static str> {
+    language_ids
+        .iter()
+        .find_map(|language| match language.as_str() {
+            "rust" => Some("cargo check"),
+            "typescript" => Some("npx tsc --noEmit"),
+            "python" => Some("pytest -q"),
+            "go" => Some("go vet ./..."),
+            _ => None,
+        })
+}
+
+/// What an agent does next when everything is in place.
+pub fn call_check(first: Option<&str>) -> String {
+    match first {
+        Some(first) => format!("Call check with a command, for example `{first}`."),
+        None => "Call check with a build, a test, a lint or a type check.".to_string(),
     }
 }
 
@@ -487,8 +633,10 @@ mod tests {
                 problem: (!snapshot).then(|| "this folder is not inside a git repository".into()),
             },
             project: None,
-            language_ids: vec!["rust".into()],
+            first_check: Some("cargo check".into()),
             recent: Vec::new(),
+            week: None,
+            reader: Reader::Agent,
             local_fallback: false,
             sends_checks: None,
             newer: None,
@@ -586,11 +734,76 @@ mod tests {
     }
 
     #[test]
-    fn first_checks_follow_the_detected_language() {
-        assert_eq!(first_check_for(&["typescript".into()]), "npx tsc --noEmit");
-        assert_eq!(first_check_for(&["python".into()]), "pytest -q");
-        assert_eq!(first_check_for(&["go".into()]), "go vet ./...");
-        assert_eq!(first_check_for(&[]), "cargo check");
+    fn a_person_reads_what_to_type() {
+        let next = |account: Account, snapshot: bool, sends: Option<bool>| {
+            let mut status = status(account, snapshot);
+            status.reader = Reader::Person;
+            status.sends_checks = sends;
+            let text = status.text();
+            assert!(!text.contains("The user"), "{text}");
+            assert!(!text.contains("Call "), "{text}");
+            text.lines().last().unwrap().to_string()
+        };
+        assert_eq!(
+            next(Account::SignedOut, true, None),
+            "Next: machinestream-mcp setup"
+        );
+        assert!(next(Account::Rejected, true, None).ends_with("machinestream-mcp setup"));
+        assert!(next(known(false, true), true, None).contains("machinestream-mcp setup"));
+        assert!(next(known(true, true), false, None).contains("a git repository"));
+        assert_eq!(
+            next(known(true, true), true, Some(true)),
+            "Next: nothing is left to set up. To run a check yourself: machinestream-mcp check 'cargo check'"
+        );
+        assert_eq!(
+            next(known(true, true), true, Some(false)),
+            "Next: ask your agent for a check, or run one yourself: machinestream-mcp check 'cargo check'"
+        );
+    }
+
+    #[test]
+    fn the_week_says_what_was_measured_and_nothing_more() {
+        let line = |ran, ran_ms, repeats, repeat_ms| {
+            Week {
+                ran,
+                ran_ms,
+                repeats,
+                repeat_ms,
+            }
+            .line()
+        };
+        assert_eq!(
+            line(212, 11_520_000, 41, 2_280_000),
+            "Your last 7 days: 212 commands ran on MachineStream, 3 h 12 min in all. 41 more were answered from an earlier result: 38 min that did not run again."
+        );
+        assert_eq!(
+            line(1, 2_400, 0, 0),
+            "Your last 7 days: 1 command ran on MachineStream, 2 s in all."
+        );
+        assert_eq!(
+            line(3, 65_000, 1, 200),
+            "Your last 7 days: 3 commands ran on MachineStream, 1 min in all. One more was answered from an earlier result."
+        );
+        assert_eq!(
+            line(0, 0, 2, 9_000),
+            "Your last 7 days: 2 commands were answered from an earlier result: 9 s that did not run again."
+        );
+    }
+
+    #[test]
+    fn the_usual_check_follows_the_language() {
+        let usual = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            usual_check(&ids)
+        };
+        assert_eq!(usual(&["typescript"]), Some("npx tsc --noEmit"));
+        assert_eq!(usual(&["python"]), Some("pytest -q"));
+        assert_eq!(usual(&["zig", "go"]), Some("go vet ./..."));
+        assert_eq!(usual(&[]), None);
+        assert_eq!(
+            call_check(None),
+            "Call check with a build, a test, a lint or a type check."
+        );
     }
 
     #[test]

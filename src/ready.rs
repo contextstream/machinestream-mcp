@@ -18,6 +18,7 @@ use mcp_client::check_routing::{checkout_key, Store, EVIDENCE_MAX_AGE};
 use mcp_tools::domains::hosted_tools;
 
 use crate::engine::Engine;
+use crate::format::age_text;
 use crate::own_programs::{checkout_of, main_checkout};
 use crate::routing::memory::{self, Memory};
 
@@ -76,6 +77,23 @@ pub fn take_turn_in(folder: &Path) -> bool {
         .map(|path| Store::read(&path))
         .unwrap_or_default();
     take_turn(&times, &Memory::read(), folder)
+}
+
+/// One line for `doctor`: whether this happens, and when it last did for `folder`.
+pub fn state(folder: &Path) -> String {
+    if switched_off() {
+        return format!("warm start: off ({ENV_SWITCH}=off)");
+    }
+    let last = checkout_of(folder)
+        .and_then(|top| Memory::read().made_ready(&checkout_key(top)))
+        .and_then(|at| chrono::DateTime::from_timestamp(i64::try_from(at).ok()?, 0));
+    match last {
+        Some(at) => format!(
+            "warm start: on, the machine was asked to get ready for this checkout {}",
+            age_text(&at.to_rfc3339(), chrono::Utc::now())
+        ),
+        None => "warm start: on, for checkouts whose checks run on MachineStream".to_string(),
+    }
 }
 
 /// Get the machine ready for the engine's checkout. Whether it is.

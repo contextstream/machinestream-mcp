@@ -134,9 +134,18 @@ async fn status_and_doctor_report_readiness() {
     assert_eq!(value["ready"], true);
     assert_eq!(value["account"], KEY_EMAIL);
 
+    assert_eq!(value["last_7_days"]["ran_seconds"], 7260);
+
+    let ready = run_cli(&sandbox, &fake, Some(KEY), &["status"]).await;
+    let week = "Your last 7 days: 12 commands ran on MachineStream, 2 h 1 min in all. 3 more were answered from an earlier result: 1 min that did not run again.\n";
+    assert!(ready.stdout.contains(week), "{}", ready.stdout);
+    let next = "ask your agent for a check, or run one yourself: machinestream-mcp check '";
+    assert!(ready.stdout.contains(next), "{}", ready.stdout);
+
     let signed_out = run_cli(&sandbox, &fake, None, &["status"]).await;
     assert_eq!(signed_out.code, 1);
-    assert!(signed_out.stdout.contains("Next: Call setup to sign in."));
+    let next = "Next: machinestream-mcp setup\n";
+    assert!(signed_out.stdout.ends_with(next), "{}", signed_out.stdout);
 
     std::fs::write(sandbox.project.join(".env"), "TOKEN=fixture\n").unwrap();
     std::fs::write(sandbox.project.join("notes.txt"), "scratch\n").unwrap();

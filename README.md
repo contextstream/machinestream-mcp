@@ -187,7 +187,7 @@ Am I ready, and what will it cost?
 {}
 ```
 
-Read-only and free. It reports the signed-in account, whether remote checks and the extra languages are on, the credit balance and the price, the languages the account can run, whether this folder is a git checkout a snapshot can be taken of, and the last five runs. When something is missing it names the exact next step.
+Read-only and free. It reports the signed-in account, whether remote checks and the extra languages are on, the credit balance and the price, the languages the account can run, whether this folder is a git checkout a snapshot can be taken of, what ran there for you in the last seven days, and the last five runs. When something is missing it names the exact next step.
 
 ### `setup`
 
@@ -363,7 +363,7 @@ The same binary is a CLI for people and CI.
 ```sh
 machinestream-mcp                      # the MCP server on stdin and stdout
 machinestream-mcp setup                # connect your clients, sign in, get ready
-machinestream-mcp status [--json]      # ready or not, price, balance, recent runs (exit 0 when ready)
+machinestream-mcp status [--json]      # ready or not, price, balance, your last 7 days, recent runs (exit 0 when ready)
 machinestream-mcp run -- cargo test    # run remotely, stream the output, exit with the command's status
 machinestream-mcp check 'cargo test'   # the same, but never on this machine
 machinestream-mcp routing [on|off]     # let Claude Code send the checks it types by itself

@@ -367,6 +367,17 @@ async fn me(headers: HeaderMap) -> Answer {
     }
 }
 
+/// What the account's checks came to, as the service adds it up.
+async fn time(headers: HeaderMap) -> Answer {
+    let span = json!({"ran": 12, "ran_ms": 7_260_000, "repeats": 3, "repeats_matched": 3, "repeat_ms": 61_000, "local": 0});
+    match account_of(&headers) {
+        Some(_) => ok(
+            json!({"since": "2026-01-01T00:00:00Z", "week": span, "month": span, "all": span, "days": []}),
+        ),
+        None => unauthorized(),
+    }
+}
+
 async fn create_key(headers: HeaderMap) -> Answer {
     match account_of(&headers) {
         Some(_) => ok(json!({"id": "key-1", "secret_key": MINTED_KEY})),
@@ -769,6 +780,7 @@ impl Fake {
             )
             .route("/api/v1/mcp/hosted-tools/{name}/call", post(call_tool))
             .route("/api/v1/mcp/hosted-tools/grant", post(grant))
+            .route("/api/v1/mcp/hosted-tools/time", get(time))
             .route("/releases/latest", get(newest_release))
             .route("/api/v1/auth/me", get(me))
             .route("/api/v1/auth/api-keys", post(create_key))

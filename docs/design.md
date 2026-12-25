@@ -4,7 +4,7 @@
 
 `machinestream-mcp` is a small MCP server and CLI whose job is remote checks: run a build, test, lint or type-check command on MachineStream against the exact state of a checkout, and give back the command's own exit code and output. It also keeps the last states that passed, on the user's machine, so that a failure can be traced to what changed and undone.
 
-It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `check`, `routing`, `last-green`, `doctor`, `install`) are the same code paths for people and CI.
+It is one Rust binary. With no arguments it speaks MCP on stdin and stdout. `serve --http` speaks the same protocol over Streamable HTTP. The subcommands (`setup`, `login`, `status`, `run`, `check`, `routing`, `push-checks`, `last-green`, `doctor`, `install`) are the same code paths for people and CI.
 
 ## Why the engine is shared
 

@@ -1121,8 +1121,7 @@ impl MachineStream {
         let project =
             mcp_tools::domains::remote_checks::local_languages(Some(&scope.root), &checks);
         let (_, extra_names) = status::language_names(&checks);
-        let first =
-            status::first_check_for(&mcp_client::remote_checks::local_language_ids(&scope.root));
+        let first = status::first_check(&scope.settings, &scope.root);
 
         // What to change: only what the caller asked for, by name.
         let turn_on = enable == Some(true) && !checks.enabled;
@@ -1247,7 +1246,7 @@ impl MachineStream {
             ));
         }
         let next = if ready {
-            format!("Call check with a command, for example `{first}`.")
+            status::call_check(first.as_deref())
         } else {
             "Start the server inside a git repository, then call check.".to_string()
         };
