@@ -71,6 +71,12 @@ impl There<'_> {
         self.looked_for.as_ref()?.nothing.as_deref()
     }
 
+    /// The time limit that stopped it there.
+    pub fn stopped(&self) -> Option<u64> {
+        let was_stopped = self.looked_for.as_ref()?.was_stopped;
+        self.timeout_seconds.filter(|_| was_stopped)
+    }
+
     fn at(&self, commit: &Commit) -> At {
         let with = self.held.with.clone();
         At {

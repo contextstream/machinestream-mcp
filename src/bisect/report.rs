@@ -43,6 +43,8 @@ pub struct Report {
     pub as_committed: bool,
     /// What was not there on the commit the search began with, when that is why it fails.
     pub nothing: Option<String>,
+    /// That is how it fails: its time limit of so many seconds stopped it.
+    pub stopped: Option<u64>,
     pub took: Duration,
 }
 
@@ -291,15 +293,21 @@ impl Report {
                 commit.text()
             )),
             End::NeverPassed { oldest, before, .. } => {
-                lines.push(match &self.nothing {
-                    Some(why) => format!(
-                        "There was nothing to check for {what} on any commit that was looked at, back to {}: {}.",
-                        oldest.text(),
+                // One that it passes on is on another way, or it would have been the good one.
+                let passes = |one: &&Looked| one.verdict == Verdict::Passes;
+                let beside = self.looked.iter().rfind(passes);
+                let oldest = oldest.text();
+                lines.push(match (&self.nothing, beside) {
+                    (_, Some(beside)) => format!(
+                        "{what} fails on {oldest}, and no commit before that was found that it passes on. It passes on {}, which did not lead there.",
+                        beside.commit.text()
+                    ),
+                    (Some(why), None) => format!(
+                        "There was nothing to check for {what} on any commit that was looked at, back to {oldest}: {}.",
                         why.trim_end_matches('.')
                     ),
-                    None => format!(
-                        "{what} fails on every commit that was looked at, back to {}.",
-                        oldest.text()
+                    (None, None) => format!(
+                        "{what} fails on every commit that was looked at, back to {oldest}."
                     ),
                 });
                 if let Some(before) = before {
@@ -330,6 +338,11 @@ impl Report {
                 "{what} passed once and failed once on exactly the same files, those of {}. So no commit can be found by it.",
                 commit.text()
             )),
+        }
+        if let Some(limit) = self.stopped {
+            lines.push(format!(
+                "How it fails: its time limit of {limit} s stopped it."
+            ));
         }
         if let Some((named, parted)) = &self.parted {
             lines.push(format!(

@@ -43,6 +43,7 @@ fn report(now: DateTime<Utc>) -> Report {
         new_tests: Vec::new(),
         as_committed: false,
         nothing: None,
+        stopped: None,
         looked: vec![
             looked(commit("c", "Add \u{1b}[31mred", "b"), Verdict::Fails),
             looked(start.clone(), Verdict::Passes),
@@ -184,6 +185,12 @@ fn a_report_says_how_else_it_ended() {
         before: Some(commit("9", "Before", "8")),
         is_shallow: false,
     };
+    // It passes on a commit beside those.
+    has(
+        &report.text(Reader::Person, now),
+        &["`cargo test` in api fails on aaaaaaaaaa (Start), and no commit before that was found that it passes on. It passes on aaaaaaaaaa (Start), which did not lead there.\n"],
+    );
+    report.looked[1].verdict = Verdict::Fails;
     let said = report.text(Reader::Agent, now);
     let start = "`cargo test` in api fails on every commit that was looked at, back to aaaaaaaaaa (Start).\n\
          Before that, on 9999999999 (Before), there was nothing to check yet: it has no api.\n\
@@ -264,11 +271,13 @@ fn a_report_says_how_else_it_ended() {
     );
     // Any failure counts, and the search went from where two ways parted.
     report.any_failure = true;
+    report.stopped = Some(5);
     report.parted = Some((commit("5", "Release", "4"), older));
     has(
         &report.text(Reader::Agent, now),
         &[
             "\nIt fails in more than one way on the same files, so any failure counted.\n",
+            "\nHow it fails: its time limit of 5 s stopped it.\n",
             "\n5555555555 (Release) did not lead here, so the search went from where the two ways parted: 7777777777 (Older).\n",
         ],
     );

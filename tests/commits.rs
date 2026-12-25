@@ -629,6 +629,8 @@ async fn a_time_limit_is_no_failure_of_a_commit() {
         &commits[7][..10]
     );
     assert!(found.out.contains(&named), "{}", found.out);
+    let how = "\nHow it fails: its time limit of 6 s stopped it.\n";
+    assert!(found.out.contains(how), "{}", found.out);
 }
 
 /// The service counts the checks of a minute, and a search of quick ones may come to more.

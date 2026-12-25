@@ -157,6 +157,7 @@ pub async fn find(
         cwd: cwd.clone(),
         with,
         nothing: search.judge.nothing().map(str::to_string),
+        stopped: search.judge.stopped(),
         looked: search.looked,
         again: search.again,
         without,
