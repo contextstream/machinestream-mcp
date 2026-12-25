@@ -221,6 +221,11 @@ fn what_only_finds_programs_changes_nothing_for_a_check() {
         "eval $(opam env)",
         "nvm use 22",
         "export PATH=\"$HOME/.bun/bin:$PATH\"",
+        "export NVM_DIR=\"$HOME/.nvm\" && [ -s \"$NVM_DIR/nvm.sh\" ] && \\. \"$NVM_DIR/nvm.sh\"",
+        // The service asks this shell for these.
+        "export CI=true",
+        "export NODE_ENV=test TZ=America/New_York",
+        "export NODE_OPTIONS='--max-old-space-size=4096'",
     ] {
         let line = format!("{before} && fixture pass");
         assert_eq!(marked(&line), format!("{before} && [fixture pass]"));
@@ -253,6 +258,10 @@ fn a_line_that_counts_on_this_shell_or_this_machine_stays_as_typed() {
         "fixture --reporter=json > out.json 2>&1",
         // What came before it is known to this shell alone.
         "export TOKEN=x && fixture pass",
+        "export CI=true DB=x && fixture pass",
+        "export NODE_OPTIONS='--require /home/me/x.js' && fixture pass",
+        "export RUSTFLAGS=\"$FLAGS\"; fixture pass",
+        "\\. ./env.sh && fixture pass",
         "source .env && fixture pass",
         "source ~/.bashrc && fixture pass",
         ". ~/.profile; fixture pass",

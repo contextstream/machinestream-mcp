@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 use super::*;
 
 fn typed(command: &str) -> Option<Why> {
@@ -588,4 +590,73 @@ fn installing_and_generating_are_told_from_checking() {
     assert!(leaves_a_report("npm test -- --coverage"));
     assert!(!leaves_a_report("npm test -- --coverage=false"));
     assert!(!leaves_a_report("npm test"));
+}
+
+#[test]
+fn a_script_of_another_package_is_read_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |file: &str, scripts: serde_json::Value| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = path
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut package = serde_json::json!({"name": name, "scripts": scripts});
+        if file == "package.json" {
+            package["workspaces"] = serde_json::json!(["packages/*"]);
+        }
+        std::fs::write(path, package.to_string()).unwrap();
+    };
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    write(
+        "package.json",
+        serde_json::json!({
+            "lint": "turbo run lint",
+            "test": "npm run test --workspaces --if-present",
+            "types": "npm run types -w web && npm run types -w api",
+            "check": "run-s 'types' lint:api",
+            "lint:api": "npm run lint -w api",
+            "both": "concurrently \"npm run lint -w web\" \"npm run types\"",
+        }),
+    );
+    write(
+        "packages/web/package.json",
+        serde_json::json!({"lint": "eslint . --fix", "test": "vitest run", "types": "tsc --noEmit"}),
+    );
+    write(
+        "packages/api/package.json",
+        serde_json::json!({
+            "lint": "eslint .",
+            "test": "node --test",
+            "types": "tsc --noEmit",
+            "e2e": "docker compose up -d && node --test e2e",
+        }),
+    );
+    let said = |text: &str| of(text, Some(dir.path()));
+    for text in [
+        "npm run lint -w api",
+        "npm test -w web",
+        "npm test",
+        "npm run types",
+        "npm run check",
+        "yarn workspace api lint",
+        "pnpm --filter ./packages/api lint",
+    ] {
+        assert_eq!(said(text), None, "{text}");
+    }
+    for text in [
+        "npm run lint -w web",
+        "npm run lint --workspaces",
+        "pnpm -r lint",
+        "npm run lint",
+        "npm run both",
+    ] {
+        assert_eq!(said(text), Some(Why::ChangesFiles), "{text}");
+    }
+    assert_eq!(said("npm run e2e --workspace=api"), Some(Why::OnlyHere));
+    assert!(!reads_builds("npm run lint -w api", Some(dir.path())));
 }

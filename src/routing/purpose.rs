@@ -10,9 +10,9 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 use mcp_client::frames::env_name_forwardable;
-use serde_json::{Map, Value};
 
 use super::line::{self, is_assignment};
+use super::packages::{self, Package, Script};
 use super::Why;
 use crate::own_programs;
 
@@ -298,22 +298,8 @@ const ONLY_CHECKS: &[&str] = &[
     "pyright",
 ];
 
-/// Programs that run scripts of a package, by their names.
-const RUNS_SCRIPTS: &[&str] = &[
-    "npm",
-    "pnpm",
-    "yarn",
-    "bun",
-    "npm-run-all",
-    "npm-run-all2",
-    "run-s",
-    "run-p",
-    "concurrently",
-    "lerna",
-    "nx",
-    "turbo",
-    "wsrun",
-];
+/// How many scripts are followed from one command at most.
+const MOST_SCRIPTS: usize = 256;
 
 /// Parts of a script's name that say the same, for a script that cannot be read.
 const TELLING_NAMES: &[&str] = &[
@@ -354,8 +340,7 @@ pub fn generates(words: &[&str], folder: Option<&Path>) -> bool {
     let in_a_script = |words: &[&str]| {
         makes_code(words) || (of_files(words).is_some() && !is_check_or_build(words))
     };
-    makes_code(words)
-        || (Script::read(words).is_some() && runs_one(words, folder, &mut Vec::new(), &in_a_script))
+    makes_code(words) || (Script::read(words).is_some() && runs_one(words, folder, &in_a_script))
 }
 
 /// [`generates`] for a text with several commands.
@@ -412,7 +397,7 @@ pub fn finds_programs(words: &[&str]) -> bool {
         ("rbenv", "init"),
     ];
     match words {
-        ["source" | ".", script] => {
+        ["source" | "." | "\\.", script] => {
             let script = unquoted(script);
             SCRIPTS.iter().any(|known| script.ends_with(known))
         }
@@ -428,6 +413,54 @@ pub fn finds_programs(words: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a word of an `export` changes nothing for a check that is sent: it says where programs
+/// are, which the check finds out itself, or it is one of those that the service asks the
+/// session for, and that a check started by the same shell has.
+pub fn goes_along(word: &str) -> bool {
+    const WHERE_PROGRAMS_ARE: &[&str] = &[
+        "ASDF_DATA_DIR",
+        "ASDF_DIR",
+        "BUN_INSTALL",
+        "CARGO_HOME",
+        "DENO_INSTALL",
+        "FNM_DIR",
+        "HOMEBREW_PREFIX",
+        "NVM_DIR",
+        "N_PREFIX",
+        "PATH",
+        "PNPM_HOME",
+        "PYENV_ROOT",
+        "RBENV_ROOT",
+        "RUSTUP_HOME",
+        "SDKMAN_DIR",
+        "VOLTA_HOME",
+    ];
+    const ASKED_FOR: &[&str] = &[
+        "CARGO_INCREMENTAL",
+        "CARGO_TERM_COLOR",
+        "CI",
+        "COLUMNS",
+        "FORCE_COLOR",
+        "LANG",
+        "LC_ALL",
+        "NODE_ENV",
+        "NODE_OPTIONS",
+        "NO_COLOR",
+        "RUSTFLAGS",
+        "RUST_BACKTRACE",
+        "RUST_MIN_STACK",
+        "TERM",
+        "TZ",
+    ];
+    let (name, value) = word.split_once('=').unwrap_or((word, ""));
+    let value = unquoted(value);
+    let is_about_here = value.starts_with(['/', '~'])
+        || [" /", "=/", "$", "`"]
+            .iter()
+            .any(|sign| value.contains(sign));
+    WHERE_PROGRAMS_ARE.contains(&name) || (ASKED_FOR.contains(&name) && !is_about_here)
 }
 
 /// Whether a command puts a project's packages in place, which the service does by itself.
@@ -502,7 +535,7 @@ pub fn builds(text: &str) -> bool {
 /// what it made, a report.
 pub fn makes_files(text: &str, folder: Option<&Path>) -> bool {
     line::commands(text).iter().any(|words| {
-        runs_one(words, folder, &mut Vec::new(), &|words| {
+        runs_one(words, folder, &|words| {
             let tool = tool_words(words);
             let emits = matches!(
                 tool.first(),
@@ -520,7 +553,7 @@ pub fn makes_files(text: &str, folder: Option<&Path>) -> bool {
 pub fn reads_builds(text: &str, folder: Option<&Path>) -> bool {
     let many = folder.is_some_and(is_a_workspace);
     line::commands(text).iter().any(|words| {
-        runs_one(words, folder, &mut Vec::new(), &|words| {
+        runs_one(words, folder, &|words| {
             // What a script runs is asked for itself.
             if words.is_empty()
                 || Script::read(words).is_some_and(|script| !script.is_unknown(folder))
@@ -568,27 +601,32 @@ fn reports(words: &[&str]) -> bool {
 }
 
 /// Whether `is_so` holds for a command, or for one that the script it names runs in turn.
-fn runs_one(
-    words: &[&str],
-    folder: Option<&Path>,
-    seen: &mut Vec<String>,
-    is_so: &dyn Fn(&[&str]) -> bool,
-) -> bool {
-    const MOST: usize = 24;
+fn runs_one(words: &[&str], folder: Option<&Path>, is_so: &dyn Fn(&[&str]) -> bool) -> bool {
     if is_so(words) {
         return true;
     }
     let Some(script) = Script::read(words) else {
         return false;
     };
-    if seen.len() >= MOST || seen.iter().any(|one| one == script.name) {
-        return false;
+    let packages = script.packages(folder).into_iter();
+    let mut open: Vec<(Package, String)> =
+        packages.map(|one| (one, script.name.to_string())).collect();
+    let mut seen: Vec<(PathBuf, String)> = Vec::new();
+    while let Some((package, name)) = open.pop() {
+        let this = (package.folder.clone(), name.clone());
+        if seen.len() >= MOST_SCRIPTS || seen.contains(&this) {
+            continue;
+        }
+        seen.push(this);
+        for words in line::commands(package.script(&name).unwrap_or("")) {
+            if is_so(&words) {
+                return true;
+            }
+            let more = scripts_run_by(&words, &package).into_iter();
+            open.extend(more.map(|(package, name, _)| (package, name)));
+        }
     }
-    seen.push(script.name.to_string());
-    let scripts = script.neighbours(folder).unwrap_or_default();
-    let text = scripts.get(script.name).and_then(Value::as_str);
-    let mut commands = line::commands(text.unwrap_or("")).into_iter();
-    commands.any(|words| runs_one(&words, folder, seen, is_so))
+    false
 }
 
 /// The program a command runs, without what only starts it.
@@ -976,125 +1014,42 @@ fn plain_path(path: &Path) -> PathBuf {
     plain
 }
 
-/// A script a package manager is asked to run.
-struct Script<'a> {
-    name: &'a str,
-    /// What it is given.
-    more: Vec<&'a str>,
-    /// Its package's folder, when the line names one.
-    folder: Option<&'a str>,
-    /// It is another package's, and only the package manager knows where that is.
-    elsewhere: bool,
-}
-
-impl<'a> Script<'a> {
-    fn read(words: &[&'a str]) -> Option<Self> {
-        let mut rest = words.iter().copied().skip_while(|word| is_assignment(word));
-        let mut manager = rest.next()?;
-        if manager == "timeout" {
-            rest.next();
-            manager = rest.next()?;
-        }
-        if manager == "corepack" {
-            manager = rest.next()?;
-        }
-        if !matches!(manager, "npm" | "pnpm" | "yarn" | "bun") {
-            return None;
-        }
-        let mut script = Self {
-            name: "",
-            more: Vec::new(),
-            folder: None,
-            elsewhere: false,
-        };
-        while let Some(word) = rest.next() {
-            let (option, value) = word
-                .split_once('=')
-                .map_or((word, None), |(option, value)| (option, Some(value)));
-            // npm takes its own options after the script's name too, up to a `--`.
-            let its_own = script.name.is_empty() || manager == "npm";
-            match option {
-                "-C" | "--dir" | "--prefix" | "--cwd" if its_own => {
-                    script.folder = value.or_else(|| rest.next());
-                }
-                "-r" | "--recursive" | "-ws" | "--workspaces" if its_own => script.elsewhere = true,
-                "-w" if its_own && manager != "npm" => script.elsewhere = true,
-                "-F" | "--filter" | "-w" | "--workspace" if its_own => {
-                    script.elsewhere = true;
-                    if value.is_none() {
-                        rest.next();
-                    }
-                }
-                "workspace" if script.name.is_empty() => {
-                    script.elsewhere = true;
-                    rest.next();
-                }
-                "--" if manager == "npm" => {
-                    script.more.extend(rest);
-                    break;
-                }
-                _ if !script.name.is_empty() => script.more.push(word),
-                "run" | "run-script" => {}
-                "exec" | "x" | "dlx" => return None,
-                _ if option.starts_with('-') => {}
-                _ => script.name = if word == "t" { "test" } else { word },
-            }
-        }
-        (!script.name.is_empty()).then_some(script)
-    }
-
-    /// Whether nothing can be read of what it runs.
-    fn is_unknown(&self, folder: Option<&Path>) -> bool {
-        self.neighbours(folder)
-            .is_none_or(|scripts| !scripts.contains_key(self.name))
-    }
-
-    /// The scripts of its package: of the nearest `package.json`, as the package manager
-    /// finds it.
-    fn neighbours(&self, folder: Option<&Path>) -> Option<Map<String, Value>> {
-        let folder = folder.filter(|_| !self.elsewhere)?;
-        let folder = self
-            .folder
-            .map_or_else(|| folder.into(), |to| folder.join(to));
-        let text = folder
-            .ancestors()
-            .find_map(|folder| std::fs::read(folder.join("package.json")).ok())?;
-        let package: Value = serde_json::from_slice(&text).ok()?;
-        package.get("scripts")?.as_object().cloned()
-    }
-}
-
 /// What the script it runs says.
 fn of_script(words: &[&str], folder: Option<&Path>) -> Option<Why> {
     let script = Script::read(words)?;
-    match script.neighbours(folder) {
-        Some(scripts) => of_scripts(script.name, &script.more, &scripts, &mut Vec::new()),
-        None => script
+    let packages = script.packages(folder);
+    if packages.is_empty() {
+        return script
             .name
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| TELLING_NAMES.contains(&part))
-            .then_some(Why::OnlyHere),
+            .then_some(Why::OnlyHere);
     }
+    let mut seen = Vec::new();
+    packages
+        .iter()
+        .find_map(|package| of_scripts(script.name, &script.more, package, &mut seen))
 }
 
-/// Go through a script, what runs before and after it, and the scripts it runs in turn.
+/// Go through a script of a package, what runs before and after it, and the scripts it runs in
+/// turn, also those of other packages.
 fn of_scripts(
     name: &str,
     more: &[&str],
-    scripts: &Map<String, Value>,
-    seen: &mut Vec<String>,
+    package: &Package,
+    seen: &mut Vec<(PathBuf, String)>,
 ) -> Option<Why> {
-    const MOST: usize = 24;
-    if seen.len() >= MOST || seen.iter().any(|one| one == name) {
+    let this = (package.folder.clone(), name.to_string());
+    if seen.len() >= MOST_SCRIPTS || seen.contains(&this) {
         return None;
     }
-    seen.push(name.to_string());
+    seen.push(this);
     for part in [
         format!("pre{name}"),
         name.to_string(),
         format!("post{name}"),
     ] {
-        let Some(text) = scripts.get(&part).and_then(Value::as_str) else {
+        let Some(text) = package.script(&part) else {
             continue;
         };
         let commands = line::commands(text);
@@ -1127,27 +1082,63 @@ fn of_scripts(
                     return Some(why);
                 }
             }
-            let runs_scripts = tool_words(&words)
-                .first()
-                .is_some_and(|tool| RUNS_SCRIPTS.contains(tool));
-            for word in words.iter().filter(|_| runs_scripts) {
-                let word = unquoted(word).trim_start_matches("npm:");
-                let named: Vec<&String> = match word.strip_suffix('*') {
-                    Some(start) => scripts
-                        .keys()
-                        .filter(|key| key.starts_with(start))
-                        .collect(),
-                    None => scripts.keys().filter(|key| *key == word).collect(),
-                };
-                for name in named {
-                    if let Some(why) = of_scripts(name, &[], scripts, seen) {
-                        return Some(why);
-                    }
+            for (package, script, more) in scripts_run_by(&words, package) {
+                if let Some(why) = of_scripts(&script, &more, &package, seen) {
+                    return Some(why);
                 }
             }
         }
     }
     None
+}
+
+/// The scripts that a command in a script of `package` runs in turn: whose they are, their
+/// names, and what they are given.
+fn scripts_run_by<'a>(
+    words: &[&'a str],
+    package: &Package,
+) -> Vec<(Package, String, Vec<&'a str>)> {
+    if let Some(script) = Script::read(words) {
+        let packages = script.packages(Some(&package.folder)).into_iter();
+        let has_it = packages.filter(|one| one.scripts.contains_key(script.name));
+        return has_it
+            .map(|one| (one, script.name.to_string(), script.more.clone()))
+            .collect();
+    }
+    let tool = tool_words(words);
+    let Some((name, given)) = tool.split_first() else {
+        return Vec::new();
+    };
+    // Those that run a script of every package, or start several of the same one.
+    let packages = match *name {
+        "turbo" | "lerna" | "nx" | "wsrun" => packages::all_around(&package.folder),
+        "npm-run-all" | "npm-run-all2" | "run-s" | "run-p" | "concurrently" => {
+            vec![package.clone()]
+        }
+        _ => return Vec::new(),
+    };
+    let mut found = Vec::new();
+    for package in packages {
+        for word in given {
+            let word = unquoted(word).trim_start_matches("npm:");
+            // A command of its own, in quotes.
+            let inner: Vec<&'a str> = word.split_whitespace().collect();
+            if inner.len() > 1 {
+                found.extend(scripts_run_by(&inner, &package));
+                continue;
+            }
+            let goes_by = |key: &&String| match word.strip_suffix('*') {
+                Some(start) => key.starts_with(start),
+                None => *key == word,
+            };
+            let keys: Vec<String> = package.scripts.keys().filter(goes_by).cloned().collect();
+            found.extend(
+                keys.into_iter()
+                    .map(|key| (package.clone(), key, Vec::new())),
+            );
+        }
+    }
+    found
 }
 
 #[cfg(test)]

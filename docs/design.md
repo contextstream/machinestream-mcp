@@ -42,6 +42,7 @@ src/
   routing.rs     checks typed in a shell that go to the service by themselves: where each one runs, and why
     line.rs        reading a shell line for its checks, and replacing them in it
     purpose.rs     what a check does beside checking (it fixes, watches, writes a report)
+    packages.rs    whose script a command means, in a repository of many packages
     rules.rs       the person's own deny and ask rules, and a sandbox
     started.rs     the rules a session of Claude Code was started with
     memory.rs      builds, pauses and commands that stay here

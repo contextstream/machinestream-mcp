@@ -23,6 +23,7 @@ pub mod claude;
 pub mod cli;
 pub mod line;
 pub mod memory;
+mod packages;
 pub mod purpose;
 pub mod rules;
 mod started;

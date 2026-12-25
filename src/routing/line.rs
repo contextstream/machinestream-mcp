@@ -730,7 +730,8 @@ fn only_shows(command: &Command, line: &str) -> bool {
 /// starts, code it generates.
 fn changes_the_shell(command: &Command, line: &str, folder: Option<&Path>) -> bool {
     let words = command.plain_words(line);
-    match command.name(line) {
+    // `\. script` is `. script`, whatever that is an alias for.
+    match command.name(line).trim_start_matches('\\') {
         _ if purpose::generates(&words, folder) => true,
         // Where programs are found is seen by the check itself.
         _ if purpose::finds_programs(&words) => false,
@@ -738,11 +739,7 @@ fn changes_the_shell(command: &Command, line: &str, folder: Option<&Path>) -> bo
         | "alias" | "unalias" | "shopt" | "ulimit" | "umask" => true,
         "docker" | "docker-compose" | "podman" | "systemctl" | "service" | "brew" | "supabase"
         | "pg_ctl" => true,
-        "export" => command
-            .words
-            .iter()
-            .skip(1)
-            .any(|word| !line[word.clone()].starts_with("PATH=")),
+        "export" => !words.iter().skip(1).all(|word| purpose::goes_along(word)),
         // `set -a` exports what is set after it; the other options are the shell's own business.
         "set" => command.words.iter().skip(1).any(|word| {
             let word = &line[word.clone()];
