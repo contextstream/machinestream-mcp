@@ -1,4 +1,17 @@
 use super::*;
+use crate::routing::settings::Done;
+
+fn with_routing(text: Option<&str>, program: &str) -> Result<Option<String>, String> {
+    ENTRIES.put_into(text, program)
+}
+
+fn without_routing(text: &str) -> Result<Option<String>, String> {
+    ENTRIES.take_out(text)
+}
+
+fn state_of(text: &str) -> State {
+    ENTRIES.state_of(text)
+}
 
 const PROGRAM_PATH: &str = "/opt/bin/machinestream-mcp";
 
@@ -116,6 +129,7 @@ fn a_file_that_claude_code_does_not_read_is_not_said_to_be_on() {
     let dir = tempfile::tempdir().unwrap();
     let file = SettingsFile {
         path: dir.path().join("settings.json"),
+        entries: &ENTRIES,
     };
     let on = with_routing(Some(LIVED_IN), PROGRAM_PATH).unwrap().unwrap();
     for (text, what) in [
@@ -185,6 +199,7 @@ fn the_file_is_written_whole_with_its_mode_and_through_a_link() {
     std::fs::write(&real, LIVED_IN).unwrap();
     let file = SettingsFile {
         path: dir.path().join("settings.json"),
+        entries: &ENTRIES,
     };
     #[cfg(unix)]
     {
@@ -202,6 +217,7 @@ fn the_file_is_written_whole_with_its_mode_and_through_a_link() {
     }
     let missing = SettingsFile {
         path: dir.path().join("none").join("settings.json"),
+        entries: &ENTRIES,
     };
     assert_eq!(missing.state(), State::Off);
     assert_eq!(missing.turn_off(), Ok(Done::Already));
@@ -214,6 +230,7 @@ fn the_contextstream_mcps_own_hook_is_seen() {
     let dir = tempfile::tempdir().unwrap();
     let file = SettingsFile {
         path: dir.path().join("settings.json"),
+        entries: &ENTRIES,
     };
     assert!(!file.contextstream_does_it());
     let hook = |command: &str| {

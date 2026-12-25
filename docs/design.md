@@ -41,6 +41,9 @@ src/
     say.rs         what it says, as text and as structured content
   routing.rs     checks typed in a shell that go to the service by themselves: where each one runs, and why
     line.rs        reading a shell line for its checks, and replacing them in it
+    ahead.rs       a check that runs before its line does, for a client with a sandbox
+    codex.rs       Codex: its hook, and what that may do outside the sandbox
+    settings.rs    our entries in the settings file of a client
     purpose.rs     what a check does beside checking (it fixes, watches, writes a report)
     packages.rs    whose script a command means, in a repository of many packages
     rules.rs       the person's own deny and ask rules, and a sandbox
@@ -104,7 +107,17 @@ Claude Code calls a hook before it runs a shell line. `machinestream-mcp hook cl
 - **It is quick.** Every shell command waits for the hook. It answers in about 5 milliseconds when nothing on the line can be a check, because it first looks whether a pattern names one of the line's programs, and compiles patterns only then.
 - **The settings file stays the person's.** Entries are added and taken out by editing the text, so order and layout stay, and the result is compared with the original before it is written. Claude Code passes over a file with a comment in it as a whole, so nothing is added to one, and the person is told.
 
-Other clients can change a command in a hook as well, but run it in a sandbox without a network, so this is for Claude Code only.
+## How a check goes from a sandbox
+
+Codex runs commands in a sandbox without a network, so `check` on the line would not get anywhere. Its hooks run outside, may take as long as they want, and may change the command. So `hook codex` runs the check itself, and the line it answers with holds `machinestream-mcp check --status <key> '<command>'` in its place, which prints the kept output, says how it went, and ends with the check's own status. When the service does not run the check, the hook changes nothing.
+
+- **The outcome is known before the line is made.** So none of the care for a check that did not run is needed here: `npm test || git checkout .` is as good as any other line, and so is a `grep -c`.
+- **A check may run before its line only when that makes no difference.** `Lead` in `line.rs` says so: everything in front of it only says something, looks at something, goes to a folder or exports a variable that a check is sent with, and the line comes to the check whatever that says. Several checks go one after another, and one behind an `&&` only when the one before it passed.
+- **A child runs it.** An interrupt ends a hook without a word. The child is in a process group of its own and watches its input, which the hook holds open, so it notices, and stops the run at the service.
+- **It gets the variables that Codex gives its commands.** A hook has those Codex itself was started with, and a command those of the person's shell, of which Codex keeps a snapshot for each session. The `PATH` decides which version a tool is, so it comes from there.
+- **The text of the hook does not change.** Codex keeps a digest of it with the person's approval, and the place of the hook in its list. So ours is added at the end, and leaves an empty group behind when others have come after it.
+
+A fourth random test runs lines so and compares them with the same lines as typed.
 
 ## Decisions
 
@@ -152,6 +165,6 @@ Four pieces live in this repository because the engine keeps its own versions in
 - Unit tests beside the code: result formatting, output bounding, the run store, argument validation, the credit estimate, the configuration writers, the saved login.
 - Integration tests (`tests/`) start the built binary and speak JSON-RPC to it over stdio or HTTP, against a fake API and a fake stream server on localhost. The fakes define generic tools (a `check` whose behaviour is chosen by its command, and an `echo`). They cover listing, catalog tools, a check, the cache, failures, progress, cancellation, turned-away checks, out of credits, signed out, a stream broken mid-run, parallel checks on one snapshot, setup, saved runs, the local fallback, the usage log, going back to the last state that passed, checks that Claude Code sends by itself, the CLI and the HTTP transport.
 - `tests/routing.rs` does what Claude Code does: it calls the hook in the settings, runs the line it gets back in bash, and calls the hooks after it.
-- Three random tests of shell lines are in `routing/line_tests.rs`. They run lines in bash as typed and as changed, and compare what they print, their status, the folder they end in and the files they leave: with the service at work, with a service that runs nothing, and with this program gone. The third looks at lines where a check did not run: it must be heard of, and nothing may happen that does not happen after a check that passed. `ROUTING_ROUNDS=4000 cargo test --lib random` runs more of them, `ROUTING_SEED` starts them elsewhere, and `ROUTING_SHELL=zsh` types them into another shell.
+- Four random tests of shell lines are in `routing/line_tests.rs`. They run lines in bash as typed and as changed, and compare what they print, their status, the folder they end in and the files they leave: with the service at work, with a service that runs nothing, with this program gone, and with the checks run before their line. The third looks at lines where a check did not run: it must be heard of, and nothing may happen that does not happen after a check that passed. `ROUTING_ROUNDS=4000 cargo test --lib random` runs more of them, `ROUTING_SEED` starts them elsewhere, and `ROUTING_SHELL=zsh` types them into another shell.
 - The tests of `green.rs` work on real git checkouts: bytes, modes and links before and after, with the repository's own files compared too. One of them does random things to a checkout and goes back and forth in between. `LAST_GREEN_ROUNDS=500 cargo test --lib no_mixture` runs more of it, and `LAST_GREEN_SEED` starts it elsewhere.
 - A live end-to-end test (`tests/e2e_live.rs`, ignored by default) runs a real check through the stdio interface.

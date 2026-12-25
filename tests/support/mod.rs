@@ -69,6 +69,8 @@ pub struct FakeState {
     pub refuses_calls: Mutex<Option<(u16, &'static str)>>,
     /// The tools whose version the API asks for with a call.
     pub versions: Mutex<Vec<&'static str>>,
+    /// The variables it asks the session for.
+    pub env_names: Mutex<Vec<&'static str>>,
     /// Whether the API vouches for sessions, and what a session does with a call.
     pub sessions: Mutex<Sessions>,
     /// Bodies of requests for such a word.
@@ -322,7 +324,7 @@ async fn call_tool(
                         "timeout_s": arguments.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(60),
                         "wait_s": 5,
                         "versions": state.versions.lock().unwrap().clone(),
-                        "env_names": []
+                        "env_names": state.env_names.lock().unwrap().clone()
                     }
                 }
             }))
@@ -752,6 +754,7 @@ impl Fake {
             asked_for_release: AtomicU64::new(0),
             refuses_calls: Mutex::default(),
             versions: Mutex::default(),
+            env_names: Mutex::default(),
             sessions: Mutex::new(Sessions::Off),
             grants: Mutex::default(),
             sessions_opened: AtomicU64::new(0),

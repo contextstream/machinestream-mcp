@@ -44,6 +44,26 @@ pub struct Check {
     /// A group around it goes into a pipe with its errors: a word more would be read, or
     /// counted, as the check's own.
     pub quiet: bool,
+    /// Its output goes into a pipe or a file: whoever typed that wants little to read.
+    pub filtered: bool,
+    /// Whether it can run before the line does.
+    pub lead: Lead,
+}
+
+/// What stands on a line between a check and the one before it, or the start of the line, as far
+/// as it matters to a check that runs before its line does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lead {
+    /// Nothing that changes what it runs on, and the line comes to it.
+    Clear {
+        /// The variables that are exported on the way, and that a check is sent with.
+        set: Vec<(String, String)>,
+        /// The line comes to it only when the check before it passed.
+        after_a_pass: bool,
+    },
+    /// Something may change a file, keep the line from coming to it, or say something that
+    /// only this shell knows.
+    Matters,
 }
 
 /// What a line says that keeps a check of it on this machine.
@@ -160,6 +180,12 @@ impl Reader {
                     },
                     told: self.told(line, piece),
                     quiet: self.would_be_read(line, piece),
+                    filtered: self.is_filtered(line, piece),
+                    lead: self.lead(
+                        line,
+                        piece,
+                        index.checked_sub(1).map(|before| &found[before].0),
+                    ),
                 })
                 .collect(),
         )
@@ -265,6 +291,103 @@ impl Reader {
         this.then == Then::And
             && this.block == next.block
             && line[this.end..next.start].replace("\\\n", "").trim() == "&&"
+    }
+
+    /// What stands between `piece` and the one before it, or the start of the line.
+    fn lead(&self, line: &str, piece: &Piece, before: Option<&Piece>) -> Lead {
+        let first = &self.pipelines[piece.first];
+        let between = &self.pipelines[before.map_or(0, |one| one.last + 1)..piece.first];
+        let comes = |one: &Pipeline| !one.led && !one.instead && !self.is_in_an_if(one.block);
+        if !comes(first) || !between.iter().all(|one| comes(one) && one.then != Then::Or) {
+            return Lead::Matters;
+        }
+        for one in between {
+            // Its status decides nothing.
+            let either_way = one.then == Then::Next && one.block == first.block;
+            let does_more = |(at, command): (usize, &Command)| {
+                command.only_sets(line, at > 0 || either_way).is_none()
+            };
+            if one.commands.iter().enumerate().any(does_more) {
+                return Lead::Matters;
+            }
+        }
+        // Also what was exported before the check before it.
+        let set: Vec<(String, String)> = self.pipelines[..piece.first]
+            .iter()
+            .enumerate()
+            .filter(|(at, one)| one.commands.len() == 1 && self.share_a_shell(*at, piece.first))
+            .filter_map(|(_, one)| one.commands[0].only_sets(line, true))
+            .flatten()
+            .collect();
+        let Some(before) = before else {
+            return Lead::Clear {
+                set,
+                after_a_pass: false,
+            };
+        };
+        // How the one before it ended may decide whether the line comes to this one. Where a
+        // group begins or ends between the two, that is not followed.
+        let last = &self.pipelines[before.last];
+        let (from, to) = (before.last, piece.first);
+        let written = self.pipelines[before.first..=from]
+            .iter()
+            .flat_map(|one| one.files_written(line));
+        // A file of the project that is written when the line runs was not there for this one.
+        if (from..to).any(|at| self.pipelines[at].block != first.block)
+            || written.into_iter().any(|file| !file.starts_with('/'))
+        {
+            return Lead::Matters;
+        }
+        let in_a_row = (from..to).all(|at| self.pipelines[at].then == Then::And);
+        let ends_the_line = |one: &Command| {
+            let words = one.words_of(line);
+            words.first() == Some(&"set") && words.contains(&"pipefail")
+        };
+        let mut commands = self.pipelines.iter().flat_map(|one| &one.commands);
+        let whole = before.whole || last.commands.len() == 1 || commands.any(ends_the_line);
+        let after_a_pass = in_a_row || self.ends_on_failure;
+        if after_a_pass && !whole {
+            // It ends as its last filter does: `tail` is content with anything, `grep` is not.
+            let filter = last.commands.last().map_or("", |one| one.name(line));
+            if says_no(filter) {
+                return Lead::Matters;
+            }
+        }
+        Lead::Clear {
+            set,
+            after_a_pass: after_a_pass && whole,
+        }
+    }
+
+    /// Whether what the pipeline at `from` exports is there for the one at `to`: a subshell, and
+    /// a group in front of a pipe, keep it to themselves.
+    fn share_a_shell(&self, from: usize, to: usize) -> bool {
+        let has_its_own = |block: usize| {
+            self.blocks[block].kind == Kind::Subshell
+                || self.pipelines.iter().any(|one| one.reads == Some(block))
+        };
+        let mut shell = self.pipelines[from].block;
+        while shell != 0 && !has_its_own(shell) {
+            shell = self.blocks[shell].around;
+        }
+        let mut inner = self.pipelines[to].block;
+        while inner != shell && inner != 0 {
+            inner = self.blocks[inner].around;
+        }
+        inner == shell
+    }
+
+    /// Whether a block is an `if` or a part of one, or stands in such.
+    fn is_in_an_if(&self, block: usize) -> bool {
+        let mut inner = block;
+        while inner != 0 {
+            let block = &self.blocks[inner];
+            if matches!(block.kind, Kind::If | Kind::Condition | Kind::Branch) {
+                return true;
+            }
+            inner = block.around;
+        }
+        false
     }
 
     /// How a line with `piece` on it is honest about a check that did not run. It ends with a
@@ -464,6 +587,14 @@ impl Reader {
             && !(purpose::builds(&piece.command) && self.lets_words_out(line, piece))
     }
 
+    /// Whether the output of `piece` goes through a filter on the line, or into a file.
+    fn is_filtered(&self, line: &str, piece: &Piece) -> bool {
+        let first = &self.pipelines[piece.first];
+        (!piece.whole && first.commands.len() > 1)
+            || first.writes_a_file(line)
+            || self.groups_around(piece).next().is_some()
+    }
+
     /// Whether something on the line may want the files that `build` makes. `in_a_piece` says
     /// which pipelines are checks: those go where the build goes.
     fn wants_files(&self, line: &str, build: &Piece, in_a_piece: &dyn Fn(usize) -> bool) -> bool {
@@ -495,19 +626,8 @@ impl Reader {
 
     /// The files the line itself writes, by a redirection or `tee`.
     fn files_written<'a>(&self, line: &'a str) -> Vec<&'a str> {
-        let commands = || self.pipelines.iter().flat_map(|one| &one.commands);
-        let redirected = commands()
-            .flat_map(|command| &command.redirects)
-            .filter_map(|(_, redirect)| match redirect {
-                Redirect::Out { target, .. } | Redirect::Both { target } => {
-                    Some(&line[target.clone()])
-                }
-                _ => None,
-            });
-        let teed = commands()
-            .filter(|command| command.name(line) == "tee")
-            .flat_map(|command| command.words_of(line).into_iter().skip(1));
-        redirected.chain(teed).collect()
+        let each = |one: &Pipeline| one.files_written(line);
+        self.pipelines.iter().flat_map(each).collect()
     }
 }
 
@@ -642,6 +762,14 @@ fn only_says(name: &str) -> bool {
             | "pwd"
             | "set"
             | "export"
+    )
+}
+
+/// Commands that say no by their status, which is no failure.
+fn says_no(name: &str) -> bool {
+    matches!(
+        name,
+        "test" | "[" | "[[" | "false" | "grep" | "egrep" | "fgrep" | "rg" | "diff" | "cmp"
     )
 }
 
@@ -927,6 +1055,45 @@ impl Command {
             })
     }
 
+    /// The variables it exports, when it does nothing else that a check after it could notice:
+    /// it says something, looks at something, or goes to a folder. `None`: it may do more, or it
+    /// may fail, and that matters unless `either_way`.
+    fn only_sets(&self, line: &str, either_way: bool) -> Option<Vec<(String, String)>> {
+        if self.writes_a_file(line) || runs_another(self, line) || self.output(line).is_none() {
+            return None;
+        }
+        let words = self.plain_words(line);
+        let name = words.first().copied().unwrap_or("");
+        if says_no(name) && !either_way {
+            return None;
+        }
+        // Their scripts can write files, too.
+        let writes = |sign: &str| words.iter().any(|word| word.contains(sign));
+        let given = |word: &&str| {
+            let (name, value) = word.split_once('=')?;
+            purpose::is_asked_for(word).then_some(())?;
+            let value = if value.is_empty() {
+                Some(String::new())
+            } else {
+                literal(value)
+            };
+            Some((name.to_string(), value?))
+        };
+        match name {
+            "export" => words[1..].iter().map(given).collect(),
+            // The output of a group stands for nothing, and `X=1` alone may be exported already.
+            "" => self.words.is_empty().then(Vec::new),
+            "cd" | "echo" | "printf" | "true" | ":" | "pwd" | "date" | "set" => Some(Vec::new()),
+            "awk" if writes(">") || writes("system") || writes("|") => None,
+            "sed" if writes("w ") => None,
+            "tee" | "exit" | "return" => None,
+            _ if says_no(name) || is_filter(name) || purpose::only_looks(&words) => {
+                Some(Vec::new())
+            }
+            _ => None,
+        }
+    }
+
     fn words_of<'a>(&self, line: &'a str) -> Vec<&'a str> {
         self.words.iter().map(|word| &line[word.clone()]).collect()
     }
@@ -1011,6 +1178,26 @@ impl Pipeline {
     /// One command, with no pipe and no redirection.
     fn is_plain(&self) -> bool {
         self.commands.len() == 1 && self.commands[0].redirects.is_empty() && self.reads.is_none()
+    }
+
+    /// The files it writes, by a redirection or `tee`.
+    fn files_written<'a>(&self, line: &'a str) -> Vec<&'a str> {
+        let redirected = self
+            .commands
+            .iter()
+            .flat_map(|command| &command.redirects)
+            .filter_map(|(_, redirect)| match redirect {
+                Redirect::Out { target, .. } | Redirect::Both { target } => {
+                    Some(&line[target.clone()])
+                }
+                _ => None,
+            });
+        let teed = self
+            .commands
+            .iter()
+            .filter(|command| command.name(line) == "tee")
+            .flat_map(|command| command.words_of(line).into_iter().skip(1));
+        redirected.chain(teed).collect()
     }
 
     /// Whether its output gets into a file.

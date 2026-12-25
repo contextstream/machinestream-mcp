@@ -726,6 +726,119 @@ fn a_check_is_alone_when_nothing_else_takes_time() {
 }
 
 #[test]
+fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
+    // Of each check: whether it can (`-` when not), and what is set for it. A `?` in front:
+    // when the one before it passed.
+    let leads = |line: &str| -> Vec<String> {
+        checks(line, Path::new(HERE), &takes)
+            .unwrap()
+            .into_iter()
+            .map(|check| match check.lead {
+                Lead::Matters => "-".to_string(),
+                Lead::Clear { set, after_a_pass } => {
+                    let set: Vec<String> = set
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value}"))
+                        .collect();
+                    format!("{}{}", if after_a_pass { "?" } else { "" }, set.join(" "))
+                }
+            })
+            .collect()
+    };
+    for line in [
+        "fixture a",
+        "fixture a 2>&1 | tail -5",
+        "cd web && fixture a",
+        "(cd web && fixture a)",
+        "{ cd web; fixture a; }",
+        "echo start; ls -la; git status --short; fixture a; rm -rf made",
+        "git diff --stat | tail -3 && fixture a",
+        "cat package.json | head -20; grep -n x src/a.ts; fixture a",
+        "set -e; pwd && fixture a",
+        "sed -n 1,20p src/a.ts && fixture a",
+        "find . -name '*.ts' | wc -l; fixture a || echo failed",
+    ] {
+        assert_eq!(leads(line), [""], "{line}");
+    }
+    assert_eq!(leads("export CI=true && fixture a"), ["CI=true"]);
+    assert_eq!(
+        leads("export NODE_ENV='test' TZ=\"UTC\"; cd web; fixture a"),
+        ["NODE_ENV=test TZ=UTC"]
+    );
+    for line in [
+        // It may change what the check runs on.
+        "rm -rf made; fixture a",
+        "echo x > made.txt; fixture a",
+        "npm ci && fixture a",
+        "git checkout other && fixture a",
+        "sed -i s/a/b/ src/a.ts && fixture a",
+        "sed 's/a/b/w made.txt' src/a.ts; fixture a",
+        "awk '{ print > \"made.txt\" }' src/a.ts; fixture a",
+        "find . -name x -delete; fixture a",
+        "python3 gen.py; fixture a",
+        "echo $(touch made.txt); fixture a",
+        "cat <<'EOF' > made.txt\nx\nEOF\nfixture a",
+        // The line may not come to it.
+        "test -f made.txt && fixture a",
+        "grep -q x src/a.ts && fixture a",
+        "false || fixture a",
+        "ls || exit 1; fixture a",
+        "exit 0; fixture a",
+        "if fixture a; then echo yes; fi",
+        "if true; then fixture a; fi",
+        "false || (fixture a)",
+        // Only the shell knows, or the time is asked for.
+        "X=1; fixture a",
+        "export X=1; fixture a",
+        "export PATH=/opt/bin:$PATH; fixture a",
+        "source ~/.nvm/nvm.sh && fixture a",
+        "time fixture a",
+        "! fixture a",
+    ] {
+        assert_eq!(leads(line), ["-"], "{line}");
+    }
+    for (line, expected) in [
+        ("fixture a; fixture b", ["", ""]),
+        ("fixture a | tail -2; echo; fixture b | tail -2", ["", ""]),
+        ("fixture a | tail -2 && fixture b", ["", ""]),
+        ("fixture a > /tmp/a.log 2>&1; fixture b", ["", ""]),
+        ("fixture a 2>&1 && fixture b", ["", "?"]),
+        ("fixture a 2>&1 && echo ok && fixture b", ["", "?"]),
+        ("fixture a 2>&1 && echo ok; fixture b", ["", ""]),
+        ("set -e; fixture a; fixture b", ["", "?"]),
+        (
+            "set -o pipefail; fixture a | tail -2 && fixture b",
+            ["", "?"],
+        ),
+        ("fixture a | grep x && fixture b", ["", "-"]),
+        ("fixture a || fixture b", ["", "-"]),
+        ("fixture a > a.log 2>&1; fixture b", ["", "-"]),
+        ("fixture a; touch made; fixture b", ["", "-"]),
+        ("(fixture a); fixture b", ["", "-"]),
+        // What is exported holds from there on, and only in its own shell.
+        (
+            "export CI=1; fixture a; export TZ=UTC; fixture b",
+            ["CI=1", "CI=1 TZ=UTC"],
+        ),
+        ("(export CI=1); fixture a | tail -1; fixture b", ["", ""]),
+        (
+            "{ export CI=1; }; fixture a | tail -1; fixture b",
+            ["CI=1", "CI=1"],
+        ),
+        (
+            "{ export CI=1; } | cat; fixture a | tail -1; fixture b",
+            ["", ""],
+        ),
+        (
+            "export CI=1; (export TZ=UTC; fixture a; fixture b)",
+            ["CI=1 TZ=UTC", "CI=1 TZ=UTC"],
+        ),
+    ] {
+        assert_eq!(leads(line), expected, "{line}");
+    }
+}
+
+#[test]
 fn a_very_long_line_is_read_in_no_time() {
     let started = std::time::Instant::now();
     for join in [" && ", " || ", "; ", " | "] {
@@ -950,9 +1063,8 @@ echo $status > "$ROOM/$key"
             Self { dir }
         }
 
-        /// Run `line` in a fresh folder, as a client does: its exit status, its output and
-        /// errors as sorted lines with the folder it ended in, and the files it left.
-        fn run(&self, name: &str, line: &str, service: &str) -> Ran {
+        /// A folder for a line, and the project in it.
+        fn place(&self, name: &str) -> (PathBuf, PathBuf) {
             // Deep enough for every `cd ..` of a line.
             let top = self.dir.path().join(name);
             let folder = top.join("1/2/3/4/5/6/7/8/9/10/11/12/project");
@@ -960,13 +1072,83 @@ echo $status > "$ROOM/$key"
             for place in [&folder, &folder.join("web")] {
                 std::fs::write(place.join("fixed.txt"), "a fixed line\n").unwrap();
             }
-            let path = format!(
-                "{}:{}",
-                self.dir.path().join("bin").display(),
-                std::env::var("PATH").unwrap()
-            );
+            (top, folder)
+        }
+
+        /// A program in `folder`, with what every one of these gets.
+        fn command(&self, program: &str, folder: &Path) -> std::process::Command {
+            let bin = self.dir.path().join("bin");
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
             let kept = self.dir.path().join("kept");
             std::fs::create_dir_all(&kept).unwrap();
+            let mut command = std::process::Command::new(program);
+            command
+                .current_dir(folder)
+                .env("PATH", path)
+                .env("ROOM", kept)
+                .env_remove("X")
+                .env_remove("CI")
+                .stdin(std::process::Stdio::null());
+            command
+        }
+
+        /// Run what can be run of `line` before it is, as a hook does outside the sandbox of
+        /// its client, and make the line that shows it.
+        fn ahead(&self, name: &str, line: &str, one_stream: bool) -> Option<String> {
+            let (_, project) = self.place(name);
+            let mut taken: Vec<(Check, String)> = Vec::new();
+            let mut passed = None;
+            for (at, check) in checks(line, Path::new(HERE), &takes)?
+                .into_iter()
+                .enumerate()
+            {
+                let Lead::Clear { set, after_a_pass } = &check.lead else {
+                    break;
+                };
+                if *after_a_pass && passed != Some(true) {
+                    break;
+                }
+                let inside = check.folder.as_ref()?.strip_prefix(HERE).ok()?;
+                let folder = project.join(inside);
+                if !folder.is_dir() {
+                    break;
+                }
+                let not_by_this_stand_in = line.contains("pipefail") && check.command.contains('|');
+                if check.here.is_some() || not_by_this_stand_in {
+                    // It runs in its place on the line.
+                    passed = None;
+                    continue;
+                }
+                let key = format!("{name}-{at}");
+                let program = self
+                    .dir
+                    .path()
+                    .join("bin")
+                    .join(stand_in(&check, one_stream));
+                let status = self
+                    .command(program.to_str().unwrap(), &folder)
+                    .args(["check", "--hold", "--taken", &key, &check.command])
+                    .envs(set.iter().map(|(name, value)| (name, value)))
+                    .status();
+                assert!(status.unwrap().success());
+                let status = std::fs::read_to_string(self.dir.path().join("kept").join(&key));
+                passed = Some(status.unwrap().trim() == "0");
+                taken.push((check, key));
+            }
+            let all: Vec<Check> = taken.iter().map(|(check, _)| check.clone()).collect();
+            (!all.is_empty()).then(|| {
+                replaced(line, &all, &|check| {
+                    let key = taken.iter().find(|(one, _)| one.span == check.span);
+                    let program = stand_in(check, one_stream);
+                    format!("{program} check --status {}", key.unwrap().1)
+                })
+            })
+        }
+
+        /// Run `line` in a fresh folder, as a client does: its exit status, its output and
+        /// errors as sorted lines with the folder it ended in, and the files it left.
+        fn run(&self, name: &str, line: &str, service: &str) -> Ran {
+            let (top, folder) = self.place(name);
             // Claude Code types into bash or zsh, whichever the person has, and puts an `&&`
             // behind the line. A `set -e` on it does nothing then. For bash it is left out, so
             // that it does. (On its own zsh takes `{ …; } && x` and `{ …; } && if …` for two
@@ -977,16 +1159,11 @@ echo $status > "$ROOM/$key"
             } else {
                 "trap pwd EXIT; eval \"$LINE\""
             };
-            let done = std::process::Command::new(&shell)
+            let done = self
+                .command(&shell, &folder)
                 .args(["-c", run])
-                .current_dir(&folder)
                 .env("LINE", line)
-                .env("PATH", path)
-                .env("ROOM", kept)
                 .env("SERVICE", service)
-                .env_remove("X")
-                .env_remove("CI")
-                .stdin(std::process::Stdio::null())
                 .output()
                 .unwrap();
             let sorted = |text: &str| {
@@ -1099,6 +1276,33 @@ echo $status > "$ROOM/$key"
         assert!(
             handed >= rounds / 5,
             "{handed} of {rounds} lines were changed"
+        );
+    }
+
+    /// A client with a sandbox has a check run before its line. That has to come out as if it
+    /// had run in its place.
+    #[test]
+    fn a_check_that_runs_before_its_line_comes_out_as_in_its_place() {
+        let room = Room::new();
+        let mut changed = 0;
+        for (seed, line, _, one_stream) in lines() {
+            // What it builds is there, and the stand-in leaves it here before its time.
+            if line.contains("fixture build") {
+                continue;
+            }
+            let name = format!("{seed}-ahead");
+            let Some(shown) = room.ahead(&name, &line, one_stream) else {
+                continue;
+            };
+            changed += 1;
+            let before = room.run(&format!("{seed}-typed"), &line, "");
+            let after = room.run(&name, &shown, "");
+            assert_eq!(after, before, "{}", again(seed, &line, &shown));
+        }
+        let rounds = number("ROUTING_ROUNDS", 250);
+        assert!(
+            changed >= rounds / 12,
+            "{changed} of {rounds} lines were changed"
         );
     }
 

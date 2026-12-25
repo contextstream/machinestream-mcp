@@ -33,7 +33,7 @@ curl -fsSL https://machinestream.io/install.sh | sh
 irm https://machinestream.io/install.ps1 | iex
 ```
 
-The installer puts one binary on your machine, connects the MCP clients you pick, signs you in, and shows the price before anything is turned on. In Claude Code you then work as usual: [the checks it types run remotely by themselves](#claude-code-checks-go-there-by-themselves). In any other agent, say: **"Run my tests with MachineStream."**
+The installer puts one binary on your machine, connects the MCP clients you pick, signs you in, and shows the price before anything is turned on. In [Claude Code](#claude-code-checks-go-there-by-themselves) and [Codex](#codex-checks-go-there-by-themselves-too) you then work as usual: the checks they type run remotely by themselves. In any other agent, say: **"Run my tests with MachineStream."**
 
 <br>
 
@@ -69,7 +69,7 @@ That is a real result: an uncommitted edit, checked remotely, with the compiler 
 
 - **Exact.** A check sees your working tree as it is now, not your last commit.
 - **Ready.** When a session starts, or an agent comes back after a break, the machine wakes and takes your project over in the background. The first check does not wait for that.
-- **By itself.** Claude Code goes on typing `npm test`. A small hook sends it there, with no tool to remember and no permission question.
+- **By itself.** Claude Code and Codex go on typing `npm test`. A small hook sends it there, with no tool to remember.
 - **Honest.** When the service cannot run a command faithfully it says so, and the command runs on your machine as it always did.
 - **Free to repeat.** The same command on unchanged files comes back from the cache at no cost.
 - **A way back.** The files of each passing check are kept on your machine, uncommitted work included. When something fails that passed before, the result names the files changed since, and [one step puts them back](#last_green).
@@ -80,7 +80,7 @@ The two commands at the top are all most people need. Each one:
 
 1. downloads the binary for your machine from this repository's [releases](https://github.com/contextstream/machinestream-mcp/releases) and checks it against the release's SHA-256 checksums;
 2. installs it for your user, without `sudo` or administrator rights (`~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\MachineStream\bin` on Windows);
-3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself, and offers to run a first check of the project you are in, at the price it names.
+3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code and Codex may send their checks by themselves, and offers to run a first check of the project you are in, at the price it names.
 
 Run either command again to upgrade. You need git, and a ContextStream account (free to start; MachineStream runs through it).
 
@@ -150,6 +150,23 @@ MACHINESTREAM=off npm test                   # keep one command here
 ```
 
 It adds three hooks and one permission to `~/.claude/settings.json` and changes nothing else in that file. A check it sends costs what any check costs. If you use the ContextStream MCP, its own hook already does this, and `setup` leaves it to that one.
+
+## Codex: checks go there by themselves too
+
+Codex runs commands in a sandbox without a network, so a check cannot go from there. Its hooks run outside the sandbox. So on macOS and Linux, `setup` offers a hook that runs a typed check on MachineStream *before* its line does. Codex waits for it, and then runs the line in its sandbox as always, with a command in the check's place that shows the output and ends with the exit status:
+
+```text
+> npm test 2>&1 | tail -3
+  machinestream-mcp check --status 601d0fa1e1e8 'npm test' | tail -3
+```
+
+- **You approve it once.** Codex asks about every new hook when it starts next. Until you trust this one, Codex runs its checks as typed.
+- **What MachineStream does not run stays as typed.** It runs in the sandbox, as it would without this program.
+- **Only what comes out the same goes.** A check runs before its line only when nothing in front of it could change a file, or keep the line from coming to it. `cd web && npm test` goes, `npm install zod && npm test` stays.
+- **Codex's approvals and your rules hold.** The changed line is judged by Codex as any other. A command that one of your `prefix_rule`s forbids, or asks about, is left to Codex.
+- **An interrupt ends the run**, there too.
+
+`machinestream-mcp routing` shows both clients, and `routing on codex` or `routing off codex` is about this one alone. It adds one hook to `~/.codex/hooks.json`. What that hook may do outside the sandbox is in [SECURITY.md](SECURITY.md).
 
 ## The tools
 
@@ -270,7 +287,7 @@ They use the same account and the same service. Pick by how much you want.
 | --- | --- | --- |
 | What it is | Remote checks, and the way back to the last state that passed | The context platform for AI agents. It includes MachineStream |
 | Remote builds, tests, lints and type checks | Yes | Yes |
-| Claude Code's checks go there by themselves | Yes, when you say so | Yes |
+| Checks an agent types go there by themselves | In Claude Code and Codex, when you say so | In Claude Code |
 | Names what changed since a check last passed, and goes back to it | Yes | No |
 | Finds the right files and recalls saved decisions | No | Yes |
 | Tools your agent sees | Seven | The full ContextStream set |
@@ -304,7 +321,7 @@ machinestream-mcp doctor --explain-upload
 
 **Sent ahead of a check, so that the first one does not wait**
 
-- The same snapshot without a command, for a checkout whose checks ran remotely in the last seven days: when a client starts a session there, and when Claude Code types a command after a break of more than ten minutes. The machine wakes, takes the checkout over and installs its packages. This happens once at most between two checks, once for a new worktree of such a repository, and costs nothing. In Claude Code it does not happen where no check may go: where a deny or ask rule of yours is about it, or, for the commands it types, in its sandbox. `MACHINESTREAM_PREPARE=off` never does it, nor does `MACHINESTREAM=off`, and `routing off` ends it until the next check that you or your agent send.
+- The same snapshot without a command, for a checkout whose checks ran remotely in the last seven days: when a client starts a session there, and when Claude Code or Codex types a command after a break of more than ten minutes. The machine wakes, takes the checkout over and installs its packages. This happens once at most between two checks, once for a new worktree of such a repository, and costs nothing. In Claude Code it does not happen where no check may go: where a deny or ask rule of yours is about it, or, for the commands it types, in its sandbox. `MACHINESTREAM_PREPARE=off` never does it, nor does `MACHINESTREAM=off`, and `routing off` ends it until the next check that you or your agent send.
 
 **Asked at most once a day, when you or your agent look at the status**
 
@@ -366,7 +383,7 @@ machinestream-mcp setup                # connect your clients, sign in, get read
 machinestream-mcp status [--json]      # ready or not, price, balance, your last 7 days, recent runs (exit 0 when ready)
 machinestream-mcp run -- cargo test    # run remotely, stream the output, exit with the command's status
 machinestream-mcp check 'cargo test'   # the same, but never on this machine
-machinestream-mcp routing [on|off]     # let Claude Code send the checks it types by itself
+machinestream-mcp routing [on|off]     # let Claude Code and Codex send the checks they type by themselves
 machinestream-mcp last-green           # the last state that passed, and the files changed since
 machinestream-mcp last-green diff      # the changes themselves, as a patch
 machinestream-mcp last-green restore   # go back to it (it asks first; undo brings your files back)
@@ -381,7 +398,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 
 `run` falls back to this machine when the command is not run remotely, as the shell would have run it. `--no-local` exits with status 75 instead, and so does `check`, which is about the folder it is called in and takes no other.
 
-`setup` takes `--yes` (connect every client found, never turn on anything that costs), `--client a,b`, `--enable-remote-checks`, `--more-engines` (turn on the extra languages), `--route-checks` (let Claude Code send its checks by itself), `--skip-login` and `--no-browser` for scripts. If the folder uses one of the extra languages, turning remote checks on turns those languages on too.
+`setup` takes `--yes` (connect every client found, never turn on anything that costs), `--client a,b`, `--enable-remote-checks`, `--more-engines` (turn on the extra languages), `--route-checks` (let Claude Code and Codex send their checks by themselves), `--skip-login` and `--no-browser` for scripts. If the folder uses one of the extra languages, turning remote checks on turns those languages on too.
 
 ## Configuration
 
@@ -389,7 +406,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | --- | --- |
 | `MACHINESTREAM_API_KEY` | Your account's API key. `CONTEXTSTREAM_API_KEY` works too. Without either, the saved login is used. |
 | `MACHINESTREAM_API_URL` | API base URL (default `https://api.contextstream.io`). `CONTEXTSTREAM_API_URL` works too. |
-| `MACHINESTREAM` | `off` keeps the checks Claude Code types on this machine, `on` sends them however quick they were here. In front of one command, or in the environment, where `off` also keeps the machine from getting ready before a check. Your agent can still call `check`. |
+| `MACHINESTREAM` | `off` keeps the checks Claude Code and Codex type on this machine, `on` sends them however quick they were here. In front of one command, or in the environment, where `off` also keeps the machine from getting ready before a check. Your agent can still call `check`. |
 | `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
 | `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green` and `restore_last_green`. |
@@ -420,7 +437,7 @@ The key is never printed. Logs and error messages show a short fingerprint of it
 
 **Can this server run commands on my machine?** Not unless you set `MACHINESTREAM_LOCAL_FALLBACK=1`.
 
-**Do Codex, Cursor and the others send checks by themselves too?** Not yet: this is for Claude Code on macOS and Linux. In the others the agent calls the `check` tool.
+**Do Cursor, Gemini and the others send checks by themselves too?** Not yet: Claude Code and Codex do, on macOS and Linux. In the others the agent calls the `check` tool.
 
 **Can it change my files?** A remote check never does. Only `restore_last_green` and `machinestream-mcp last-green restore` do, to go back to a state that passed, and they keep the files that are there first.
 

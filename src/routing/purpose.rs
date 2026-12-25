@@ -415,52 +415,62 @@ pub fn finds_programs(words: &[&str]) -> bool {
     }
 }
 
+/// Variables by which programs are found.
+const WHERE_PROGRAMS_ARE: &[&str] = &[
+    "ASDF_DATA_DIR",
+    "ASDF_DIR",
+    "BUN_INSTALL",
+    "CARGO_HOME",
+    "DENO_INSTALL",
+    "FNM_DIR",
+    "HOMEBREW_PREFIX",
+    "NVM_DIR",
+    "N_PREFIX",
+    "PATH",
+    "PNPM_HOME",
+    "PYENV_ROOT",
+    "RBENV_ROOT",
+    "RUSTUP_HOME",
+    "SDKMAN_DIR",
+    "VOLTA_HOME",
+];
+
+/// Variables that the service asks the session of a check for.
+const ASKED_FOR: &[&str] = &[
+    "CARGO_INCREMENTAL",
+    "CARGO_TERM_COLOR",
+    "CI",
+    "COLUMNS",
+    "FORCE_COLOR",
+    "LANG",
+    "LC_ALL",
+    "NODE_ENV",
+    "NODE_OPTIONS",
+    "NO_COLOR",
+    "RUSTFLAGS",
+    "RUST_BACKTRACE",
+    "RUST_MIN_STACK",
+    "TERM",
+    "TZ",
+];
+
 /// Whether a word of an `export` changes nothing for a check that is sent: it says where programs
 /// are, which the check finds out itself, or it is one of those that the service asks the
 /// session for, and that a check started by the same shell has.
 pub fn goes_along(word: &str) -> bool {
-    const WHERE_PROGRAMS_ARE: &[&str] = &[
-        "ASDF_DATA_DIR",
-        "ASDF_DIR",
-        "BUN_INSTALL",
-        "CARGO_HOME",
-        "DENO_INSTALL",
-        "FNM_DIR",
-        "HOMEBREW_PREFIX",
-        "NVM_DIR",
-        "N_PREFIX",
-        "PATH",
-        "PNPM_HOME",
-        "PYENV_ROOT",
-        "RBENV_ROOT",
-        "RUSTUP_HOME",
-        "SDKMAN_DIR",
-        "VOLTA_HOME",
-    ];
     let name = word.split('=').next().unwrap_or(word);
     WHERE_PROGRAMS_ARE.contains(&name) || is_asked_for(word)
+}
+
+/// Whether a check wants the variable `name` from the session it is typed in: to find the same
+/// programs, or because the service asks for it.
+pub fn is_for_a_check(name: &str) -> bool {
+    WHERE_PROGRAMS_ARE.contains(&name) || ASKED_FOR.contains(&name)
 }
 
 /// Whether `NAME=value` is one of those that the service asks the session for, with a value that
 /// means the same on any machine.
 pub fn is_asked_for(word: &str) -> bool {
-    const ASKED_FOR: &[&str] = &[
-        "CARGO_INCREMENTAL",
-        "CARGO_TERM_COLOR",
-        "CI",
-        "COLUMNS",
-        "FORCE_COLOR",
-        "LANG",
-        "LC_ALL",
-        "NODE_ENV",
-        "NODE_OPTIONS",
-        "NO_COLOR",
-        "RUSTFLAGS",
-        "RUST_BACKTRACE",
-        "RUST_MIN_STACK",
-        "TERM",
-        "TZ",
-    ];
     let (name, value) = word.split_once('=').unwrap_or((word, ""));
     let value = unquoted(value);
     let is_about_here = value.starts_with(['/', '~'])

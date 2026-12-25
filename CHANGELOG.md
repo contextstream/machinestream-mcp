@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- **Codex sends its checks by itself, on macOS and Linux.** It goes on typing `npm test`. Its sandbox has no network, so a hook runs the check on MachineStream before the line does, and the line then shows the output and ends with the exit status. Setup offers it, and Codex asks you once whether to trust the hook. With MachineStream installed: `machinestream-mcp routing on`. What a line does stays the same, and what MachineStream does not run stays on it as typed. `routing on|off codex` and `routing on|off claude-code` are about one of them alone.
+
 ## 0.4.0
 
 - The first check of a session does not wait for the machine any more. When a client starts a session, or Claude Code types a command after a break, the machine wakes, takes the project over and installs its packages in the background. Only in checkouts whose checks ran remotely in the last week and may still do so, once at most between two checks, and for nothing. `MACHINESTREAM_PREPARE=off` never does it.

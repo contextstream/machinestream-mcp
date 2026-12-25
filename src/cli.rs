@@ -25,9 +25,12 @@ use crate::status::{self, Status};
 /// The exit status of a command that was handed back and not run (`--no-local`).
 pub const EXIT_NOT_RUN: i32 = 75;
 
+/// What stands in front of everything that is said beside a command's output.
+pub(crate) const PROGRAM_SAYS: &str = "machinestream:";
+
 pub(crate) fn say(line: &str) {
     let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "machinestream: {line}");
+    let _ = writeln!(stderr, "{PROGRAM_SAYS} {line}");
 }
 
 /// `login`: sign in through the browser and save the login.
@@ -666,9 +669,9 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         ),
         None => println!("       last green: off ({}=off)", config::ENV_LAST_GREEN),
     }
-    let blocked = routing::claude::on()
-        .then(|| routing::cli::in_the_way(root))
-        .flatten();
+    let in_the_way =
+        || routing::cli::in_the_way(root).or_else(|| routing::cli::in_claude_codes_way(root));
+    let blocked = routing::claude::on().then(in_the_way).flatten();
     match (blocked, routing::claude::sends_checks()) {
         (Some(problem), _) => line(
             false,
@@ -682,6 +685,17 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
             routing::cli::turn_on_command()
         ),
         (None, None) => {}
+    }
+    match routing::codex::sends_checks() {
+        Some(true) if routing::codex::waits_for_approval() => println!(
+            "       Codex: sends the checks it types by itself once you trust the hook (type /hooks in it)"
+        ),
+        Some(true) => println!("       Codex: sends the checks it types by itself"),
+        Some(false) => println!(
+            "       Codex: runs the checks it types here (have them sent with: {})",
+            routing::cli::turn_on_command()
+        ),
+        None => {}
     }
     println!("       {}", ready::state(root));
     if command_hints::switched_off(std::env::var(command_hints::ENV_SWITCH).ok().as_deref()) {

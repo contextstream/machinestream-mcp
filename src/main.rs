@@ -105,6 +105,9 @@ enum Command {
         /// Keep the output under KEY as well, instead of printing it.
         #[arg(long, hide = true, requires = "taken")]
         hold: bool,
+        /// It runs before its line does: keep what is said of it as well, and end with the input.
+        #[arg(long, hide = true, requires = "taken")]
+        ahead: bool,
         /// End with the status that is kept under KEY.
         #[arg(long, value_name = "KEY", hide = true, conflicts_with = "taken")]
         status: Option<String>,
@@ -117,7 +120,7 @@ enum Command {
         )]
         command: Vec<String>,
     },
-    /// Let Claude Code send the checks it types to MachineStream by itself, or stop it.
+    /// Let Claude Code and Codex send the checks they type to MachineStream by themselves, or stop it.
     Routing {
         #[command(subcommand)]
         action: Option<Routing>,
@@ -180,10 +183,16 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Routing {
-    /// Turn it on in Claude Code's user settings.
-    On,
+    /// Turn it on in the user settings of Claude Code and Codex, or of the one you name.
+    On {
+        #[arg(value_enum)]
+        client: Option<routing::cli::Typing>,
+    },
     /// Turn it off, and take everything it added out of the settings.
-    Off,
+    Off {
+        #[arg(value_enum)]
+        client: Option<routing::cli::Typing>,
+    },
     /// Say what would become of a command typed in this folder, and why.
     Why {
         #[arg(
@@ -199,6 +208,7 @@ enum Routing {
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum HookCall {
     ClaudeCode,
+    Codex,
     Refresh,
     Ready,
 }
@@ -304,7 +314,7 @@ fn join_command(words: &[String]) -> String {
 /// Answer one hook call from standard input. It comes before every shell command, so nothing
 /// is set up for it that it does not need, and whatever goes wrong in it is no reason to say
 /// a word: the command then runs as it was typed.
-fn answer_hook() {
+fn answer_hook(answer: fn(&str) -> Option<String>) {
     let mut call = String::new();
     let read = std::io::stdin()
         .take(MAX_HOOK_CALL)
@@ -315,7 +325,7 @@ fn answer_hook() {
     if !config::debug_logging() {
         std::panic::set_hook(Box::new(|_| {}));
     }
-    if let Ok(Some(answer)) = std::panic::catch_unwind(|| routing::claude::answer(&call)) {
+    if let Ok(Some(answer)) = std::panic::catch_unwind(|| answer(&call)) {
         println!("{answer}");
     }
 }
@@ -323,13 +333,16 @@ fn answer_hook() {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if let Some(Command::Hook {
-        call: HookCall::ClaudeCode,
-    }) = cli.command
+        call: call @ (HookCall::ClaudeCode | HookCall::Codex),
+    }) = &cli.command
     {
         if config::debug_logging() {
             init_logging();
         }
-        answer_hook();
+        answer_hook(match call {
+            HookCall::Codex => routing::codex::answer,
+            _ => routing::claude::answer,
+        });
         return Ok(());
     }
     // Before any thread starts: the engine reads its API address from the environment.
@@ -398,6 +411,7 @@ fn main() -> anyhow::Result<()> {
                 quiet,
                 taken,
                 hold,
+                ahead,
                 command,
                 ..
             }) => {
@@ -409,6 +423,7 @@ fn main() -> anyhow::Result<()> {
                         quiet,
                         taken,
                         hold,
+                        ahead,
                     })
                     .await
                 } else {
@@ -421,8 +436,8 @@ fn main() -> anyhow::Result<()> {
             Some(Command::Routing { action }) => {
                 let action = match action {
                     None => routing::cli::Action::Show,
-                    Some(Routing::On) => routing::cli::Action::On,
-                    Some(Routing::Off) => routing::cli::Action::Off,
+                    Some(Routing::On { client }) => routing::cli::Action::On(client),
+                    Some(Routing::Off { client }) => routing::cli::Action::Off(client),
                     Some(Routing::Why { command }) => {
                         routing::cli::Action::Why(join_command(&command))
                     }

@@ -19,13 +19,16 @@
 //! A check goes there the first time. After that it runs where it was quicker: how long it
 //! took on both sides is remembered by the engine, for the ContextStream MCP as well.
 
+pub mod ahead;
 pub mod claude;
 pub mod cli;
+pub mod codex;
 pub mod line;
 pub mod memory;
 mod packages;
 pub mod purpose;
 pub mod rules;
+pub mod settings;
 mod started;
 
 use std::ops::Range;
@@ -455,17 +458,14 @@ impl Machine {
             .unwrap_or(route)
     }
 
-    /// What becomes of `line`, typed in `cwd`: the same line with its checks handed to
-    /// `program` (a word of the shell), or why it stays as it is. `rules` are read only when
-    /// there is something to hand over.
-    pub fn hand_over(
+    /// The checks of `line`, typed in `cwd`, each with where it runs: one of them at least
+    /// goes. `unheard` says of which nobody would hear that it did not run.
+    fn routed(
         &self,
         line: &str,
         cwd: &Path,
-        program: &str,
-        session: Session,
-        rules: &dyn Fn() -> Rules,
-    ) -> Result<Changed, Stays> {
+        unheard: &dyn Fn(&Check) -> bool,
+    ) -> Result<Vec<(Check, Route)>, Stays> {
         let switch = Switch::on_line(line).or_else(Switch::in_env);
         if switch == Some(Switch::Off) {
             return Err(Stays::SwitchedOff);
@@ -475,15 +475,18 @@ impl Machine {
         }
         let checks = self.checks(line, cwd).ok_or(Stays::NoCheck)?;
         let folder = |check: &Check| check.folder.clone().unwrap_or_else(|| cwd.to_path_buf());
-        let mut routed: Vec<(&Check, Route)> = Vec::new();
-        for check in checks.iter().filter(|check| in_a_checkout(&folder(check))) {
+        let mut routed: Vec<(Check, Route)> = Vec::new();
+        for check in checks {
+            let folder = folder(&check);
+            if !in_a_checkout(&folder) {
+                continue;
+            }
             let route = match check.here {
                 Some(Here::FilesWanted) => Route::here(Why::FilesWantedHere),
                 Some(Here::CountsOnIt) => Route::here(Why::OnlyHere),
-                None => self.route(&check.command, &folder(check), switch),
+                None => self.route(&check.command, &folder, switch),
             };
-            let unheard = session == Session::Asks && check.told == Told::Never;
-            let route = if route.goes() && unheard {
+            let route = if route.goes() && unheard(&check) {
                 Route::here(Why::Unheard)
             } else {
                 route
@@ -497,6 +500,31 @@ impl Machine {
         let reads_builds =
             |check: &Check| purpose::reads_builds(&check.command, Some(&folder(check)));
         keep_together(&mut routed, &reads_builds);
+        if !routed.iter().any(|(_, route)| route.goes()) {
+            let named = routed
+                .into_iter()
+                .map(|(check, route)| (check.command, route));
+            return Err(Stays::BetterHere(named.collect()));
+        }
+        if let Some(pause) = self.memory.paused(&checkout) {
+            return Err(Stays::Paused(pause.why.clone()));
+        }
+        Ok(routed)
+    }
+
+    /// What becomes of `line`, typed in `cwd`: the same line with its checks handed to
+    /// `program` (a word of the shell), or why it stays as it is. `rules` are read only when
+    /// there is something to hand over.
+    pub fn hand_over(
+        &self,
+        line: &str,
+        cwd: &Path,
+        program: &str,
+        session: Session,
+        rules: &dyn Fn() -> Rules,
+    ) -> Result<Changed, Stays> {
+        let unheard = |check: &Check| session == Session::Asks && check.told == Told::Never;
+        let routed = self.routed(line, cwd, &unheard)?;
         let named: Vec<(String, Route)> = routed
             .iter()
             .map(|(check, route)| (check.command.clone(), *route))
@@ -504,14 +532,8 @@ impl Machine {
         let going: Vec<Check> = routed
             .iter()
             .filter(|(_, route)| route.goes())
-            .map(|(check, _)| (*check).clone())
+            .map(|(check, _)| check.clone())
             .collect();
-        if going.is_empty() {
-            return Err(Stays::BetterHere(named));
-        }
-        if let Some(pause) = self.memory.paused(&checkout) {
-            return Err(Stays::Paused(pause.why.clone()));
-        }
         let rules = rules();
         if let Some(file) = rules.unreadable {
             return Err(Stays::Unreadable(file));
@@ -520,7 +542,7 @@ impl Machine {
             return Err(Stays::Rule);
         }
         if let Some(hook) = &rules.another_changes {
-            if checks[0].has_company {
+            if routed[0].0.has_company {
                 return Err(Stays::AnotherHook(hook.clone()));
             }
             // The command itself would run as it was typed, without what that hook does to it.
@@ -567,7 +589,7 @@ fn carried(program: &str, check: &Check, session: Session) -> String {
 
 /// A build and the checks after it belong on one side: the build's files are there. When one
 /// of them has to stay here, they all do; else the checks after the build go where it goes.
-fn keep_together(routed: &mut [(&Check, Route)], reads_builds: &dyn Fn(&Check) -> bool) {
+fn keep_together(routed: &mut [(Check, Route)], reads_builds: &dyn Fn(&Check) -> bool) {
     let Some(build) = routed
         .iter()
         .position(|(check, _)| purpose::builds(&check.command))
@@ -588,7 +610,7 @@ fn keep_together(routed: &mut [(&Check, Route)], reads_builds: &dyn Fn(&Check) -
                 | Why::Unheard
         )
     };
-    let mut together: Vec<&mut (&Check, Route)> = routed[build..]
+    let mut together: Vec<&mut (Check, Route)> = routed[build..]
         .iter_mut()
         .enumerate()
         .filter(|(at, (check, _))| *at == 0 || reads_builds(check))
@@ -725,7 +747,7 @@ fn in_the_background(call: &str, folder: Option<&Path>) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Some(folder) = folder {
-        command.current_dir(folder);
+        command.current_dir(folder).envs(ahead::plain_git());
     }
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -796,8 +818,18 @@ pub fn sent_back(folder: &Path, command: &str, keep: Keep, why: &str) {
     });
 }
 
+/// Remember what a line that is about to run here says about the checks on it, where nobody
+/// says how it went.
+pub fn runs_here(machine: &Machine, line: &str, cwd: &Path) {
+    remember_here(machine, line, cwd, None, true);
+}
+
 /// Remember what a line that ran here says about the checks on it.
 pub fn ran_here(machine: &Machine, line: &str, cwd: &Path, took: Duration, passed: bool) {
+    remember_here(machine, line, cwd, Some(took), passed);
+}
+
+fn remember_here(machine: &Machine, line: &str, cwd: &Path, took: Option<Duration>, passed: bool) {
     if is_handed_over(line) {
         return;
     }
@@ -811,7 +843,7 @@ pub fn ran_here(machine: &Machine, line: &str, cwd: &Path, took: Duration, passe
             continue;
         }
         let folder = check.folder.clone().unwrap_or_else(|| cwd.to_path_buf());
-        if check.alone {
+        if let Some(took) = took.filter(|_| check.alone) {
             check_routing::remember(&folder, bare(&check.command), Outcome::RanHere(took));
         }
         let checkout = check_routing::checkout_key(&folder);

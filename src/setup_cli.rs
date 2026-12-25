@@ -19,7 +19,7 @@ use crate::first_check;
 use crate::format;
 use crate::green::GreenStore;
 use crate::install::{self, Client, Launch, Outcome};
-use crate::routing;
+use crate::routing::{self, cli::Typing};
 use crate::setup::{self, Login, LoginState};
 use crate::status;
 
@@ -485,31 +485,41 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         }
     }
 
-    // 5. Let Claude Code send its checks by itself (only after a yes).
-    let mut sends_checks = false;
+    // 5. Let the clients that can send their checks by themselves (only after a yes).
+    let mut send_checks: Vec<Client> = Vec::new();
     if ready {
         routing::ready_again();
-        if args.route_checks || chosen.contains(&Client::ClaudeCode) {
-            let (on, said) = routing::cli::offer(args.route_checks, || {
-                !scripted
-                    && {
-                        println!("  Claude Code can send the checks it types (tests, builds, lints, type checks) to MachineStream by itself.");
-                        println!("       They run without a permission question, because they cannot touch this machine, at the price above.");
-                        yes_or_enter(
-                            asker
-                                .as_mut()
-                                .and_then(|asker| asker.ask("  Let Claude Code do that? [Y/n] ")),
-                        )
-                    }
+        for (client, typing) in [
+            (Client::ClaudeCode, Typing::ClaudeCode),
+            (Client::Codex, Typing::Codex),
+        ] {
+            let is_here = client == Client::ClaudeCode || routing::cli::file_of(typing).is_some();
+            if !(chosen.contains(&client) || (args.route_checks && is_here)) {
+                continue;
+            }
+            let (on, said) = routing::cli::offer(typing, args.route_checks, || {
+                if scripted {
+                    return false;
+                }
+                let name = client.label();
+                println!("  {name} can send the checks it types (tests, builds, lints, type checks) to MachineStream by itself.");
+                println!("       {}", match typing {
+                    Typing::ClaudeCode => "They run without a permission question, because they cannot touch this machine, at the price above.",
+                    Typing::Codex => "They run there before the line does, at the price above. Codex asks you once whether to trust the hook that does it.",
+                });
+                let question = format!("  Let {name} do that? [Y/n] ");
+                yes_or_enter(asker.as_mut().and_then(|asker| asker.ask(&question)))
             });
             step(on, &said);
             if on {
-                routing::cli::refresh_hints().await;
+                send_checks.push(client);
             }
-            sends_checks = on;
+        }
+        if !send_checks.is_empty() {
+            routing::cli::refresh_hints().await;
         }
     } else if args.route_checks {
-        step(false, &format!("Claude Code: runs its checks here while remote checks are off. Have them sent later with: {} routing on", routing::PROGRAM));
+        step(false, &format!("Your agents run their checks here while remote checks are off. Have them sent later with: {} routing on", routing::PROGRAM));
     }
 
     // 6. See it work, on the person's own project. Enter is a yes here, so it is not asked on
@@ -527,9 +537,18 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     if let Some(proof) = repo_proof {
         println!("{proof}");
     }
-    if sends_checks {
-        println!("Ready. Restart Claude Code and work as usual: the checks it types run on MachineStream.");
-        if chosen.iter().any(|client| *client != Client::ClaudeCode) {
+    if !send_checks.is_empty() {
+        let names: Vec<&str> = send_checks.iter().map(|client| client.label()).collect();
+        let types = if names.len() == 1 {
+            "it types"
+        } else {
+            "they type"
+        };
+        println!(
+            "Ready. Restart {} and work as usual: the checks {types} run on MachineStream.",
+            names.join(" and ")
+        );
+        if chosen.iter().any(|client| !send_checks.contains(client)) {
             println!("In your other agents, say: \"Run my tests with MachineStream.\"");
         }
     } else if ready && !chosen.is_empty() {
