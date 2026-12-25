@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
-use mcp_client::checkout_snapshot::{CheckoutSnapshot, EMPTY_TREE};
+use mcp_client::checkout_snapshot::CheckoutSnapshot;
 use mcp_client::command_hints;
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::grant_session::{self, Sessions};
@@ -523,26 +523,6 @@ fn not_taken(text: Option<String>) -> TurnedAway {
     }
 }
 
-/// `data`, the API's answer to a call, with only the tools in it that can be asked for their
-/// version: one is left out when that may start something of the checkout ([`own_programs`]).
-fn asking_this_machine(data: &Value, root: &Path) -> Value {
-    let mut data = data.clone();
-    let folder = data
-        .pointer("/stream/request/cwd")
-        .and_then(Value::as_str)
-        .map_or_else(|| root.to_path_buf(), |cwd| root.join(cwd));
-    if let Some(tools) = data
-        .pointer_mut("/stream/request/versions")
-        .and_then(Value::as_array_mut)
-    {
-        tools.retain(|tool| {
-            tool.as_str()
-                .is_some_and(|tool| !own_programs::may_answer(tool, &folder))
-        });
-    }
-    data
-}
-
 /// Ask the API for a call.
 async fn ask(
     engine: &Engine,
@@ -879,13 +859,6 @@ async fn remote_attempt(
         Ok(snapshot) => snapshot,
         Err(reason) => return all(outcomes, TurnedAway::new("no_snapshot", reason)),
     };
-    // Only then does somebody have to ask.
-    if snapshot.base_tree == EMPTY_TREE && !status::has_known_ids(&snapshot.root).await {
-        return all(
-            outcomes,
-            TurnedAway::new("no_snapshot", status::OTHER_IDS.to_string()),
-        );
-    }
     if let Some(at) = &options.at {
         // The service asks for what it lacks of a tree, and every commit's are at hand here.
         let held = options.held.as_deref();
@@ -1064,8 +1037,7 @@ async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
     call_again: impl FnMut() -> Fut,
 ) -> Result<Outcome, Capture> {
     let index = call.index;
-    let data = asking_this_machine(&call.data, &snapshot.root);
-    let stream = match stream_call(&data) {
+    let stream = match stream_call(&call.data) {
         Ok(stream) => stream,
         Err(message) => {
             return Ok(Outcome::TurnedAway {
@@ -1617,23 +1589,6 @@ mod tests {
             "MachineStream could not be reached (operation timed out)"
         );
         assert_eq!(not_taken(None).code, "declined");
-    }
-
-    #[test]
-    fn a_tool_the_checkout_answers_for_is_left_out_of_the_question() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        std::fs::create_dir_all(dir.path().join("api")).unwrap();
-        let toolchain = "[toolchain]\npath = \"/x/rust\"\n";
-        std::fs::write(dir.path().join("api/rust-toolchain.toml"), toolchain).unwrap();
-        let asked = |cwd: &str| {
-            let data = json!({"stream": {"request": {"cwd": cwd, "versions": ["rustc", "node"]}}});
-            asking_this_machine(&data, dir.path())["stream"]["request"]["versions"].clone()
-        };
-        assert_eq!(asked(""), json!(["rustc", "node"]));
-        assert_eq!(asked("api"), json!(["node"]));
-        let without = json!({"stream": {"request": {"cwd": ""}}});
-        assert_eq!(asking_this_machine(&without, dir.path()), without);
     }
 
     #[test]

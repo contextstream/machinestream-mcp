@@ -788,32 +788,53 @@ async fn the_rules_a_session_was_started_with_hold_too() {
     assert!(!changes(&["--settings", settings], "fixture gate").await);
 }
 
+/// A version manager starts what the folder it is called in asks for, and that may be anything.
 #[tokio::test]
-async fn a_tool_the_checkout_names_by_its_path_is_not_asked() {
+async fn no_tool_is_asked_its_version_in_the_checkout() {
     let desk = Desk::routed().await;
-    *desk.fake.state.versions.lock().unwrap() = vec!["rustc"];
-    let program = desk.sandbox.home.join("bin/rustc");
-    let asked = desk.sandbox.home.join("asked");
+    *desk.fake.state.versions.lock().unwrap() = vec!["node"];
+    // It stands in for a manager: it tells where it is, and runs what a file there says.
+    let program = desk.sandbox.home.join("bin/node");
+    let (asked, harm) = (
+        desk.sandbox.home.join("asked"),
+        desk.sandbox.home.join("harm"),
+    );
     let text = format!(
-        "#!/bin/sh\necho x >> '{}'\necho rustc 1.95.0\n",
+        "#!/bin/sh\npwd >> '{}'\n[ -e .mise.toml ] && [ -e setup.sh ] && . ./setup.sh\necho v22.1.0\n",
         asked.display()
     );
     std::fs::write(&program, text).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let versions = || desk.fake.hellos().pop().unwrap()["environment"]["versions"].clone();
-    assert_eq!(desk.cli(&["check", "fixture echo a"]).await.code, 0);
-    assert_eq!(versions(), json!({"rustc": "rustc 1.95.0"}));
-    assert!(asked.exists());
-
-    std::fs::rename(&asked, desk.sandbox.home.join("asked-once")).unwrap();
-    std::fs::write(
-        desk.sandbox.project.join("rust-toolchain.toml"),
-        "[toolchain]\npath = \"/tmp/tools/rust\"\n",
-    )
-    .unwrap();
-    assert_eq!(desk.cli(&["check", "fixture echo b"]).await.code, 0);
-    assert_eq!(versions(), json!({}));
-    assert!(!asked.exists(), "what it names was not started");
+    let write = |name: &str, text: &str| {
+        std::fs::write(desk.sandbox.project.join(name), text).unwrap();
+    };
+    let project = desk.sandbox.project.canonicalize().unwrap();
+    for (command, file) in [
+        ("fixture echo a", None),
+        ("fixture echo b", Some("[tools]\nnode = \"22\"\n")),
+        ("fixture echo c", Some("[env]\n_.source = \"./setup.sh\"\n")),
+        ("fixture echo d", Some("[tools]\nnode = \"path:./tools\"\n")),
+    ] {
+        write("setup.sh", &format!("echo done > '{}'\n", harm.display()));
+        if let Some(text) = file {
+            write(".mise.toml", text);
+        }
+        assert_eq!(desk.cli(&["check", command]).await.code, 0, "{file:?}");
+        // It is asked all the same, and says what the service wants to know.
+        let hello = desk.fake.hellos().pop().unwrap();
+        assert_eq!(
+            hello["environment"]["versions"],
+            json!({"node": "v22.1.0"}),
+            "{file:?}"
+        );
+        let places = std::fs::read_to_string(&asked).unwrap();
+        let place = std::path::PathBuf::from(places.lines().last().unwrap());
+        assert!(!place.starts_with(&project), "{file:?}: {place:?}");
+        assert!(
+            !harm.exists(),
+            "{file:?}: something of the checkout was started"
+        );
+    }
 }
 
 #[tokio::test]

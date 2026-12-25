@@ -968,9 +968,7 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
     let snapshot = CheckoutSnapshot::capture(root)
         .await
         .map_err(|error| error.to_string())?;
-    if !status::has_known_ids(&snapshot.root).await {
-        return Err(status::OTHER_IDS.to_string());
-    }
+
     let pack = snapshot
         .initial_pack()
         .await

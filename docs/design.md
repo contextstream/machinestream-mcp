@@ -59,7 +59,7 @@ src/
     cli.rs         the commands `check` and `routing`
   billing.rs     the credit estimate and the usage log
   status.rs      the readiness report
-  own_programs.rs programs a checkout brings along, which a check does not start
+  own_programs.rs whether a checkout names a program of its own for a tool
   newer.rs       whether a newer version is out
   setup.rs       sign-in state and saving the login
   setup_cli.rs   the setup command: connect clients, sign in, show the price, ask before turning checks on

@@ -457,7 +457,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1133,8 +1133,8 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-client"
-version = "1.0.213"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.213#c59f6fceb844f88499d1edac8447e8dd5a323bf7"
+version = "1.0.214"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.214#1252bb4bee027b2d2314f12ad46f7e566e1582da"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1169,8 +1169,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-model-registry"
-version = "1.0.213"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.213#c59f6fceb844f88499d1edac8447e8dd5a323bf7"
+version = "1.0.214"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.214#1252bb4bee027b2d2314f12ad46f7e566e1582da"
 dependencies = [
  "mcp-types",
  "serde",
@@ -1179,8 +1179,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-session"
-version = "1.0.213"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.213#c59f6fceb844f88499d1edac8447e8dd5a323bf7"
+version = "1.0.214"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.214#1252bb4bee027b2d2314f12ad46f7e566e1582da"
 dependencies = [
  "chrono",
  "dashmap",
@@ -1199,8 +1199,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-tools"
-version = "1.0.213"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.213#c59f6fceb844f88499d1edac8447e8dd5a323bf7"
+version = "1.0.214"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.214#1252bb4bee027b2d2314f12ad46f7e566e1582da"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1236,8 +1236,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-types"
-version = "1.0.213"
-source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.213#c59f6fceb844f88499d1edac8447e8dd5a323bf7"
+version = "1.0.214"
+source = "git+https://github.com/contextstream/mcp-server?tag=v1.0.214#1252bb4bee027b2d2314f12ad46f7e566e1582da"
 dependencies = [
  "async-trait",
  "chrono",

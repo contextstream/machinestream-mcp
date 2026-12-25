@@ -563,7 +563,8 @@ async fn what_git_overlooks_is_no_difference() {
     assert_eq!(proof.is_checkout, Some(true));
     assert_eq!(commands(&proof.passed), ["cargo test"]);
 
-    // Here git keeps ends of lines that the check did not have. A new check has them.
+    // Git puts other ends of lines into the commit than the file has here, and a check has those
+    // of the commit.
     let project = Project::new();
     project.write("lines.txt", "one\r\ntwo\r\n");
     project.commit("with these ends");
@@ -572,10 +573,9 @@ async fn what_git_overlooks_is_no_difference() {
     project.check("cargo test", 0).await;
     project.commit("another line");
     let proof = project.proof(None).await;
-    assert_eq!(different(&proof), [("lines.txt", How::Changed)]);
+    assert_eq!(different(&proof), []);
     assert_eq!(proof.is_checkout, Some(true));
-    project.check("cargo test", 0).await;
-    assert_eq!(commands(&project.proof(None).await.passed), ["cargo test"]);
+    assert_eq!(commands(&proof.passed), ["cargo test"]);
 
     // Only the mode is another one: that is no change of what is in it.
     let project = Project::new();
@@ -654,7 +654,7 @@ async fn a_repository_with_other_ids_is_not_spoken_of() {
         "a",
     ]);
     let error = project.store.proof(&other, None).await.unwrap_err();
-    assert_eq!(error, OTHER_IDS);
+    assert!(error.contains("names its files by SHA-256"), "{error}");
 }
 
 #[tokio::test]

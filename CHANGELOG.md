@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+- A check says more of your machine in a checkout with files of a version manager, and still starts nothing of it. No tool is asked for its version in the checkout any more. It is asked in a folder of its own that holds the plain versions the checkout names, so a check runs with the Node or the Python you use there. Before, such a tool was not asked at all.
+- A file whose ends of lines git changes when you commit it goes along as git would commit it. So a check that passed before the commit counts for the commit, and `proof` finds it.
+- The code shared with the ContextStream MCP server is now that of its 1.0.214.
+
 ## 0.6.0
 
 - **A check runs on any commit, beside your work:** a branch, a tag or a pull request that was fetched, with nothing checked out. The tools `check` and `check_parallel` take `commit`, and so does `machinestream-mcp run --commit REF -- npm test`. Such a command never runs on your machine.
