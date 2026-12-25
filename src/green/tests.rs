@@ -989,16 +989,15 @@ async fn a_file_that_became_a_folder_is_a_file_again() {
     assert!(project.store.undo(&project.root).await.unwrap().exact);
     assert_eq!(files_below(&project.root), before);
 
-    // With the folder staged git would look for its files below a file, and then no snapshot
-    // can be taken. What could not be undone is not done.
+    // Also with the folder staged, when git looks for its files below a file.
     project.git(&["add", "-A"]);
-    let refused = project
-        .store
-        .restore(&project.root, &Ask::default())
-        .await
-        .unwrap_err();
-    assert!(refused.ends_with("No file was changed"), "{refused}");
+    let staged = project.git(&["ls-files", "-s"]);
+    let done = project.restore().await;
+    assert!(done.exact, "{done:?}");
+    assert_eq!(project.read("thing"), "a file\n");
+    assert!(project.store.undo(&project.root).await.unwrap().exact);
     assert_eq!(files_below(&project.root), before);
+    assert_eq!(project.git(&["ls-files", "-s"]), staged);
 }
 
 #[tokio::test]

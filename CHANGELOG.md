@@ -5,6 +5,7 @@
 - **`proof` says which checks passed on exactly the files of a commit,** as a tool for your agent and as `machinestream-mcp proof`, with a few lines of Markdown for the pull request. A check that passed before you committed counts, when the commit holds everything it saw. When it does not, the answer names what is different, such as a new file that was never added. What failed is told as well. It runs nothing and is free.
 - A repository that names its files by SHA-256 is not checked any more. The snapshot of one came out empty, so a check ran there on no files, and could pass. Now it stays on your machine, and `status` says why.
 - Setup connects Claude Code and Codex where they keep their files, also when `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names another folder, or Claude Code still has its older file. Before, it wrote to the usual place, which they do not read then.
+- The code shared with the ContextStream MCP server is now that of its 1.0.213. A check gets your session's limit on open files. One that is stopped ends at once on MachineStream. A new worktree knows how long the checks of its repository take. And going back to the last state that passed also works where a file has become a folder that is staged.
 - `push-checks` leaves out a command with a folder of your machine or the name of a host in it wherever that stands (`-C/home/me/app`, `--host db.example`).
 
 ## 0.4.0
