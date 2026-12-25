@@ -78,6 +78,10 @@ pub struct Seen {
     pub head: Head,
     #[serde(default)]
     pub clean: bool,
+    /// Files that git ignores and that were sent with it, beside those of `tree`. `None`: an
+    /// older version did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<Vec<String>>,
 }
 
 impl Seen {
@@ -302,7 +306,7 @@ impl Index {
     }
 
     /// The newest result of each command on `tree`, newest first.
-    pub fn results_on(&self, tree: &str) -> Vec<&Seen> {
+    fn results_on(&self, tree: &str) -> Vec<&Seen> {
         let mut known = HashSet::new();
         self.seen
             .iter()

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
-use mcp_client::checkout_snapshot::CheckoutSnapshot;
+use mcp_client::checkout_snapshot::{CheckoutSnapshot, EMPTY_TREE};
 use mcp_client::command_hints;
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::grant_session::{self, Sessions};
@@ -34,6 +34,7 @@ use crate::green::{GreenStore, Head, LastPassed, Ran};
 use crate::own_programs;
 use crate::routing::purpose::{masked, secret_in};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
+use crate::status;
 
 /// One command to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -738,6 +739,13 @@ async fn remote_attempt(
             return all(outcomes, TurnedAway::new("no_snapshot", reason));
         }
     };
+    // Only then does somebody have to ask.
+    if snapshot.base_tree == EMPTY_TREE && !status::has_known_ids(&snapshot.root).await {
+        return all(
+            outcomes,
+            TurnedAway::new("no_snapshot", status::OTHER_IDS.to_string()),
+        );
+    }
     // The checkout as git sees it, which is what is kept when a check passes.
     let as_git_sees_it = (snapshot.target_tree.clone(), snapshot.overlay.len());
     let mut carried = Vec::with_capacity(issued.len());
@@ -818,7 +826,8 @@ async fn remote_attempt(
     if let (Some(green), Some(head)) = (&options.green, head) {
         let head = head.await.unwrap_or_default();
         (snapshot.target_tree, _) = as_git_sees_it.clone();
-        snapshot.overlay.truncate(as_git_sees_it.1);
+        let beside = snapshot.overlay.split_off(as_git_sees_it.1);
+        let beside: Vec<String> = beside.into_iter().map(|entry| entry.path).collect();
         let (places, ran): (Vec<usize>, Vec<Ran<'_>>) = outcomes
             .iter()
             .enumerate()
@@ -830,6 +839,7 @@ async fn remote_attempt(
                         cwd: &folders[index],
                         exit: exit_status(frame),
                         run_id: &ids[index],
+                        beside: &beside,
                     },
                 )),
                 _ => None,

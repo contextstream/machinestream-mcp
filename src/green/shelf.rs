@@ -297,6 +297,13 @@ fn read_index(path: &Path) -> Option<Index> {
     (index.version == INDEX_VERSION).then_some(index)
 }
 
+/// What is known of every checkout below `dir`.
+pub fn indexes(dir: &Path) -> Vec<Index> {
+    entries(dir)
+        .filter_map(|entry| read_index(&entry.path().join("index.json")))
+        .collect()
+}
+
 fn age_days(path: &Path) -> Option<u64> {
     let changed = std::fs::metadata(path).ok()?.modified().ok()?;
     let age = SystemTime::now().duration_since(changed).ok()?;

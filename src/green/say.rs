@@ -28,7 +28,11 @@ fn counted(count: usize, what: &str) -> String {
 }
 
 /// The first of `names` in one sentence, and how many more there are.
-fn named(names: impl IntoIterator<Item = String>, count: usize, separator: &str) -> String {
+pub(super) fn named(
+    names: impl IntoIterator<Item = String>,
+    count: usize,
+    separator: &str,
+) -> String {
     let mut shown: Vec<String> = names.into_iter().take(IN_LINE).collect();
     if count > shown.len() {
         shown.push(format!("{} more", count - shown.len()));
@@ -62,7 +66,7 @@ pub(super) fn command_text(command: &str, cwd: &str) -> String {
     }
 }
 
-pub(super) fn commands_text(seen: &[Seen]) -> String {
+fn commands_text(seen: &[Seen]) -> String {
     let each = seen
         .iter()
         .map(|seen| command_text(&seen.command, &seen.cwd));
@@ -152,12 +156,8 @@ fn state_lines(look: &Look, choice: &Choice, now: DateTime<Utc>) -> Vec<String> 
     lines
 }
 
-/// The files that differ, at most `most` of them, one a line, each after the word `word` has for it.
-pub(super) fn change_lines(
-    changes: &[Change],
-    most: usize,
-    word: fn(What) -> &'static str,
-) -> Vec<String> {
+/// The files that differ, one a line, each after the word `word` has for it.
+fn change_lines(changes: &[Change], word: fn(What) -> &'static str) -> Vec<String> {
     let width = [What::Modified, What::Added, What::Deleted]
         .map(|what| word(what).len())
         .into_iter()
@@ -165,11 +165,11 @@ pub(super) fn change_lines(
         .unwrap_or(0);
     let mut lines: Vec<String> = changes
         .iter()
-        .take(most)
+        .take(FILES_SHOWN)
         .map(|item| format!("  {:<width$}  {}", word(item.change), path_text(&item.path)))
         .collect();
-    if changes.len() > most {
-        lines.push(format!("  and {} more", changes.len() - most));
+    if changes.len() > FILES_SHOWN {
+        lines.push(format!("  and {} more", changes.len() - FILES_SHOWN));
     }
     lines
 }
@@ -212,15 +212,11 @@ pub fn look_text(look: &Look, reader: Reader, now: DateTime<Utc>, max_lines: usi
         1 => "1 file is different now:".to_string(),
         count => format!("{count} files are different now:"),
     });
-    lines.extend(change_lines(
-        &look.changes,
-        FILES_SHOWN,
-        |what| match what {
-            What::Modified => "modified",
-            What::Added => "new",
-            What::Deleted => "deleted",
-        },
-    ));
+    lines.extend(change_lines(&look.changes, |what| match what {
+        What::Modified => "modified",
+        What::Added => "new",
+        What::Deleted => "deleted",
+    }));
     lines.extend(not_kept_line(
         &look.not_kept,
         "are not compared or put back",
@@ -269,15 +265,11 @@ pub fn before_restore_text(look: &Look, now: DateTime<Utc>) -> String {
     };
     let mut lines = state_lines(look, choice, now);
     lines.push("Going back will:".to_string());
-    lines.extend(change_lines(
-        &look.changes,
-        FILES_SHOWN,
-        |what| match what {
-            What::Modified => "change back",
-            What::Added => "take out",
-            What::Deleted => "bring back",
-        },
-    ));
+    lines.extend(change_lines(&look.changes, |what| match what {
+        What::Modified => "change back",
+        What::Added => "take out",
+        What::Deleted => "bring back",
+    }));
     lines.extend(not_kept_line(&look.not_kept, "stay as they are"));
     lines.push(
         "What is there now is kept first, and machinestream-mcp last-green undo brings it back."

@@ -95,38 +95,45 @@ pub struct Folders {
     pub home: PathBuf,
     /// Where programs keep their settings, such as `~/.config`.
     pub config: PathBuf,
-    /// Where Claude Code has its `.claude.json`.
+    /// The file that Claude Code has its servers in.
     pub claude: PathBuf,
     /// Codex's own.
     pub codex: PathBuf,
 }
 
 impl Folders {
-    /// Where they are unless a person says otherwise.
-    pub fn usual(home: &Path, config: &Path) -> Self {
+    /// Where they are, below `home` and `config`. Claude Code and Codex can be told to use other
+    /// folders.
+    pub fn new(
+        home: &Path,
+        config: &Path,
+        claude: Option<PathBuf>,
+        codex: Option<PathBuf>,
+    ) -> Self {
+        // An older Claude Code had another name for the file, and a newer one still takes it.
+        let own = claude.clone().unwrap_or_else(|| home.join(".claude"));
+        let older = own.join(".config.json");
+        let file = claude.as_deref().unwrap_or(home).join(".claude.json");
         Self {
             home: home.to_path_buf(),
             config: config.to_path_buf(),
-            claude: home.to_path_buf(),
-            codex: home.join(".codex"),
+            claude: if older.is_file() { older } else { file },
+            codex: codex.unwrap_or_else(|| home.join(".codex")),
         }
     }
 
-    /// Where they are here. Claude Code and Codex can be told to use another folder.
+    /// Where they are on this machine.
     pub fn here() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let config = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+        // What is not a whole path would mean another folder wherever this is started.
         let told = |variable: &str| {
             std::env::var_os(variable)
-                .filter(|folder| !folder.is_empty())
                 .map(PathBuf::from)
+                .filter(|folder| folder.is_absolute())
         };
-        let usual = Self::usual(&home, &config);
-        Self {
-            claude: told(ENV_CLAUDE_FOLDER).unwrap_or(usual.claude),
-            codex: told(ENV_CODEX_FOLDER).unwrap_or(usual.codex),
-            ..usual
-        }
+        let (claude, codex) = (told(ENV_CLAUDE_FOLDER), told(ENV_CODEX_FOLDER));
+        Self::new(&home, &config, claude, codex)
     }
 }
 
@@ -174,11 +181,7 @@ pub fn target(client: Client, project: &Path, folders: &Folders, global: bool) -
     let Folders { home, config, .. } = folders;
     let (path, shape, project_scoped) = match (client, global) {
         (Client::ClaudeCode, false) => (project.join(".mcp.json"), Shape::McpServers, true),
-        (Client::ClaudeCode, true) => (
-            folders.claude.join(".claude.json"),
-            Shape::McpServers,
-            false,
-        ),
+        (Client::ClaudeCode, true) => (folders.claude.clone(), Shape::McpServers, false),
         (Client::Cursor, false) => (
             project.join(".cursor").join("mcp.json"),
             Shape::McpServers,
@@ -237,12 +240,10 @@ pub fn detected(client: Client, folders: &Folders, on_path: &dyn Fn(&str) -> boo
     let Folders { home, config, .. } = folders;
     match client {
         Client::ClaudeCode => {
-            folders.claude.join(".claude.json").exists()
-                || home.join(".claude").is_dir()
-                || on_path("claude")
+            folders.claude.exists() || home.join(".claude").is_dir() || on_path("claude")
         }
         Client::Cursor => home.join(".cursor").is_dir() || on_path("cursor"),
-        Client::Codex => folders.codex.is_dir() || on_path("codex"),
+        Client::Codex => folders.codex.is_dir() || home.join(".codex").is_dir() || on_path("codex"),
         Client::Vscode => config.join("Code").join("User").is_dir() || on_path("code"),
         Client::Windsurf => home.join(".codeium").join("windsurf").is_dir() || on_path("windsurf"),
         Client::GeminiCli => {
@@ -498,7 +499,7 @@ mod tests {
         let config = home.join(".config");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&config).unwrap();
-        (dir, project, Folders::usual(&home, &config))
+        (dir, project, Folders::new(&home, &config, None, None))
     }
 
     #[test]
@@ -535,15 +536,21 @@ mod tests {
         }
         assert_eq!(Client::ALL.len(), 7);
         // Two of them can be told to keep their files elsewhere.
-        let told = Folders {
-            claude: home.join("claude"),
-            codex: home.join("codex"),
-            ..folders.clone()
-        };
-        let path = |client| target(client, &project, &told, true).path;
-        assert_eq!(path(Client::ClaudeCode), home.join("claude/.claude.json"));
-        assert_eq!(path(Client::Codex), home.join("codex/config.toml"));
+        let (claude, codex) = (home.join("claude"), home.join("codex"));
+        let told = || Folders::new(home, config, Some(claude.clone()), Some(codex.clone()));
+        let path = |client| target(client, &project, &told(), true).path;
+        assert_eq!(path(Client::ClaudeCode), claude.join(".claude.json"));
+        assert_eq!(path(Client::Codex), codex.join("config.toml"));
         assert_eq!(path(Client::Cursor), home.join(".cursor/mcp.json"));
+        // Where Claude Code has the file by its older name, it reads no other.
+        for own in [&claude, &home.join(".claude")] {
+            std::fs::create_dir_all(own).unwrap();
+            std::fs::write(own.join(".config.json"), "{}").unwrap();
+        }
+        assert_eq!(path(Client::ClaudeCode), claude.join(".config.json"));
+        let usual = Folders::new(home, config, None, None);
+        assert_eq!(usual.claude, home.join(".claude/.config.json"));
+        let told = told();
         let nothing = |_: &str| false;
         assert!(!detected(Client::Codex, &told, &nothing));
         std::fs::create_dir(home.join("codex")).unwrap();

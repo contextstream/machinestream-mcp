@@ -146,12 +146,12 @@ enum Command {
     },
     /// Say which checks passed on exactly the files of a commit, with Markdown for a pull request.
     ///
-    /// Ends with 0 when one passed, and with 1 when none did.
+    /// Ends with 0 when some passed and none failed, with 1 when not, and with 2 when nobody can say.
     Proof {
         /// The commit, when it is not the one that is checked out.
         #[arg(value_name = "COMMIT")]
         commit: Option<String>,
-        /// Print the Markdown alone. When no check passed there is none, and the reason goes to stderr.
+        /// Print the Markdown alone. When there is nothing to show, the reason goes to stderr.
         #[arg(long, conflicts_with = "json")]
         markdown: bool,
         /// Print the structured form.

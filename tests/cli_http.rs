@@ -1119,3 +1119,42 @@ async fn the_checks_that_pass_here_are_written_down_for_every_push() {
     assert!(!said.contains("fixture gate"), "{said}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
 }
+
+/// Where files are named by SHA-256, the engine takes the last commit for an empty one: a check
+/// would run on no files, and may well pass there.
+#[tokio::test]
+async fn a_repository_with_other_ids_is_not_checked() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let other = sandbox.home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    support::git(
+        &other,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    std::fs::write(other.join("a.txt"), "a\n").unwrap();
+    support::git(&other, &["add", "-A"]);
+    support::git(&other, &["commit", "-q", "-m", "start"]);
+    let run = |args: &'static [&'static str]| {
+        let mut command = sandbox.command(&fake, Some(KEY));
+        command.current_dir(&other).args(args).stdin(Stdio::null());
+        async move {
+            let output = command.output().await.unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            (output.status.code().unwrap_or(-1), said)
+        }
+    };
+    let (code, said) = run(&["check", "fixture echo x"]).await;
+    assert_eq!(code, 75, "{said}");
+    assert!(said.contains("names its files by SHA-256"), "{said}");
+    assert_eq!(fake.hellos().len(), 0, "nothing was sent");
+    for args in [
+        &["status"][..],
+        &["doctor"],
+        &["doctor", "--explain-upload"],
+    ] {
+        let (_, said) = run(args).await;
+        assert!(said.contains("names its files by SHA-256"), "{said}");
+    }
+}

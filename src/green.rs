@@ -73,6 +73,8 @@ pub struct Ran<'a> {
     pub cwd: &'a str,
     pub exit: i32,
     pub run_id: &'a str,
+    /// Files that git ignores and that were sent with it: they are in no commit.
+    pub beside: &'a [String],
 }
 
 /// For a command that fails: the last time it passed, and what is different since.
@@ -211,6 +213,7 @@ impl GreenStore {
                 run_id: run.run_id.to_string(),
                 head: head.clone(),
                 clean,
+                beside: Some(run.beside.to_vec()),
             });
         }
         let mut added = false;

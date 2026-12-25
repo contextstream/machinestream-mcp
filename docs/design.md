@@ -33,13 +33,13 @@ src/
   format.rs      result text and structured content; output bounding; run_output selection
   runlog.rs      saved runs (output and record), pruning
   green.rs       the states that passed: keeping them, comparing with them, going back to one
-  green/proof.rs what passed on exactly the files of a commit
     index.rs       which states are kept, how commands came out on them, which one is meant
     shelf.rs       a checkout's states on disk
     compare.rs     what is different, and what may be done about each file
     swap.rs        putting files in place, all of them or none
     git.rs         the git commands this needs
     say.rs         what it says, as text and as structured content
+    proof.rs       what passed on exactly the files of a commit
   routing.rs     checks typed in a shell that go to the service by themselves: where each one runs, and why
     line.rs        reading a shell line for its checks, and replacing them in it
     purpose.rs     what a check does beside checking (it fixes, watches, writes a report)
@@ -87,7 +87,7 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 
 `check_parallel` does steps 3, 5 and 6 for all commands at the same time, against the one snapshot.
 
-The tree of step 7 is what git would call a commit of exactly these files, changed and new ones included. That is what `proof` rests on: it takes the tree of a commit and looks up the results on it. A check that passed before the commit was made counts for it, and one that saw any other file does not. For the commit that is checked out, it also compares the files of the last day's passes with the commit's, and names what is different.
+The tree of step 7 is what git would call a commit of exactly these files, changed and new ones included. That is what `proof` rests on: it takes the tree of a commit and looks up the results on it, in every checkout of this machine, since the same tree is the same files anywhere. A check that passed before the commit was made counts for it, and one that saw any other file does not. The files that a type check takes along and git ignores are no part of that tree: they are kept with the result, and named with it. For the commit that is checked out, it also compares the files of the last day's passes with the commit's, and names what is different.
 
 Cancelling the MCP request drops the run's future, which closes its stream.
 

@@ -257,31 +257,85 @@ fn is_for_everybody(command: &str, folder: &Path) -> bool {
     let is_set = |word: &&&str| line::is_assignment(word);
     let mut variables = words.iter().take_while(is_set);
     variables.all(|word| purpose::is_asked_for(word))
-        && !words.iter().any(|word| is_somebodys_own(word))
+        && !names_somebodys_own(command)
         && !is_a_question(words, folder)
 }
 
-/// Whether a word is about a place that not everybody has: an address, a person's mailbox, a
-/// folder of this machine.
-pub fn is_somebodys_own(word: &str) -> bool {
-    let word = word.trim_matches(['\'', '"']);
-    let value = word.split_once('=').map_or(word, |(_, value)| value);
-    let value = value.trim_matches(['\'', '"']);
-    let numbers: Vec<&str> = value
-        .split([':', '/'])
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .collect();
-    let is_an_address = numbers.len() == 4 && numbers.iter().all(|part| part.parse::<u8>().is_ok());
-    let is_a_mailbox = value.split_once('@').is_some_and(|(name, host)| {
-        let last = host.rsplit('.').next().unwrap_or("");
-        !name.is_empty()
-            && host.contains('.')
-            && last.len() > 1
-            && last.chars().all(|c| c.is_ascii_alphabetic())
-    });
-    value.contains("://") || value.starts_with(['/', '~']) || is_an_address || is_a_mailbox
+/// Whether something in a command belongs to a person or to a machine, so that it is not for a
+/// file or a page that others read: a secret, an address, a folder outside the project, a
+/// variable that is set for it and is not one that says how checks run.
+pub fn names_somebodys_own(command: &str) -> bool {
+    let is_own = |words: &Vec<&str>| {
+        let sets_its_own = |word: &&str| {
+            let is_a_variable = line::is_assignment(word)
+                && word
+                    .split('=')
+                    .next()
+                    .is_some_and(|name| name == name.to_uppercase());
+            is_a_variable && !purpose::is_asked_for(word)
+        };
+        let has_a_value = |at: usize| {
+            words[at].contains('=') || words.get(at + 1).is_some_and(|next| !next.starts_with('-'))
+        };
+        words.iter().any(sets_its_own)
+            || words.iter().any(|word| is_somebodys_own(word))
+            || (0..words.len()).any(|at| is_about_a_place(words[at]) && has_a_value(at))
+    };
+    purpose::secret_in(command).is_some() || line::commands(command).iter().any(is_own)
+}
+
+/// Whether an option is there to name a machine, an account or a service: `--host`, `--base-url`.
+fn is_about_a_place(option: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "account", "dsn", "email", "endpoint", "host", "password", "proxy", "registry", "secret",
+        "server", "token", "uri", "url", "user", "username",
+    ];
+    let name = option.split('=').next().unwrap_or("").to_ascii_lowercase();
+    name.starts_with("--")
+        && name
+            .split(['-', '_', '.'])
+            .any(|part| PARTS.contains(&part))
+}
+
+/// Whether a word names a place that not everybody has: an address, a person's mailbox, a
+/// folder of this machine. It may stand behind an option (`-C/home/me`, `--config=/etc/x`) or in
+/// a list (`src:/home/me/lib`).
+fn is_somebodys_own(word: &str) -> bool {
+    let is_an_address = |part: &str| {
+        let numbers: Vec<&str> = part.split('/').next().unwrap_or("").split('.').collect();
+        numbers.len() == 4 && numbers.iter().all(|number| number.parse::<u8>().is_ok())
+    };
+    let is_a_mailbox = |part: &str| {
+        part.split_once('@').is_some_and(|(name, host)| {
+            let last = host.rsplit('.').next().unwrap_or("");
+            !name.is_empty()
+                && host.contains('.')
+                && last.len() > 1
+                && last.chars().all(|c| c.is_ascii_alphabetic())
+        })
+    };
+    let is_a_folder = |part: &str| {
+        let behind_letters = part
+            .trim_start_matches('-')
+            .trim_start_matches(char::is_alphabetic);
+        part.starts_with(['/', '~']) || (part.starts_with('-') && behind_letters.starts_with('/'))
+    };
+    // `C:\Users\me`, `C:/Users/me`, `\\server\share`.
+    let is_of_windows = word.contains("\\\\")
+        || word.match_indices([':']).any(|(at, _)| {
+            let letter = word[..at].chars().next_back();
+            let before = word[..at].chars().rev().nth(1);
+            let after = word[at + 1..].chars().next();
+            letter.is_some_and(|c| c.is_ascii_alphabetic())
+                && before.is_none_or(|c| !c.is_alphanumeric())
+                && matches!(after, Some('\\' | '/'))
+        });
+    let mut parts = word.split([
+        '=', ':', ',', ';', '<', '>', '(', ')', '[', ']', '{', '}', '\'', '"',
+    ]);
+    word.contains("://")
+        || is_of_windows
+        || parts.any(|part| is_an_address(part) || is_a_mailbox(part) || is_a_folder(part))
 }
 
 /// Whether a command asks about one file, or about the tests of one name.
@@ -548,6 +602,48 @@ mod tests {
                web-test-dist:\n    run: npm run build && npm run test:dist\n    dir: web\n  \
                src-build:\n    run: npm run build\n    dir: web/src\n"
         );
+    }
+
+    #[test]
+    fn what_belongs_to_somebody_is_known_wherever_it_stands() {
+        for command in [
+            "npm test",
+            "CI=true NODE_ENV=test npm test",
+            "cargo test module::tests::name -- --nocapture",
+            "npx vitest@4.0.16 run src/a.test.ts --project=web",
+            "npm run test:unit -w web",
+            "go test ./... -run Test/a_case",
+            "npx tsc --noEmit -p ../tsconfig.json",
+            "npx eslint 'src/**/*.{ts,tsx}' --max-warnings=0",
+            "uv run pytest tests/test_a.py::test_one -k 'a or b'",
+            "npx playwright test --grep=@smoke",
+        ] {
+            assert!(!names_somebodys_own(command), "{command}");
+        }
+        for command in [
+            "cargo test --manifest-path /srv/me/Cargo.toml",
+            "cargo test --manifest-path=/srv/me/Cargo.toml",
+            r"cargo test --manifest-path C:\Users\alice\acme\Cargo.toml",
+            "cargo test --manifest-path C:/Users/alice/acme/Cargo.toml",
+            r"cargo test --manifest-path \\\\server\acme\Cargo.toml",
+            "make -C/home/alice/acme test",
+            "PYTHONPATH=src:/home/alice/acme/lib uv run pytest",
+            "NODE_OPTIONS=--require=/home/alice/setup.js npm test",
+            "DB_HOST=db.staging.acme.example npm test",
+            "npx cross-env DB_NAME=acme npm test",
+            // It says something of its own, and nobody here knows what.
+            "make test RELEASE=acme",
+            "npm test -- --host db.staging.acme.example",
+            "npm test -- --base-url=staging",
+            "npm test -- --cache ~/cache",
+            "npm test -- --user alice",
+            "npm test -- 10.1.2.3:8080",
+            "npm test -- jane.doe@acme.example",
+            "npm test -- --url=https://staging.example",
+            "GITHUB_TOKEN=0123456789abcdef npm test",
+        ] {
+            assert!(names_somebodys_own(command), "{command}");
+        }
     }
 
     #[test]

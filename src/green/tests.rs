@@ -55,14 +55,14 @@ fn executable(_path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path, on: bool) {
+pub fn set_executable(path: &Path, on: bool) {
     use std::os::unix::fs::PermissionsExt;
     let mode = if on { 0o755 } else { 0o644 };
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path, _on: bool) {}
+pub fn set_executable(_path: &Path, _on: bool) {}
 
 impl Project {
     pub fn new() -> Self {
@@ -118,7 +118,7 @@ impl Project {
         fs::read_to_string(self.root.join(path)).unwrap()
     }
 
-    fn remove(&self, path: &str) {
+    pub fn remove(&self, path: &str) {
         fs::remove_file(self.root.join(path)).unwrap();
     }
 
@@ -152,6 +152,7 @@ impl Project {
                 cwd: "",
                 exit: *exit,
                 run_id: "20260101-000000-abcd",
+                beside: &[],
             })
             .collect();
         self.store.record(&snapshot, &head, &ran).await
@@ -175,7 +176,7 @@ impl Project {
         self.shelf().load()
     }
 
-    fn shelf(&self) -> Shelf {
+    pub fn shelf(&self) -> Shelf {
         let root = PathBuf::from(self.git(&["rev-parse", "--show-toplevel"]).trim());
         shelf_for(self.store.dir(), &root)
     }
@@ -896,6 +897,7 @@ async fn a_linked_worktree_has_states_of_its_own() {
         cwd: "",
         exit: 0,
         run_id: "r",
+        beside: &[],
     };
     project.store.record(&snapshot, &head, &[ran]).await;
     fs::write(other.join("src/lib.rs"), "bad\n").unwrap();

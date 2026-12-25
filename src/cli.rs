@@ -370,19 +370,22 @@ pub enum ProofForm {
     Json,
 }
 
-/// `proof`: which checks passed on exactly the files of a commit. Ends with 0 when one did.
-/// Local: no account and no network.
+/// `proof`: which checks passed on exactly the files of a commit. Ends with 0 when some did and
+/// none failed (and, for the Markdown, when there is any), with 1 when not, and with 2 when
+/// nobody can say. Local: no account and no network.
 pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
+    const NOBODY_KNOWS: i32 = 2;
     let Some(store) = kept_states() else {
-        return 1;
+        return NOBODY_KNOWS;
     };
     let proof = match store.proof(root, commit).await {
         Ok(proof) => proof,
         Err(error) => {
             eprintln!("{error}.");
-            return 1;
+            return NOBODY_KNOWS;
         }
     };
+    let mut is_good = proof.is_proven();
     let runs = RunStore::default();
     let took = |seen: &green::Seen| runs.seconds_of(&seen.run_id);
     let text = || green::proof_text(&proof, &took, Reader::Person, chrono::Utc::now());
@@ -391,7 +394,10 @@ pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
         ProofForm::Markdown => match green::proof_markdown(&proof, &took) {
             Some(markdown) => println!("{markdown}"),
             // Whoever puts it into a description gets nothing, and reads why.
-            None => eprintln!("{}", text()),
+            None => {
+                is_good = false;
+                eprintln!("{}", text());
+            }
         },
         ProofForm::Json => println!(
             "{}",
@@ -399,7 +405,7 @@ pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
                 .unwrap_or_default()
         ),
     }
-    i32::from(proof.passed.is_empty())
+    i32::from(!is_good)
 }
 
 /// `last-green`: the last state that passed, what changed since, and the way back to it.
@@ -792,6 +798,9 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
     let snapshot = CheckoutSnapshot::capture(root)
         .await
         .map_err(|error| error.to_string())?;
+    if !status::has_known_ids(&snapshot.root).await {
+        return Err(status::OTHER_IDS.to_string());
+    }
     let pack = snapshot
         .initial_pack()
         .await
