@@ -22,7 +22,7 @@ use crate::engine::Engine;
 use crate::format::age_text;
 use crate::own_programs::{checkout_of, main_checkout};
 use crate::routing::memory::{self, Memory};
-use crate::routing::Switch;
+use crate::routing::{self, Switch};
 
 /// `off` never gets it ready.
 pub const ENV_SWITCH: &str = "MACHINESTREAM_PREPARE";
@@ -34,10 +34,19 @@ const AWAKE: Duration = Duration::from_secs(10 * 60);
 /// see whether it answers.
 pub const A_SESSION: Duration = Duration::from_secs(2);
 
-/// By its own switch, or by the one that keeps every check here.
-fn switched_off() -> bool {
+/// The variable that turns it off: its own, or one that keeps every check here.
+fn switched_off() -> Option<&'static str> {
     let own = std::env::var(ENV_SWITCH).ok();
-    command_hints::switched_off(own.as_deref()) || Switch::in_env() == Some(Switch::Off)
+    if command_hints::switched_off(own.as_deref()) {
+        return Some(ENV_SWITCH);
+    }
+    (Switch::in_env() == Some(Switch::Off)).then(|| {
+        if std::env::var_os(routing::ENV_SWITCH).is_some() {
+            routing::ENV_SWITCH
+        } else {
+            command_hints::ENV_SWITCH
+        }
+    })
 }
 
 /// Whether the machine is worth getting ready for the checkout of `folder`, by what is known on
@@ -77,24 +86,24 @@ pub fn take_turn(
     let Ok(folder) = folder.canonicalize() else {
         return false;
     };
-    if switched_off() || !is_due(times, memory, &folder, memory::now()) || !may_go() {
+    if switched_off().is_some() || !is_due(times, memory, &folder, memory::now()) || !may_go() {
         return false;
     }
     Memory::change(|memory| memory.now_ready(&checkout_key(&folder)))
 }
 
 /// [`take_turn`], with what is known read now.
-pub fn take_turn_in(folder: &Path) -> bool {
+pub fn take_turn_in(folder: &Path, may_go: impl FnOnce() -> bool) -> bool {
     let times = mcp_client::check_routing::store_path()
         .map(|path| Store::read(&path))
         .unwrap_or_default();
-    take_turn(&times, &Memory::read(), folder, || true)
+    take_turn(&times, &Memory::read(), folder, may_go)
 }
 
 /// One line for `doctor`: whether this happens, and when it last did for `folder`.
 pub fn state(folder: &Path) -> String {
-    if switched_off() {
-        return format!("warm start: off ({ENV_SWITCH}=off)");
+    if let Some(name) = switched_off() {
+        return format!("warm start: off ({name}=off)");
     }
     let last = checkout_of(folder)
         .and_then(|top| Memory::read().made_ready(&checkout_key(top)))

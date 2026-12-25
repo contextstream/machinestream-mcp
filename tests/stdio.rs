@@ -69,8 +69,8 @@ async fn a_session_starts_with_the_machine_getting_ready() {
 #[tokio::test]
 async fn no_session_starts_so_for_somebody_who_turned_it_off() {
     let fake = Fake::start().await;
-    let (switched, routed) = (Sandbox::new(), Sandbox::new());
-    for sandbox in [&switched, &routed] {
+    let (switched, routed, denied) = (Sandbox::new(), Sandbox::new(), Sandbox::new());
+    for sandbox in [&switched, &routed, &denied] {
         sandbox.ran_there(Duration::from_secs(20 * 60));
     }
     let mut command = switched.command(&fake, Some(KEY));
@@ -80,7 +80,22 @@ async fn no_session_starts_so_for_somebody_who_turned_it_off() {
     let off = off.args(["routing", "off"]).output().await.unwrap();
     assert!(off.status.success());
     let _another = McpClient::start(routed.command(&fake, Some(KEY))).await;
+    // A rule of Claude Code against the tool says the same.
+    let settings = denied.home.join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let rules = json!({"permissions": {"deny": ["mcp__machinestream__check"]}});
+    std::fs::write(&settings, rules.to_string()).unwrap();
+    let in_claude_code = || {
+        let mut command = denied.command(&fake, Some(KEY));
+        command.env("CLAUDECODE", "1");
+        command
+    };
+    let _third = McpClient::start(in_claude_code()).await;
     assert!(!fake.is_prepared(1, Duration::from_secs(5)).await);
+    // Without that rule it is a session like any other.
+    std::fs::write(&settings, "{}").unwrap();
+    let _fourth = McpClient::start(in_claude_code()).await;
+    assert!(fake.is_prepared(1, Duration::from_secs(10)).await);
 }
 
 #[tokio::test]

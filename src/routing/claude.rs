@@ -509,6 +509,16 @@ pub fn on() -> bool {
         .is_some_and(|file| matches!(file.state(), State::On(program) if program.is_file()))
 }
 
+/// Whether the rules of a session in `project` leave a way for a check to go: the `check` tool of
+/// this server, or a typed one, when it is handed over.
+pub fn lets_checks_go(project: &Path) -> bool {
+    let rules = rules_for(project);
+    rules.let_tool_go(crate::engine::CHECK_TOOL)
+        || (on()
+            && std::env::current_exe()
+                .is_ok_and(|program| rules.let_checks_go(&super::shell_word(&program))))
+}
+
 /// Whether this process was started by Claude Code.
 pub fn started_us() -> bool {
     std::env::var_os("CLAUDECODE").is_some()

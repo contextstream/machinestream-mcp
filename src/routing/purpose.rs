@@ -437,6 +437,13 @@ pub fn goes_along(word: &str) -> bool {
         "SDKMAN_DIR",
         "VOLTA_HOME",
     ];
+    let name = word.split('=').next().unwrap_or(word);
+    WHERE_PROGRAMS_ARE.contains(&name) || is_asked_for(word)
+}
+
+/// Whether `NAME=value` is one of those that the service asks the session for, with a value that
+/// means the same on any machine.
+pub fn is_asked_for(word: &str) -> bool {
     const ASKED_FOR: &[&str] = &[
         "CARGO_INCREMENTAL",
         "CARGO_TERM_COLOR",
@@ -460,7 +467,7 @@ pub fn goes_along(word: &str) -> bool {
         || [" /", "=/", "$", "`"]
             .iter()
             .any(|sign| value.contains(sign));
-    WHERE_PROGRAMS_ARE.contains(&name) || (ASKED_FOR.contains(&name) && !is_about_here)
+    ASKED_FOR.contains(&name) && !is_about_here
 }
 
 /// Whether a command puts a project's packages in place, which the service does by itself.
@@ -629,9 +636,9 @@ fn runs_one(words: &[&str], folder: Option<&Path>, is_so: &dyn Fn(&[&str]) -> bo
     false
 }
 
-/// The script of a package that a command runs, by its name.
-pub fn script_of<'a>(words: &[&'a str]) -> Option<&'a str> {
-    Script::read(words).map(|script| script.name)
+/// The script of a package that a command runs, by its name, and what it is given.
+pub fn script_of<'a>(words: &[&'a str]) -> Option<(&'a str, Vec<&'a str>)> {
+    Script::read(words).map(|script| (script.name, script.more))
 }
 
 /// The program a command runs, without what only starts it.
@@ -794,7 +801,7 @@ fn base(word: &str) -> &str {
 
 /// A command from its tool on: without the variables, the time limit and the program that only
 /// starts it (`npx`, `uv run`, `python -m`), and without the folder of the tool.
-fn tool_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
+pub fn tool_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
     let mut rest = words;
     let options = |words: &[&str]| {
         words

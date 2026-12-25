@@ -19,6 +19,8 @@ use crate::own_programs;
 pub struct Rules {
     /// Each deny or ask rule for a shell command, cut at its `*`.
     patterns: Vec<Pattern>,
+    /// Those for a tool of an MCP server (`mcp__server__tool`).
+    tools: Vec<String>,
     /// Commands run in a sandbox, which keeps them off the network.
     sandboxed: bool,
     /// The commands that run outside it.
@@ -62,6 +64,9 @@ impl Rules {
     /// Add one deny or ask rule.
     pub fn add_rule(&mut self, rule: &str) {
         self.patterns.extend(Pattern::of(rule));
+        if rule.trim().starts_with("mcp__") {
+            self.tools.push(rule.trim().to_string());
+        }
     }
 
     pub fn add(&mut self, settings: &Value) {
@@ -99,6 +104,19 @@ impl Rules {
         self.unreadable.is_none()
             && !self.keeps_inside(super::PROGRAM)
             && !self.may_mean(&format!("{program} check 'npm test'"))
+    }
+
+    /// Whether an agent can call `tool` of this server, by whatever name with this program's in
+    /// it the server goes.
+    pub fn let_tool_go(&self, tool: &str) -> bool {
+        let means_it = |rule: &String| {
+            let mut parts = rule["mcp__".len()..].splitn(2, "__");
+            let server = parts.next().unwrap_or("");
+            let named = parts.next();
+            (server == "*" || server.contains("machinestream"))
+                && named.is_none_or(|one| one == "*" || one == tool)
+        };
+        self.unreadable.is_none() && !self.tools.iter().any(means_it)
     }
 
     /// This one command runs outside the sandbox.
@@ -299,6 +317,51 @@ mod tests {
                 assert!(rules.may_mean(line), "{rule} means {line}");
             }
         }
+    }
+
+    #[test]
+    fn a_rule_against_the_tool_or_the_command_is_a_no() {
+        let program = "/home/me/.local/bin/machinestream-mcp";
+        // The settings, whether the tool may be called, and whether a typed check may go.
+        for (settings, tool, typed) in [
+            (json!({}), true, true),
+            (
+                json!({"permissions": {"deny": ["mcp__machinestream"]}}),
+                false,
+                true,
+            ),
+            (
+                json!({"permissions": {"deny": ["mcp__machinestream__*"]}}),
+                false,
+                true,
+            ),
+            (
+                json!({"permissions": {"ask": ["mcp__machinestream__check"]}}),
+                false,
+                true,
+            ),
+            (
+                json!({"permissions": {"deny": ["mcp__machinestream__setup", "mcp__other__check"]}}),
+                true,
+                true,
+            ),
+            (
+                json!({"permissions": {"deny": ["Bash(*machinestream-mcp *)"]}}),
+                true,
+                false,
+            ),
+            (json!({"sandbox": {"enabled": true}}), true, false),
+        ] {
+            let rules = rules(settings.clone());
+            assert_eq!(rules.let_tool_go("check"), tool, "{settings}");
+            assert_eq!(rules.let_checks_go(program), typed, "{settings}");
+        }
+        let unreadable = Rules {
+            unreadable: Some(PathBuf::from("settings.json")),
+            ..Rules::default()
+        };
+        assert!(!unreadable.let_tool_go("check"));
+        assert!(!unreadable.let_checks_go(program));
     }
 
     #[test]

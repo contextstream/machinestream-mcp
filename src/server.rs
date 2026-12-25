@@ -691,14 +691,17 @@ impl MachineStream {
     }
 
     /// Have the machine ready for the first check of the session that starts now ([`ready`]).
-    pub fn get_ready(&self) {
+    pub fn get_ready(&self, client: Option<&str>) {
         let Roots::Fixed(root) = &self.core.roots else {
             return;
         };
+        let in_claude_code =
+            self.is_claude_codes_own() || client.is_some_and(|name| name.contains("claude-code"));
         let (server, root) = (self.clone(), root.clone());
         tokio::spawn(async move {
             tokio::time::sleep(ready::A_SESSION).await;
-            if ready::take_turn_in(&root) {
+            let may_go = || !in_claude_code || routing::claude::lets_checks_go(&root);
+            if ready::take_turn_in(&root, may_go) {
                 if let Some(engine) = server.engine_for(&Settings::resolve(), &root).await {
                     ready::prepare(&engine).await;
                 }

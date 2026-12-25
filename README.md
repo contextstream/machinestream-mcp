@@ -254,7 +254,7 @@ What your agent checks, every push can check too. MachineStream runs the checks 
 machinestream-mcp push-checks
 ```
 
-Then commit it and turn the repository on in the [console](https://console.machinestream.io/pushes). How it works, and who can run what: [push checks](https://machinestream.io/docs/push-checks).
+Then commit it and turn the repository on in the [console](https://console.machinestream.io/pushes). A push's checks use Context Credits by their run time, as those of your agent do. How it works, and who can run what: [push checks](https://machinestream.io/docs/push-checks).
 
 ### Also in the box
 
@@ -304,7 +304,7 @@ machinestream-mcp doctor --explain-upload
 
 **Sent ahead of a check, so that the first one does not wait**
 
-- The same snapshot without a command, for a checkout whose checks ran remotely in the last seven days: when a client starts a session there, and when Claude Code types a command after a break of more than ten minutes. The machine wakes, takes the checkout over and installs its packages. This happens once at most between two checks, once for a new worktree of such a repository, and costs nothing. It does not happen where no check may go: with one of your deny or ask rules about it, or in Claude Code's sandbox. `MACHINESTREAM_PREPARE=off` never does it, nor does `MACHINESTREAM=off`, and `routing off` ends it until the next check that you or your agent send.
+- The same snapshot without a command, for a checkout whose checks ran remotely in the last seven days: when a client starts a session there, and when Claude Code types a command after a break of more than ten minutes. The machine wakes, takes the checkout over and installs its packages. This happens once at most between two checks, once for a new worktree of such a repository, and costs nothing. In Claude Code it does not happen where no check may go: where a deny or ask rule of yours is about it, or, for the commands it types, in its sandbox. `MACHINESTREAM_PREPARE=off` never does it, nor does `MACHINESTREAM=off`, and `routing off` ends it until the next check that you or your agent send.
 
 **Asked at most once a day, when you or your agent look at the status**
 

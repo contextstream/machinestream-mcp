@@ -3,7 +3,8 @@
 //! MachineStream runs the checks a repository names in `.machinestream.yml` on every push to
 //! GitHub. Which ones that should be is known on this machine: those that ran on this checkout
 //! and pass. One that looks at a single file, or at the tests of one name, was somebody's
-//! question of the moment and is left out.
+//! question of the moment and is left out. So is one with something in it that belongs to a
+//! person or a machine: the file is committed.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -14,6 +15,7 @@ use crate::routing::{line, purpose};
 
 pub const FILE: &str = ".machinestream.yml";
 const DOCS: &str = "https://machinestream.io/docs/push-checks";
+const PRICE: &str = "https://machinestream.io/pricing";
 const CONSOLE: &str = "https://console.machinestream.io/pushes";
 
 /// How many checks a push runs.
@@ -35,11 +37,14 @@ pub async fn run(folder: &Path, write: bool) -> i32 {
         eprintln!("This folder is in no git repository.");
         return 1;
     };
-    let passing = match GreenStore::enabled() {
-        Some(store) => store.passing(&top),
-        None => Vec::new(),
+    let Some(store) = GreenStore::enabled() else {
+        println!(
+            "Which checks pass here is not remembered, because {}=off is set. What the file can hold: {DOCS}",
+            crate::config::ENV_LAST_GREEN
+        );
+        return 1;
     };
-    let checks = proposed(&passing, &top);
+    let checks = proposed(&store.passing(&top), &top);
     let path = top.join(FILE);
     if let Ok(text) = std::fs::read_to_string(&path) {
         return with_a_file(&text, checks);
@@ -57,7 +62,7 @@ pub async fn run(folder: &Path, write: bool) -> i32 {
     for line in text.lines() {
         println!("    {line}");
     }
-    println!();
+    println!("\nA push's checks use Context Credits by their run time, as those of your agent do: {PRICE}\n");
     let agreed = write
         || crate::setup_cli::confirm(&format!("Write this to {}?", path.display()))
             .unwrap_or(false);
@@ -86,10 +91,13 @@ pub async fn run(folder: &Path, write: bool) -> i32 {
 
 /// What there is to say when the repository has the file already: it is somebody's own.
 fn with_a_file(text: &str, checks: Vec<Check>) -> i32 {
-    let missing: Vec<Check> = checks
-        .into_iter()
-        .filter(|check| !text.contains(&check.run))
-        .collect();
+    let named = named_in(text);
+    let is_named = |check: &Check| {
+        named
+            .iter()
+            .any(|(run, dir)| *run == check.run && *dir == check.dir)
+    };
+    let missing: Vec<Check> = checks.into_iter().filter(|one| !is_named(one)).collect();
     if missing.is_empty() {
         println!("{FILE} is there, and names every check that passes here on MachineStream.");
         return 0;
@@ -103,33 +111,64 @@ fn with_a_file(text: &str, checks: Vec<Check>) -> i32 {
     0
 }
 
+/// The commands that a file names, each with its folder, by the lines of the plain kind that
+/// it is made of. What is written in another way is not found, and no harm comes of that.
+fn named_in(text: &str) -> Vec<(String, String)> {
+    let value = |text: &str| {
+        let text = text.trim();
+        match text.chars().next() {
+            Some('"') => serde_json::from_str(text).unwrap_or_default(),
+            Some('\'') => text.trim_matches('\'').replace("''", "'"),
+            _ => text.to_string(),
+        }
+    };
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut in_checks = false;
+    // How far in the names of the checks stand.
+    let mut names_at = None;
+    for line in text.lines() {
+        let line = line.split(" #").next().unwrap_or("").trim_end();
+        let bare = line.trim_start();
+        if bare.is_empty() || bare.starts_with('#') {
+            continue;
+        }
+        let at = line.len() - bare.len();
+        if at == 0 {
+            in_checks = bare == "checks:";
+            continue;
+        }
+        let Some((key, given)) = bare.split_once(':').filter(|_| in_checks) else {
+            continue;
+        };
+        if at <= *names_at.get_or_insert(at) {
+            named.push((value(given), String::new()));
+        } else if let Some(last) = named.last_mut() {
+            match key.trim() {
+                "run" => last.0 = value(given),
+                "dir" => last.1 = value(given).trim_matches('/').to_string(),
+                _ => {}
+            }
+        }
+    }
+    named
+}
+
 /// The checks for the file, by what passed in the checkout at `top`: the newest first, in the
 /// order of what a person looks at.
 fn proposed(passing: &[Passing], top: &Path) -> Vec<Check> {
     let mut found: Vec<Check> = Vec::new();
     for one in passing {
-        let mut dir = one.cwd.clone();
-        // Steps in a row are checks of their own, in the folder a `cd` before them goes to.
-        let steps = line::in_a_row(&one.command).unwrap_or_else(|| vec![one.command.as_str()]);
-        for step in steps {
-            let step = step.trim();
-            if let Some(to) = step.strip_prefix("cd ") {
-                match inside(&dir, to) {
-                    Some(there) => dir = there,
-                    None => break,
-                }
-                continue;
+        for (dir, run) in checks_of(one, top) {
+            let is_there = found.iter().any(|it| it.run == run && it.dir == dir);
+            let folder = top.join(&dir);
+            let steps = line::in_a_row(&run).unwrap_or_else(|| vec![run.as_str()]);
+            if !is_there && steps.iter().all(|step| is_for_everybody(step, &folder)) {
+                found.push(Check {
+                    name: String::new(),
+                    run,
+                    dir,
+                });
             }
-            let says_something = line::programs(step).is_some_and(|names| names.is_empty());
-            let is_there = found.iter().any(|it| it.run == step && it.dir == dir);
-            if says_something || is_there || !is_for_everybody(step, &top.join(&dir)) {
-                continue;
-            }
-            found.push(Check {
-                name: String::new(),
-                run: step.to_string(),
-                dir: dir.clone(),
-            });
         }
     }
     found.truncate(MOST);
@@ -147,6 +186,40 @@ fn proposed(passing: &[Passing], top: &Path) -> Vec<Check> {
             .find(|name| !taken.contains(name));
         check.name = name.unwrap_or(base);
         taken.insert(check.name.clone());
+    }
+    found
+}
+
+/// The checks that a command is made of, each with its folder. Steps in a row are checks of
+/// their own, but for those that a build is among: each push check has its own files, and those
+/// of the build would be missing in the others.
+fn checks_of(passed: &Passing, top: &Path) -> Vec<(String, String)> {
+    let mut dir = passed.cwd.clone();
+    let steps = line::in_a_row(&passed.command).unwrap_or_else(|| vec![&passed.command]);
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut builds = false;
+    for step in steps {
+        let step = step.trim();
+        if let Some(to) = step.strip_prefix("cd ") {
+            match inside(&dir, to) {
+                // From another folder, a row cannot go on in this one.
+                Some(there) if !(builds && there != dir) => dir = there,
+                _ => return Vec::new(),
+            }
+            continue;
+        }
+        if line::programs(step).is_some_and(|names| names.is_empty()) {
+            // It says something, or looks.
+            continue;
+        }
+        match found.last_mut().filter(|_| builds) {
+            Some((_, row)) => {
+                row.push_str(" && ");
+                row.push_str(step);
+            }
+            None => found.push((dir.clone(), step.to_string())),
+        }
+        builds |= purpose::builds(step) || purpose::makes_files(step, Some(&top.join(&dir)));
     }
     found
 }
@@ -172,19 +245,8 @@ fn inside(dir: &str, to: &str) -> Option<String> {
 }
 
 /// Whether a command is a check of the project, for anybody who pushes: not of one file or of
-/// the tests of one name, with nothing in it that only this machine or this shell has.
+/// the tests of one name, with nothing in it that belongs to a person, a machine or a shell.
 fn is_for_everybody(command: &str, folder: &Path) -> bool {
-    const ONE_NAME: &[&str] = &[
-        "-t",
-        "-k",
-        "-g",
-        "-run",
-        "--exact",
-        "--grep",
-        "--only",
-        "--testNamePattern",
-        "--test-name-pattern",
-    ];
     if purpose::of(command, Some(folder)).is_some() || command.contains(['$', '`', '\n', '\\']) {
         return false;
     }
@@ -192,52 +254,170 @@ fn is_for_everybody(command: &str, folder: &Path) -> bool {
     let [words] = commands.as_slice() else {
         return false;
     };
-    let is_a_file = |word: &str| {
-        let word = word.trim_matches(['\'', '"']);
-        let path = word.split("::").next().unwrap_or(word);
-        let path = path.split(':').next().unwrap_or(path);
-        path.contains('.') && folder.join(path).is_file()
-    };
-    // `cargo test some_name`, `npm test -- some_name`.
-    let after = |sign: &str| {
-        let at = words.iter().position(|word| *word == sign)?;
-        words.get(at + 1).copied()
-    };
-    let named = match words.first() {
-        Some(&"cargo") => after("test"),
-        Some(&("npm" | "pnpm" | "yarn" | "bun")) => after("--"),
-        _ => None,
-    };
-    let of_a_name = named.is_some_and(|word| !word.starts_with('-'));
-    let one =
-        |word: &&str| ONE_NAME.contains(&word.split('=').next().unwrap_or(word)) || is_a_file(word);
+    let is_set = |word: &&&str| line::is_assignment(word);
+    let mut variables = words.iter().take_while(is_set);
+    variables.all(|word| purpose::is_asked_for(word))
+        && !words.iter().any(|word| is_somebodys_own(word))
+        && !is_a_question(words, folder)
+}
+
+/// Whether a word is about a place that not everybody has: an address, a person's mailbox, a
+/// folder of this machine.
+fn is_somebodys_own(word: &str) -> bool {
+    let word = word.trim_matches(['\'', '"']);
+    let value = word.split_once('=').map_or(word, |(_, value)| value);
+    let value = value.trim_matches(['\'', '"']);
+    let numbers: Vec<&str> = value
+        .split([':', '/'])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .collect();
+    let is_an_address = numbers.len() == 4 && numbers.iter().all(|part| part.parse::<u8>().is_ok());
+    let is_a_mailbox = value.split_once('@').is_some_and(|(name, host)| {
+        let last = host.rsplit('.').next().unwrap_or("");
+        !name.is_empty()
+            && host.contains('.')
+            && last.len() > 1
+            && last.chars().all(|c| c.is_ascii_alphabetic())
+    });
+    value.contains("://") || value.starts_with(['/', '~']) || is_an_address || is_a_mailbox
+}
+
+/// Whether a command asks about one file, or about the tests of one name.
+fn is_a_question(words: &[&str], folder: &Path) -> bool {
+    /// What follows these is a name.
+    const ONE_NAME: &[&str] = &[
+        "-t",
+        "-k",
+        "-g",
+        "-E",
+        "-run",
+        "--exact",
+        "--grep",
+        "--only",
+        "--bench",
+        "--bin",
+        "--example",
+        "--test",
+        "--testNamePattern",
+        "--testPathPattern",
+        "--testPathPatterns",
+        "--test-name-pattern",
+    ];
+    /// What follows these belongs to them.
+    const WITH_A_VALUE: &[&str] = &[
+        "-F",
+        "-c",
+        "-j",
+        "-m",
+        "-n",
+        "-o",
+        "-p",
+        "-r",
+        "-Z",
+        "-w",
+        "-count",
+        "-coverprofile",
+        "-parallel",
+        "-tags",
+        "-timeout",
+        "--browser",
+        "--color",
+        "--config",
+        "--cov",
+        "--environment",
+        "--exclude",
+        "--features",
+        "--format",
+        "--jobs",
+        "--manifest-path",
+        "--maxWorkers",
+        "--maxfail",
+        "--message-format",
+        "--package",
+        "--pool",
+        "--profile",
+        "--project",
+        "--reporter",
+        "--retries",
+        "--shard",
+        "--skip",
+        "--target",
+        "--target-dir",
+        "--tb",
+        "--test-threads",
+        "--testTimeout",
+        "--timeout",
+        "--workers",
+        "--workspace",
+    ];
+    /// Programs that run the tests of the names they are given.
+    const TEST_RUNNERS: &[&str] = &[
+        "ava",
+        "jasmine",
+        "jest",
+        "mocha",
+        "phpunit",
+        "playwright",
+        "py.test",
+        "pytest",
+        "rspec",
+        "tap",
+        "vitest",
+    ];
+    let plain = |word: &str| word.trim_matches(['\'', '"']).to_string();
     // A tool's own configuration is a file, too (`-p tsconfig.build.json`).
-    let configured =
+    let configures =
         |word: &str| word.ends_with(".json") || word.ends_with(".toml") || word.contains("config");
-    !of_a_name
-        && !words
-            .iter()
-            .skip(1)
-            .any(|word| one(word) && !configured(word))
+    let is_a_file = |word: &&str| {
+        let word = plain(word);
+        let path = word.split("::").next().unwrap_or("");
+        let path = path.split(':').next().unwrap_or("");
+        !configures(&word) && path.contains('.') && folder.join(path).is_file()
+    };
+    let asks_for_one = |word: &&str| ONE_NAME.contains(&word.split('=').next().unwrap_or(word));
+    if words
+        .iter()
+        .skip(1)
+        .any(|word| asks_for_one(word) || is_a_file(word))
+    {
+        return true;
+    }
+    // What a test runner, or the script that may be one, is given besides options.
+    let given = if let Some((_, more)) = purpose::script_of(words) {
+        more
+    } else {
+        let tool = purpose::tool_words(words);
+        match tool[..] {
+            ["cargo", "nextest", "run", ref rest @ ..]
+            | ["cargo", "test" | "t", ref rest @ ..]
+            | ["go" | "bun" | "deno", "test", ref rest @ ..]
+            | ["playwright", "test", ref rest @ ..]
+            | ["vitest", "run" | "watch" | "bench", ref rest @ ..] => rest.to_vec(),
+            [name, ref rest @ ..] if TEST_RUNNERS.contains(&name) => rest.to_vec(),
+            _ => Vec::new(),
+        }
+    };
+    let mut is_a_value = false;
+    given.iter().any(|word| {
+        let belongs = std::mem::replace(&mut is_a_value, WITH_A_VALUE.contains(word));
+        let word = plain(word);
+        let is_a_place = word.contains(['*', '…']) || word.contains("...");
+        !(belongs || word.starts_with('-') || is_a_place || folder.join(&word).is_dir())
+    })
 }
 
 /// What a check is called: the script's own name, or what its tool does.
 fn kind_of(command: &str) -> String {
-    let commands = line::commands(command);
-    let words: Vec<&str> = commands.into_iter().next().unwrap_or_default();
-    let words: Vec<&str> = words
-        .into_iter()
-        .skip_while(|word| line::is_assignment(word))
-        .collect();
-    if let Some(name) = purpose::script_of(&words) {
+    // A row is there for its last step.
+    let words = line::commands(command).pop().unwrap_or_default();
+    if let Some((name, _)) = purpose::script_of(&words) {
         return plain(name);
     }
-    let tool = purpose::program(command);
-    let sub = words
-        .iter()
-        .position(|word| *word == tool || word.ends_with(&format!("/{tool}")));
-    let sub = sub.and_then(|at| words.get(at + 1)).copied().unwrap_or("");
-    let kind = match (tool.as_str(), sub) {
+    let tool = purpose::tool_words(&words);
+    let sub = tool.get(1).copied().unwrap_or("");
+    let kind = match (tool.first().copied().unwrap_or(""), sub) {
         ("cargo" | "go" | "make" | "just" | "task", sub)
             if !sub.is_empty() && !sub.starts_with('-') =>
         {
@@ -309,15 +489,17 @@ fn yaml(checks: &[Check]) -> String {
 /// A text as YAML has it: as it is, where nothing in it means something else there, or quoted
 /// as in JSON.
 fn scalar(text: &str) -> String {
-    let first = text.starts_with(|c: char| c.is_ascii_alphanumeric());
+    // A number or a date begins with a digit.
+    let first = text.starts_with(|c: char| c.is_ascii_alphabetic());
     let plain = text
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || " ./_=@+-,".contains(c));
-    let special = matches!(
-        text,
-        "true" | "false" | "null" | "yes" | "no" | "on" | "off"
-    ) || text.parse::<f64>().is_ok()
-        || text.ends_with(' ');
+        .all(|c| c.is_ascii_alphanumeric() || " ./_=@+-,:&".contains(c));
+    let special = text.contains(": ")
+        || text.ends_with([' ', ':'])
+        || matches!(
+            text.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
+        );
     if first && plain && !special {
         text.to_string()
     } else {
@@ -355,6 +537,7 @@ mod tests {
                 passed("web", "npm run lint && npm test && echo done"),
                 passed("", "cd web/src && npm run build"),
                 passed("web", "cd ../.. && npm run build"),
+                passed("web", "npm run build && npm run test:dist && echo done"),
             ]),
             "checks:\n  \
                types: npx tsc --noEmit -p tsconfig.build.json\n  \
@@ -362,6 +545,7 @@ mod tests {
                web-lint:\n    run: npm run lint\n    dir: web\n  \
                test: cargo test --workspace\n  \
                web-test:\n    run: npm test\n    dir: web\n  \
+               web-test-dist:\n    run: npm run build && npm run test:dist\n    dir: web\n  \
                src-build:\n    run: npm run build\n    dir: web/src\n"
         );
     }
@@ -379,18 +563,81 @@ mod tests {
             ("", "npx eslint . --fix"),
             ("", "npm test -- $HOME"),
             ("", "echo done"),
+            ("", "npm test adds"),
+            ("", "npx vitest run token"),
+            ("", "npx vitest --project unit token"),
+            ("", "npx jest auth"),
+            ("", "npx playwright test login"),
+            ("", "uv run pytest tests/test_none.py"),
+            ("", "cargo test -- parse_yaml"),
+            ("", "cargo test -p api parse_yaml"),
+            ("", "cargo test --lib parse_yaml"),
+            ("", "cargo test --test routing"),
+            ("", "cargo nextest run parse_yaml"),
+            // It belongs to somebody.
             ("", "API_KEY=0123456789 npm test"),
+            ("", "TEST_EMAIL=jane.doe@acme.example npm test"),
+            ("", "DATABASE_URL=postgres://db.example/app npm test"),
+            ("", "npm test -- --host=10.1.2.3"),
+            ("", "npm test -- --url=https://staging.example"),
+            ("", "npx eslint --config /home/me/eslint.config.js ."),
+            ("", "npm run build && cd web && npm test"),
         ] {
             assert_eq!(file(&[passed(cwd, command)]), "checks:\n", "{command}");
         }
         for command in [
             "cargo test -p api",
             "cargo test",
+            "cargo test --workspace -- --test-threads 1",
+            "cargo nextest run --profile ci",
             "go test ./...",
+            "go test -count 1 ./...",
             "npm test -- --ci",
+            "npm test -w web",
+            "npx vitest run --project unit",
+            "npx vitest@2.1 run web",
+            "uv run pytest web/src -q",
+            "npx mocha 'test/**/*.js'",
+            "CI=true npm test",
+            "npx eslint .",
+            "npx tsc --noEmit -p tsconfig.build.json",
         ] {
             assert_ne!(file(&[passed("", command)]), "checks:\n", "{command}");
         }
+    }
+
+    #[test]
+    fn a_file_that_is_there_is_read_for_what_it_names() {
+        let named = |text: &str| -> Vec<String> {
+            let mut all: Vec<String> = named_in(text)
+                .into_iter()
+                .map(|(run, dir)| format!("{dir}|{run}"))
+                .collect();
+            all.sort();
+            all
+        };
+        let text = "# npm run lint\nbranches:\n  - main\nchecks:\n  test: npm test  # all\n  lint:\n    run: \"npm run lint: x\"\n    timeout: 20\n  web:\n    dir: ./web/\n    run: 'npm test'\n";
+        assert_eq!(
+            named(text),
+            ["./web|npm test", "|npm run lint: x", "|npm test"]
+        );
+        // As this program writes it.
+        let ours = [
+            Check {
+                name: "a".into(),
+                run: "npx playwright test --project='a b'".into(),
+                dir: String::new(),
+            },
+            Check {
+                name: "b".into(),
+                run: "npm test".into(),
+                dir: "web".into(),
+            },
+        ];
+        assert_eq!(
+            named(&yaml(&ours)),
+            ["web|npm test", "|npx playwright test --project='a b'"]
+        );
     }
 
     #[test]
@@ -417,14 +664,18 @@ mod tests {
 
     #[test]
     fn a_command_is_the_same_after_it_was_read_as_yaml() {
-        assert_eq!(scalar("npm test"), "npm test");
+        for plain in ["npm test", "npm run build && npm run test:dist", "web"] {
+            assert_eq!(scalar(plain), plain);
+        }
+        assert_eq!(scalar("npm run a:"), r#""npm run a:""#);
         assert_eq!(
             scalar("npx playwright test --project='a b'"),
             r#""npx playwright test --project='a b'""#
         );
         assert_eq!(scalar("npm test: all # x"), r#""npm test: all # x""#);
         assert_eq!(scalar("--check"), r#""--check""#);
-        assert_eq!(scalar("true"), r#""true""#);
-        assert_eq!(scalar("1.5"), r#""1.5""#);
+        for text in ["true", "No", "1.5", "0x10", "2024-01-01", "off"] {
+            assert_eq!(scalar(text), format!("\"{text}\""));
+        }
     }
 }

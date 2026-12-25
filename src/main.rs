@@ -490,8 +490,13 @@ fn main() -> anyhow::Result<()> {
 async fn serve_stdio(root: PathBuf) -> anyhow::Result<()> {
     let server = MachineStream::new(Roots::Fixed(root));
     server.prefetch().await;
-    server.get_ready();
-    let running = server.serve(rmcp::transport::stdio()).await?;
+    // It has its client's name now.
+    let running = server.clone().serve(rmcp::transport::stdio()).await?;
+    let client = running
+        .peer()
+        .peer_info()
+        .map(|info| info.client_info.name.clone());
+    server.get_ready(client.as_deref());
     running.waiting().await?;
     Ok(())
 }
