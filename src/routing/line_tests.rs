@@ -846,6 +846,10 @@ fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
         "if fixture a; then echo yes; fi",
         "if true; then fixture a; fi",
         "false || (fixture a)",
+        "(cd web) || { fixture a; }",
+        "{ (export CI=true); } || (echo one && fixture a)",
+        "{ true; } || { { fixture a; }; }",
+        "(true) || (true); fixture a",
         // Only the shell knows, or the time is asked for.
         "X=1; fixture a",
         "export X=1; fixture a",
@@ -889,6 +893,12 @@ fn a_check_can_run_before_its_line_when_nothing_before_it_matters() {
         ("fixture a > a.log 2>&1; fixture b", ["", "-"]),
         ("fixture a; touch made; fixture b", ["", "-"]),
         ("(fixture a); fixture b", ["", "-"]),
+        // What is done only when the one before it passes.
+        ("fixture a 2>&1 && export CI=1; fixture b", ["", "-"]),
+        ("fixture a 2>&1 && cd web; fixture b", ["", "-"]),
+        ("fixture a 2>&1 && echo ok && cd web\nfixture b", ["", "-"]),
+        ("fixture a 2>&1 && export CI=1 && fixture b", ["", "?CI=1"]),
+        ("fixture a 2>&1; export CI=1; fixture b", ["", "CI=1"]),
         // What is exported holds from there on, and only in its own shell.
         (
             "export CI=1; fixture a; export TZ=UTC; fixture b",

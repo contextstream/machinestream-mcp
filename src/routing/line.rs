@@ -1323,6 +1323,8 @@ struct Block {
     end: usize,
     /// What joins it to what comes after it.
     then: Then,
+    /// It runs only when what stands before it failed (`||`).
+    instead: bool,
 }
 
 /// A piece of the line.
@@ -1395,6 +1397,7 @@ impl Default for Reading {
                 start: 0,
                 end: usize::MAX,
                 then: Then::Next,
+                instead: false,
             }],
             open: vec![0],
             commands: Vec::new(),
@@ -1511,11 +1514,11 @@ impl Reading {
             start: self.pipelines.len(),
             end: usize::MAX,
             then: Then::Next,
+            // With everything in it.
+            instead: std::mem::take(&mut self.instead),
         });
         self.open.push(self.blocks.len() - 1);
         self.closed = None;
-        // It is the block that runs instead, with everything in it.
-        self.instead = false;
     }
 
     /// The innermost block ends here, and it is one of this kind. `None`: it is not.

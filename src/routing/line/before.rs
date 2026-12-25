@@ -50,14 +50,13 @@ impl Reader {
     ) -> Lead {
         let first = &self.pipelines[piece.first];
         let from = before.map_or(0, |one| one.last + 1);
-        let comes = |one: &Pipeline| !one.led && !one.instead && !self.is_in_an_if(one.block);
         let mut between = (from..piece.first).map(|at| (at, &self.pipelines[at]));
-        let sure = comes(first)
+        let sure = self.comes_to(first)
             && between.all(|(at, one)| {
                 // Its status decides nothing.
                 let either_way =
                     one.then == Then::Next && one.block == first.block && !self.ends_on_failure;
-                comes(one)
+                self.comes_to(one)
                     && one.then != Then::Or
                     && self.goes_on_after(line, one, folders[at].as_deref(), either_way)
             });
@@ -101,7 +100,19 @@ impl Reader {
         if !written.all(|file| is_elsewhere(file, folder)) || effects.contains(&Effect::Matters) {
             return Lead::Matters;
         }
-        let in_a_row = (from..to).all(|at| self.pipelines[at].then == Then::And);
+        let and = |at: &usize| self.pipelines[*at].then == Then::And;
+        let in_a_row = (from..to).all(|at| and(&at));
+        // `a && export CI=1; b`: what is done only when the one before it passes is there for
+        // this one or not.
+        let row = (from..to).take_while(and).count();
+        let leaves_something = |one: &Pipeline| {
+            let mut commands = one.commands.iter();
+            commands.any(|command| matches!(command.name(line), "cd" | "export" | "set"))
+        };
+        let depends = self.pipelines[from + 1..to].iter().take(row);
+        if !in_a_row && depends.clone().any(leaves_something) {
+            return Lead::Matters;
+        }
         let whole = before.whole || last.commands.len() == 1 || self.fails_in_pipes;
         let after_a_pass = in_a_row || self.ends_on_failure;
         // Without all that, the pipe ends as its last filter does: `tail` is content with
@@ -158,17 +169,18 @@ impl Reader {
         inner == shell
     }
 
-    /// Whether a block is an `if` or a part of one, or stands in such.
-    fn is_in_an_if(&self, block: usize) -> bool {
-        let mut inner = block;
+    /// Whether the line comes to `one` if it comes as far as that: neither it nor a group around
+    /// it stands behind an `||`, or in an `if`, and no `!` or `time` is in front of it.
+    fn comes_to(&self, one: &Pipeline) -> bool {
+        let mut inner = one.block;
         while inner != 0 {
             let block = &self.blocks[inner];
-            if matches!(block.kind, Kind::If | Kind::Condition | Kind::Branch) {
-                return true;
+            if block.instead || matches!(block.kind, Kind::If | Kind::Condition | Kind::Branch) {
+                return false;
             }
             inner = block.around;
         }
-        false
+        !one.led && !one.instead
     }
 }
 
