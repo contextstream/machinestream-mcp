@@ -162,6 +162,14 @@ fn a_check_is_found_wherever_it_stands() {
             "ls || ([fixture lint && fixture test])",
         ),
         (
+            "(cd web; ls) || fixture lint && fixture test",
+            "(cd web; ls) || [fixture lint] && [fixture test]",
+        ),
+        (
+            "{ ls; } || { fixture lint && fixture test; }",
+            "{ ls; } || { [fixture lint && fixture test]; }",
+        ),
+        (
             "cd web && ! fixture lint && fixture test",
             "cd web && ! [fixture lint] && [fixture test]",
         ),

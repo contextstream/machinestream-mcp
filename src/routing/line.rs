@@ -175,7 +175,7 @@ impl Reader {
         let mut last = first;
         // A `!` or a `time` in front is about the first of them alone, and so is an `||`:
         // of `x || a && b` the last one runs after an `x` that passed too.
-        let about_the_first = self.pipelines[first].led || self.runs_instead(first);
+        let about_the_first = self.pipelines[first].led || self.pipelines[first].instead;
         while together
             && !about_the_first
             && last - first < MOST_IN_A_ROW
@@ -225,13 +225,6 @@ impl Reader {
             command: text,
             whole: false,
         })
-    }
-
-    /// Whether the pipeline at `at` runs only when the one before it failed.
-    fn runs_instead(&self, at: usize) -> bool {
-        at.checked_sub(1)
-            .map(|before| &self.pipelines[before])
-            .is_some_and(|before| before.then == Then::Or && !before.or_opens)
     }
 
     /// Whether the pipeline after the one at `at` runs when that one passed, with nothing else
@@ -295,7 +288,7 @@ impl Reader {
         }
         // `a && b | filter` stands for a pipeline of its own wherever one may stand, but not
         // where only its first command would be meant.
-        if self.pipelines[piece.first].led || self.runs_instead(piece.first) {
+        if self.pipelines[piece.first].led || self.pipelines[piece.first].instead {
             Told::Never
         } else {
             Told::Before
@@ -636,6 +629,8 @@ struct Pipeline {
     reads_block: bool,
     /// A `!` or a `time` stands in front of it.
     led: bool,
+    /// It runs only when what stands before it failed (`||`), a command or a whole group.
+    instead: bool,
     /// It stands in the condition of an `if`.
     asked: bool,
     /// What runs when it fails is a group, or an `if`.
@@ -941,6 +936,7 @@ struct Reading {
     /// For each open `if`, whether its condition is being read.
     asking: Vec<bool>,
     led: bool,
+    instead: bool,
     turned: bool,
 }
 
@@ -959,6 +955,7 @@ impl Default for Reading {
             closed_block: false,
             asking: Vec::new(),
             led: false,
+            instead: false,
             turned: false,
         }
     }
@@ -1028,6 +1025,7 @@ impl Reading {
                     return None;
                 }
                 self.turned |= self.closed && then == Then::Or;
+                self.instead = then == Then::Or;
                 self.closed = false;
             }
             Token::Open => {
@@ -1057,6 +1055,8 @@ impl Reading {
         if let Some(last) = self.pipelines.last_mut() {
             last.or_opens |= last.then == Then::Or;
         }
+        // Then it is the group that runs instead, with everything in it.
+        self.instead = false;
     }
 
     /// End the pipeline being read. `Some(false)` when there is none, `None` when its last
@@ -1074,6 +1074,7 @@ impl Reading {
             reads_group: std::mem::take(&mut self.reads_group),
             reads_block: std::mem::take(&mut self.reads_block),
             led: std::mem::take(&mut self.led),
+            instead: std::mem::take(&mut self.instead),
             asked: self.asking.contains(&true),
             or_opens: false,
             commands,
