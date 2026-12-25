@@ -171,6 +171,23 @@ pub fn status_line(result: &CheckResult) -> String {
     }
 }
 
+/// Whether it failed before the changes in the checkout, when that is known.
+pub fn before_the_changes(result: &CheckResult) -> Option<String> {
+    let before = result.on_last_commit.as_ref()?;
+    match (before.passed, &result.last_passed) {
+        (false, _) => Some(format!(
+            "It failed on the last commit too (run {}), so your changes may not be the reason.",
+            before.run_id
+        )),
+        // Then it is told what is different since.
+        (true, Some(_)) => None,
+        (true, None) => Some(format!(
+            "It passed on the last commit (run {}), so something that is not committed broke it.",
+            before.run_id
+        )),
+    }
+}
+
 /// What to type when `command` fails on what is committed.
 pub fn how_to_find_the_commit(command: &str) -> String {
     format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: machinestream-mcp bisect {command}")
@@ -255,6 +272,7 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
     if let Some(last) = &result.last_passed {
         lines.push(last_passed_text(last, Reader::Agent, chrono::Utc::now()));
     }
+    lines.extend(before_the_changes(result));
     if let Some(report) = &result.diagnostic_report {
         lines.push(String::new());
         lines.push("Failures:".to_string());
@@ -283,8 +301,11 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
             (_, _, false) => Some("Next: fix the failures and run the check again.".to_string()),
         };
         if let Some(mut next) = next {
+            let nobody_knows = result.last_passed.is_none() && result.on_last_commit.is_none();
             if result.fails_as_committed() {
                 next.push_str(" The checkout is as it was committed: if this passed once, `bisect` finds the commit that broke it.");
+            } else if result.place == Place::Remote && result.at.is_none() && nobody_knows {
+                next.push_str(" To see whether it failed before your changes, run it with `commit: \"HEAD\"`: nothing has to be stashed.");
             }
             lines.push(String::new());
             lines.push(next);
@@ -321,6 +342,7 @@ pub fn structured_check(result: &CheckResult, truncated: bool) -> Value {
         "run_locally": (!result.ran && result.at.is_none()).then(|| result.command.clone()),
         "withheld": result.withheld,
         "last_passed": result.last_passed,
+        "on_last_commit": result.on_last_commit,
         "billing": result.billing,
     })
 }
@@ -359,6 +381,7 @@ pub fn check_output_schema() -> Value {
                 "changed": {"type": "array", "items": {"type": "string"}, "description": "Files that are different since (the first ones)."},
                 "changed_count": {"type": "integer"}
             }}, {"type": "null"}], "description": "For a command that failed: when it last passed in this checkout, and what is different since."},
+            "on_last_commit": {"anyOf": [{"type": "object", "properties": {"passed": {"type": "boolean"}, "run_id": {"type": "string"}}}, {"type": "null"}], "description": "For a command that failed with changes in the checkout: how it came out on the last commit without them. Null when that is not known: `commit: \"HEAD\"` tells it."},
             "billing": {
                 "type": "object",
                 "properties": {
@@ -626,6 +649,7 @@ mod tests {
             at: None,
             last_passed: None,
             as_committed: false,
+            on_last_commit: None,
             billing: billing::estimate(
                 Usage::Remote { seconds: 4.21 },
                 Some(Price {

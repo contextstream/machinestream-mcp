@@ -223,6 +223,9 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
             let text = green::last_passed_text(last, Reader::Person, chrono::Utc::now());
             text.lines().for_each(say);
         }
+        format::before_the_changes(&result)
+            .iter()
+            .for_each(|line| say(line));
         if result.fails_as_committed() {
             say(&format::how_to_find_the_commit(&args.command));
         }

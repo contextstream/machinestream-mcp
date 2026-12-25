@@ -180,7 +180,9 @@ git fetch origin pull/42/head
 machinestream-mcp run --commit FETCH_HEAD -- npm test
 ```
 
-`with` puts files of your checkout onto it. That answers what otherwise takes a stash: **does the new test catch the bug?** Run it on the last commit, without your fix. It has to fail there.
+That answers two questions that otherwise take a stash. **Did it fail before my changes?** Run it on `HEAD`. When somebody did already, a check that fails says so by itself.
+
+**Does the new test catch the bug?** Run it on the last commit, without your fix. `with` puts files of your checkout onto it, here the test and nothing else. It has to fail there:
 
 ```json
 { "command": "cargo test --test total", "commit": "HEAD", "with": ["tests/total.rs"] }

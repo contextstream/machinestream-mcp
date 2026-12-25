@@ -149,6 +149,54 @@ async fn what_is_about_a_commit_never_runs_on_this_machine() {
     client.stop().await;
 }
 
+/// Was it me? Without a stash, and without a word when somebody knows it already.
+#[tokio::test]
+async fn whether_it_failed_before_the_changes_is_said() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    write(&sandbox, "src/broken.rs", "not committed\n");
+    let mut client = McpClient::start(sandbox.command(&fake, Some(KEY))).await;
+    let own = json!({"command": "fixture gate"});
+    let on_head = json!({"command": "fixture gate", "commit": "HEAD"});
+    let hint = " To see whether it failed before your changes, run it with `commit: \"HEAD\"`: ";
+
+    let failed = client.call("check", own.clone()).await;
+    assert!(text_of(&failed).contains(hint), "{failed}");
+    assert_eq!(failed["structuredContent"]["on_last_commit"], Value::Null);
+    let head = client.call("check", on_head.clone()).await;
+    assert_eq!(head["structuredContent"]["passed"], true);
+    let run_id = head["structuredContent"]["run_id"].clone();
+    let failed = client.call("check", own.clone()).await;
+    let text = text_of(&failed);
+    let passed = format!(
+        "\nIt passed on the last commit (run {}), so something that is not committed broke it.\n",
+        run_id.as_str().unwrap()
+    );
+    assert!(text.contains(&passed) && !text.contains(hint), "{text}");
+    let known = json!({"passed": true, "run_id": run_id});
+    assert_eq!(failed["structuredContent"]["on_last_commit"], known);
+
+    // It failed before, too.
+    let tree = tree_of(&sandbox, "HEAD");
+    fake.state.broken_trees.lock().unwrap().insert(tree);
+    client.call("check", on_head).await;
+    let failed = client.call("check", own).await;
+    let text = text_of(&failed);
+    assert!(
+        text.contains("\nIt failed on the last commit too (run "),
+        "{text}"
+    );
+    let typed = cli(&sandbox, &fake, &["run", "--", "fixture", "gate"]).await;
+    assert!(
+        typed
+            .err
+            .contains("machinestream: It failed on the last commit too (run "),
+        "{}",
+        typed.err
+    );
+    client.stop().await;
+}
+
 /// A new test on the code as it was committed: it has to fail there, or it catches nothing.
 #[tokio::test]
 async fn a_new_test_goes_onto_a_commit_without_the_fix() {

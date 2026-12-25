@@ -260,6 +260,7 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
             "If it needs something only this machine has (a service, a database, a build made here), run it here: {ENV_SWITCH}=off {command}"
         ));
     }
+    lines.extend(format::before_the_changes(result));
     if result.fails_as_committed() {
         lines.push(format::how_to_find_the_commit(command));
     }

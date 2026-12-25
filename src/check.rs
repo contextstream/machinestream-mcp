@@ -157,11 +157,21 @@ pub struct CheckResult {
     pub last_passed: Option<LastPassed>,
     /// The checkout held exactly what is committed.
     pub as_committed: bool,
+    /// For a command that failed with changes in the checkout: how it came out on the last commit
+    /// without them, when that is known.
+    pub on_last_commit: Option<Before>,
     pub billing: Billing,
     /// The newest part of the output (all of it unless it was very long).
     pub output: String,
     pub output_lines: u64,
     pub output_bytes: u64,
+}
+
+/// How a command came out on other files than now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Before {
+    pub passed: bool,
+    pub run_id: String,
 }
 
 impl CheckResult {
@@ -551,6 +561,7 @@ pub(crate) async fn run_checks_with_stop(
         withheld: Vec::new(),
         tree: None,
         last_passed: specs.iter().map(|_| None).collect(),
+        on_last_commit: vec![None; specs.len()],
         as_committed: false,
     };
     let price = engine.price();
@@ -577,6 +588,7 @@ pub(crate) async fn run_checks_with_stop(
         );
         result.last_passed = attempt.last_passed[index].take();
         result.as_committed = attempt.as_committed;
+        result.on_last_commit = attempt.on_last_commit[index].take();
         result.at = options.at.clone();
         let can_run_here = options.at.is_none() && result.reason_code != Some("invalid_cwd");
         if !result.ran && options.local_fallback && can_run_here {
@@ -637,6 +649,7 @@ struct Attempt {
     withheld: Vec<WithheldPath>,
     tree: Option<String>,
     last_passed: Vec<Option<LastPassed>>,
+    on_last_commit: Vec<Option<Before>>,
     /// The checkout held exactly what is committed.
     as_committed: bool,
 }
@@ -658,6 +671,7 @@ async fn remote_attempt(
         withheld,
         tree,
         last_passed,
+        on_last_commit,
         as_committed,
     } = attempt;
     let all = |outcomes: &mut [Option<Outcome>], away: TurnedAway| {
@@ -935,8 +949,15 @@ async fn remote_attempt(
             return green.record_on(&snapshot.root, at, tree, &ran).await;
         }
         let answers = green.record(&snapshot, &head, &ran).await;
-        for (index, answer) in places.into_iter().zip(answers) {
+        for ((index, answer), ran) in places.into_iter().zip(answers).zip(&ran) {
             last_passed[index] = answer;
+            if ran.exit != 0 && !*as_committed {
+                let mut known = green.outcomes(ran.cwd, ran.command);
+                on_last_commit[index] = known.remove(&snapshot.base_tree).map(|seen| Before {
+                    passed: seen.passed,
+                    run_id: seen.run_id,
+                });
+            }
         }
     }
 }
@@ -1138,6 +1159,7 @@ fn finish(
                 at: None,
                 last_passed: None,
                 as_committed: false,
+                on_last_commit: None,
                 billing: billing::estimate(usage, price),
                 output,
             }
@@ -1175,6 +1197,7 @@ fn finish(
                 at: None,
                 last_passed: None,
                 as_committed: false,
+                on_last_commit: None,
                 billing: billing::estimate(Usage::NotRun, price),
                 output,
             }
@@ -1406,6 +1429,7 @@ pub fn not_signed_in(spec: &CheckSpec) -> CheckResult {
         at: None,
         last_passed: None,
         as_committed: false,
+        on_last_commit: None,
         billing: Billing::free("not_run_remotely"),
         output: String::new(),
         output_lines: 0,
