@@ -174,10 +174,8 @@ async fn changes_on_top_of_the_commit_are_said() {
     let proof = project.proof(None).await;
     assert_eq!(proof.is_checkout, Some(false));
     let said = text(&proof);
-    assert!(
-        said.ends_with("Commit the changes or take them out first."),
-        "{said}"
-    );
+    let next = format!("\nNext: Run the checks on exactly this commit: `check` or `check_parallel` with `commit: \"{}\"`. The checkout stays as it is.", proof.id());
+    assert!(said.ends_with(&next), "{said}");
 }
 
 #[tokio::test]
@@ -222,8 +220,8 @@ async fn an_older_commit_is_named_by_whatever_git_takes() {
     // Of another commit it says what ran on it, and compares nothing.
     let start = project.proof(Some("HEAD~2")).await;
     assert!(start.passed.is_empty() && start.elsewhere.is_empty());
-    assert!(text(&start).ends_with(
-        "\nNext: A check counts for this commit when it passes on MachineStream with exactly its files checked out."
+    assert!(text(&start).contains(
+        "\nNext: Run the checks on exactly this commit: `check` or `check_parallel` with"
     ));
     for (name, why) in [
         ("nowhere", "no commit is called nowhere"),

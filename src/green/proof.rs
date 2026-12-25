@@ -415,16 +415,15 @@ impl Proof {
         if self.elsewhere.iter().any(|other| other.is_checkout) {
             return "The checkout still holds exactly the files that passed. Commit the rest of them, and those checks count without another run. When one of them belongs in no commit, have git ignore it and check again.".into();
         }
-        match (self.is_head, self.is_checkout) {
-            (true, Some(true)) => {
-                "The checkout holds exactly this commit, so a check that passes on MachineStream now counts for it."
-            }
-            (true, Some(false)) => {
-                "The checkout is not exactly this commit, so a check that passes now does not count for it. Commit the changes or take them out first."
-            }
-            _ => "A check counts for this commit when it passes on MachineStream with exactly its files checked out.",
+        if (self.is_head, self.is_checkout) == (true, Some(true)) {
+            return "The checkout holds exactly this commit, so a check that passes on MachineStream now counts for it.".into();
         }
-        .into()
+        // It need not be checked out for that.
+        let id = self.id();
+        match reader {
+            Reader::Agent => format!("Run the checks on exactly this commit: `check` or `check_parallel` with `commit: \"{id}\"`. The checkout stays as it is."),
+            Reader::Person => format!("machinestream-mcp proof {id} --run  (runs on exactly this commit what passed in your checkout in the last day)"),
+        }
     }
 }
 
