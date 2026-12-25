@@ -334,7 +334,7 @@ fn restore_last_green_tool_definition() -> Tool {
 fn proof_tool_definition() -> Tool {
     Tool::new(
         PROOF,
-        "Say which checks passed on exactly the files of a commit, with Markdown for a pull request's description. Use it when you open a pull request, or before you tell the user that a commit is tested. When no check passed on exactly the commit, it names the files that make the difference, such as a new file that was never added. It runs nothing: to check, use `check`. Checks that this server or your shell sent count, on this machine only. Read-only, local and free.",
+        "Say which checks passed on exactly the files of a commit, with Markdown for a pull request's description. Use it when you open a pull request, or before you tell the user that a commit is tested. When no check passed on exactly the commit, it names the files that make the difference, such as a new file that was never added. It runs nothing: to check, use `check`. Only checks that ran on MachineStream from this machine count, sent by this server or from your shell. Read-only, local and free.",
         object(json!({
             "type": "object",
             "properties": {

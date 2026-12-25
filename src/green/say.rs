@@ -28,7 +28,11 @@ fn counted(count: usize, what: &str) -> String {
 }
 
 /// The first of `names` in one sentence, and how many more there are.
-fn named(names: impl IntoIterator<Item = String>, count: usize, separator: &str) -> String {
+pub(super) fn named(
+    names: impl IntoIterator<Item = String>,
+    count: usize,
+    separator: &str,
+) -> String {
     let mut shown: Vec<String> = names.into_iter().take(IN_LINE).collect();
     if count > shown.len() {
         shown.push(format!("{} more", count - shown.len()));

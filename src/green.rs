@@ -36,7 +36,7 @@ mod tests;
 
 pub use compare::{Change, Left, What};
 pub use git::Head;
-pub use index::{without_tail, Ask, Choice, Failing, Seen, State};
+pub use index::{without_tail, Ask, Beside, Choice, Failing, Seen, State};
 pub use proof::{proof_markdown, proof_schema, proof_structured, proof_text, Elsewhere, Proof};
 pub use say::{
     before_restore_text, kept_structured, kept_text, last_passed_text, look_schema,
@@ -73,6 +73,7 @@ pub struct Ran<'a> {
     pub cwd: &'a str,
     pub exit: i32,
     pub run_id: &'a str,
+    pub beside: &'a Beside,
 }
 
 /// For a command that fails: the last time it passed, and what is different since.
@@ -211,6 +212,7 @@ impl GreenStore {
                 run_id: run.run_id.to_string(),
                 head: head.clone(),
                 clean,
+                beside: Some(run.beside.clone()),
             });
         }
         let mut added = false;

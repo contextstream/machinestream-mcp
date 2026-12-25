@@ -688,6 +688,52 @@ async fn setup_offers_to_run_a_check_of_the_project() {
     assert!(!ran.stdout.contains("Once more"), "{}", ran.stdout);
 }
 
+/// Claude Code and Codex can be told to keep their files elsewhere, and read them only there.
+#[tokio::test]
+async fn setup_connects_a_client_where_it_keeps_its_files() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let elsewhere = sandbox.home.join("elsewhere");
+    let mut command = sandbox.command(&fake, Some(KEY));
+    command
+        .env("CLAUDE_CONFIG_DIR", elsewhere.join("claude"))
+        .env("CODEX_HOME", elsewhere.join("codex"))
+        .args(["setup", "--client", "claude-code,codex", "--skip-login"]);
+    let output = command.stdin(Stdio::null()).output().await.unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    for wanted in [
+        "[ok] Claude Code: connected (~/elsewhere/claude/.claude.json)",
+        "[ok] Codex: connected (~/elsewhere/codex/config.toml)",
+    ] {
+        assert!(said.contains(wanted), "{said}");
+    }
+    let program = env!("CARGO_BIN_EXE_machinestream-mcp");
+    assert_eq!(
+        entry_command(&elsewhere.join("claude/.claude.json")),
+        program
+    );
+    let codex = std::fs::read_to_string(elsewhere.join("codex/config.toml")).unwrap();
+    assert!(codex.contains("[mcp_servers.machinestream]"), "{codex}");
+    assert!(!sandbox.home.join(".claude.json").exists());
+    assert!(!sandbox.home.join(".codex").exists());
+
+    // Which folder that is depends on where the client is started.
+    let mut command = sandbox.command(&fake, Some(KEY));
+    command.env("CLAUDE_CONFIG_DIR", ".claude-dev").args([
+        "setup",
+        "--client",
+        "claude-code,codex",
+        "--skip-login",
+    ]);
+    let output = command.stdin(Stdio::null()).output().await.unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        said.contains("[--] Claude Code: CLAUDE_CONFIG_DIR is .claude-dev, which is another folder wherever Claude Code is started. Give it a whole path, and run this again\n"),
+        "{said}"
+    );
+    assert!(!said.contains("CODEX_HOME"), "{said}");
+}
+
 fn entry_command(path: &std::path::Path) -> Value {
     let config: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     config["mcpServers"]["machinestream"]["command"].clone()
@@ -1088,4 +1134,43 @@ async fn the_checks_that_pass_here_are_written_down_for_every_push() {
     assert!(said.contains("fixture: fixture echo hello"), "{said}");
     assert!(!said.contains("fixture gate"), "{said}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+}
+
+/// Where files are named by SHA-256, the engine takes the last commit for an empty one: a check
+/// would run on no files, and may well pass there.
+#[tokio::test]
+async fn a_repository_with_other_ids_is_not_checked() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let other = sandbox.home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    support::git(
+        &other,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    std::fs::write(other.join("a.txt"), "a\n").unwrap();
+    support::git(&other, &["add", "-A"]);
+    support::git(&other, &["commit", "-q", "-m", "start"]);
+    let run = |args: &'static [&'static str]| {
+        let mut command = sandbox.command(&fake, Some(KEY));
+        command.current_dir(&other).args(args).stdin(Stdio::null());
+        async move {
+            let output = command.output().await.unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            (output.status.code().unwrap_or(-1), said)
+        }
+    };
+    let (code, said) = run(&["check", "fixture echo x"]).await;
+    assert_eq!(code, 75, "{said}");
+    assert!(said.contains("names its files by SHA-256"), "{said}");
+    assert_eq!(fake.hellos().len(), 0, "nothing was sent");
+    for args in [
+        &["status"][..],
+        &["doctor"],
+        &["doctor", "--explain-upload"],
+    ] {
+        let (_, said) = run(args).await;
+        assert!(said.contains("names its files by SHA-256"), "{said}");
+    }
 }

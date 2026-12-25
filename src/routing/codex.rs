@@ -33,9 +33,6 @@ use crate::config::Settings;
 use crate::own_programs::{self, checkout_of};
 use crate::{ready, routing::purpose};
 
-/// Where Codex keeps its files, when that is not `~/.codex`.
-const ENV_HOME: &str = "CODEX_HOME";
-
 /// What stands in its `hooks.json`. Checks take as long as they take, up to an hour.
 pub static ENTRIES: Entries = Entries {
     client: "Codex",
@@ -53,7 +50,7 @@ pub static ENTRIES: Entries = Entries {
 
 /// `~/.codex`, or the folder Codex was told to use instead.
 pub fn home() -> Option<PathBuf> {
-    std::env::var_os(ENV_HOME)
+    std::env::var_os(crate::install::ENV_CODEX_FOLDER)
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)
         .or_else(|| Some(dirs::home_dir()?.join(".codex")))

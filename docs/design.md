@@ -40,6 +40,8 @@ src/
     swap.rs        putting files in place, all of them or none
     git.rs         the git commands this needs
     say.rs         what it says, as text and as structured content
+    proof.rs       what passed on exactly the files of a commit
+  for_others.rs  a command as others may read it: without what belongs to a person or a machine
   routing.rs     checks typed in a shell that go to the service by themselves: where each one runs, and why
     line.rs        reading a shell line for its checks, and replacing them in it
     line/before.rs what may stand in front of a check that runs before its line does
@@ -91,7 +93,7 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 
 `check_parallel` does steps 3, 5 and 6 for all commands at the same time, against the one snapshot.
 
-The tree of step 7 is what git would call a commit of exactly these files, changed and new ones included. That is what `proof` rests on: it takes the tree of a commit and looks up the results on it. A check that passed before the commit was made counts for it, and one that saw any other file does not. For the commit that is checked out, it also compares the files of the last day's passes with the commit's, and names what is different.
+The tree of step 7 is what git would call a commit of exactly these files, changed and new ones included. That is what `proof` rests on: it takes the tree of a commit and looks up the results on it, in every checkout of this machine, since the same tree is the same files anywhere. A check that passed before the commit was made counts for it, and one that was sent with other files does not. The files that a type check takes along and git ignores are no part of that tree: they are kept with the result, and named with it. What an older version noted says nothing of them, so a type check that it saw pass is not told, nor what was asked in the same call. A run may also find what earlier ones left on the service, as one in a person's checkout does, and no record says so. For the commit that is checked out, it also compares the files of the last day's passes with the commit's, and names what is different.
 
 Cancelling the MCP request drops the run's future, which closes its stream.
 

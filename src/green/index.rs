@@ -78,6 +78,32 @@ pub struct Seen {
     pub head: Head,
     #[serde(default)]
     pub clean: bool,
+    /// What was sent with it beside the files of `tree`. `None`: an older version did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<Beside>,
+}
+
+/// Files that git ignores and that a check had all the same. They are in no commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beside {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// The files and folders that the project's config names, and that these belong to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+}
+
+impl Beside {
+    /// `files`, by those of the paths in the config that lead to one of them.
+    pub fn new(files: Vec<String>, config: &[String]) -> Self {
+        let leads_to = |path: &str, file: &str| {
+            let rest = file.strip_prefix(path);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let has_one = |path: &&String| files.iter().any(|file| leads_to(path, file));
+        let named = config.iter().filter(has_one).cloned().collect();
+        Self { files, named }
+    }
 }
 
 impl Seen {

@@ -585,6 +585,11 @@ where
         for (key, value) in fields.as_object().into_iter().flatten() {
             frame[key] = value.clone();
         }
+        // Of the files that a type check took along, it says that it had them.
+        let carried = hello["exact"].as_array().into_iter().flatten();
+        for path in carried.filter_map(Value::as_str) {
+            frame["exact"][path] = json!({"files": 1});
+        }
         serde_json::to_vec(&frame).unwrap()
     };
 

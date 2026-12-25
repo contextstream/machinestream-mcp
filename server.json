@@ -3,7 +3,7 @@
   "name": "io.github.contextstream/machinestream-mcp",
   "title": "MachineStream",
   "description": "Remote builds, tests, lints and type checks for AI coding agents, on your exact checkout.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "repository": {
     "url": "https://github.com/contextstream/machinestream-mcp",
     "source": "github"
@@ -21,8 +21,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/contextstream/machinestream-mcp/releases/download/v0.4.0/machinestream-mcp.mcpb",
-      "version": "0.4.0",
+      "identifier": "https://github.com/contextstream/machinestream-mcp/releases/download/v0.5.0/machinestream-mcp.mcpb",
+      "version": "0.5.0",
       "fileSha256": "631c7cedfb9766c2c0df0c028ebf19a36bb41a535831b0920ef462266578a661",
       "transport": {
         "type": "stdio"

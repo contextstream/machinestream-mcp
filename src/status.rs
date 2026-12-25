@@ -113,6 +113,10 @@ impl Checkout {
             };
         }
         match CheckoutSnapshot::begin(folder).await {
+            Ok(start) if !has_known_ids(start.root()).await => Self {
+                problem: Some(OTHER_IDS.to_string()),
+                ..base
+            },
             Ok(start) => Self {
                 repo: Some(start.repo_name().to_string()),
                 snapshot: true,
@@ -128,6 +132,24 @@ impl Checkout {
             },
         }
     }
+}
+
+/// Said of a repository whose ids are of the other kind.
+pub const OTHER_IDS: &str =
+    "this repository names its files by SHA-256, which MachineStream cannot read yet";
+
+/// Whether the repository at `root` has the ids that a snapshot is made of. With the others the
+/// engine takes the last commit for an empty one, and a check would run on no files.
+pub async fn has_known_ids(root: &Path) -> bool {
+    let mut git = tokio::process::Command::from(mcp_types::git::command());
+    let said = git
+        .args(["rev-parse", "--show-object-format"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    // An old git does not know the question, nor any other ids.
+    said.map_or(true, |out| out.stdout.trim_ascii() != b"sha256")
 }
 
 async fn git_present() -> bool {

@@ -32,7 +32,6 @@ test("the registry entry names a bundle of this version and says what it holds",
 
 test("the bundle lists every tool of the server", () => {
   const listed = json("mcpb/manifest.json").tools.map((tool) => tool.name);
-  const source = read("src/server.rs");
-  for (const name of listed) assert.ok(source.includes(`"${name}"`), `${name} is a tool`);
-  assert.equal(listed.length, 7);
+  const [, own] = read("src/catalog.rs").match(/BUILTIN: \[&str; \d+\] = \[([^\]]*)\]/);
+  assert.deepEqual(listed, [...own.matchAll(/"([^"]+)"/g)].map(([, name]) => name));
 });

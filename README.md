@@ -109,7 +109,7 @@ Run either command again to upgrade. You need git, and a ContextStream account (
 | Cursor | `machinestream-mcp install cursor` | `.cursor/mcp.json` |
 | VS Code | `machinestream-mcp install vscode` | `.vscode/mcp.json` |
 | Gemini CLI | `machinestream-mcp install gemini-cli` | `.gemini/settings.json` |
-| Codex | `machinestream-mcp install codex` | `~/.codex/config.toml` |
+| Codex | `machinestream-mcp install codex` | `~/.codex/config.toml` (or in `CODEX_HOME`) |
 | Windsurf | `machinestream-mcp install windsurf` | `~/.codeium/windsurf/mcp_config.json` |
 | Claude Desktop | `machinestream-mcp install claude-desktop` | Claude Desktop's own config |
 
@@ -281,7 +281,7 @@ Passed on exactly the files of commit ba5378d45d (Add taxes):
 
 For the pull request's description:
 
-**Checked on exactly this commit** (ba5378d45d):
+**Checked on exactly commit ba5378d45d:**
 
 - `cargo test` passed in 0.4 s
 - `cargo clippy` passed in 0.4 s
@@ -289,18 +289,19 @@ For the pull request's description:
 Run remotely with [MachineStream](https://machinestream.io).
 ```
 
-A check runs on the files as they are, committed or not, and its result is kept with exactly those files. So a check that passed before you committed counts for the commit, when the commit holds everything the check saw. When it does not, the answer says what is different. Here the new file was never added:
+A check runs on the files as they are, committed or not, and its result is kept with exactly those files. So a check that passed before you committed counts for the commit, when the commit holds the same ones. When it does not, the answer says what is different. Here the new file was never added:
 
 ```text
-No check passed on exactly the files of commit 64c05e29ed (Add taxes).
-Passed 0 s ago, on other files: `cargo test`, `cargo clippy`. Different in the commit:
+No check of MachineStream passed on exactly the files of commit 64c05e29ed (Add taxes).
+Passed 0 s ago, on other files: `cargo test`; `cargo clippy`. Different in the commit:
   missing  src/tax.rs
 Next: The checkout still holds exactly the files that passed. Commit the rest of them, and those checks count without another run. When one of them belongs in no commit, have git ignore it and check again.
 ```
 
-- **It runs nothing.** It reads what is kept on your machine, so it answers at once and is free. Over HTTP it is not offered.
-- **Failures are not left out.** A command that failed on the same files stands in the Markdown too.
-- **What is yours stays with you.** A command with an address, a folder of your machine or a secret in it is not in the Markdown, and the answer says so.
+- **It runs nothing.** It reads what is kept on your machine, so it answers at once and is free. Checks that ran on MachineStream from this machine count, from any checkout or worktree. Those that ran here do not. Over HTTP it is not offered.
+- **Failures are not left out.** What failed on the same files stands first in the Markdown. A check that failed there and then passed is told so.
+- **Files that git ignores are named.** A type check takes along the generated types that its config names (`.next/types`, for example). No commit has them, so its line says that it had them. And what earlier runs left on MachineStream, such as build output, is there for the next one, as in your own checkout.
+- **What is yours stays with you.** Where a command names an address, an account, a folder of your machine or a secret, the Markdown has a `…`: `npm test -- --host …`. The result is told all the same.
 - **It is your word.** The record is on your machine. Whoever reads the pull request trusts it as they trust the rest of the description.
 
 From a script, with nothing in the description when nothing passed:
@@ -308,6 +309,8 @@ From a script, with nothing in the description when nothing passed:
 ```sh
 gh pr create --title "Add taxes" --body "$(machinestream-mcp proof --markdown)"
 ```
+
+It ends with 0 when some check passed on the commit and none failed, with 1 when not, and with 2 when nobody can say.
 
 <sub>Arguments: `commit` (an id, a branch or a tag; by default the commit that is checked out).</sub>
 

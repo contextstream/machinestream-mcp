@@ -71,11 +71,13 @@ impl Head {
     }
 }
 
-/// A commit: its id, the tree of its files, and the first line of its message.
+/// A commit: its id, the tree of its files, the commits it was made on, and the first line of
+/// its message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
     pub id: String,
     pub tree: String,
+    pub parents: Vec<String>,
     pub subject: String,
 }
 
@@ -231,7 +233,9 @@ impl Repo {
         .await
         .map_err(|_| unknown())?;
         let id = String::from_utf8_lossy(&id).trim().to_string();
-        let text = run(&self.root, &[], None, &["cat-file", "commit", &id]).await?;
+        // As everybody else has it, whatever this repository puts in its place.
+        let itself = ["--no-replace-objects", "cat-file", "commit", &id];
+        let text = run(&self.root, &[], None, &itself).await?;
         let text = String::from_utf8_lossy(&text);
         let (head, message) = text.split_once("\n\n").unwrap_or((&text, ""));
         let tree = head
@@ -240,9 +244,11 @@ impl Repo {
             .ok_or_else(unknown)?
             .to_string();
         let subject = message.lines().find(|line| !line.trim().is_empty());
+        let parents = head.lines().filter_map(|line| line.strip_prefix("parent "));
         Ok(Commit {
             id,
             tree,
+            parents: parents.map(str::to_string).collect(),
             subject: subject.unwrap_or("no message").trim().to_string(),
         })
     }

@@ -55,14 +55,14 @@ fn executable(_path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path, on: bool) {
+pub fn set_executable(path: &Path, on: bool) {
     use std::os::unix::fs::PermissionsExt;
     let mode = if on { 0o755 } else { 0o644 };
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path, _on: bool) {}
+pub fn set_executable(_path: &Path, _on: bool) {}
 
 impl Project {
     pub fn new() -> Self {
@@ -114,11 +114,11 @@ impl Project {
         fs::write(full, text).unwrap();
     }
 
-    fn read(&self, path: &str) -> String {
+    pub fn read(&self, path: &str) -> String {
         fs::read_to_string(self.root.join(path)).unwrap()
     }
 
-    fn remove(&self, path: &str) {
+    pub fn remove(&self, path: &str) {
         fs::remove_file(self.root.join(path)).unwrap();
     }
 
@@ -145,6 +145,7 @@ impl Project {
     pub async fn checks(&self, ran: &[(&str, i32)]) -> Vec<Option<LastPassed>> {
         let snapshot = CheckoutSnapshot::capture(&self.root).await.unwrap();
         let head = Head::read(&self.root).await;
+        let nothing = Beside::default();
         let ran: Vec<Ran<'_>> = ran
             .iter()
             .map(|(command, exit)| Ran {
@@ -152,6 +153,7 @@ impl Project {
                 cwd: "",
                 exit: *exit,
                 run_id: "20260101-000000-abcd",
+                beside: &nothing,
             })
             .collect();
         self.store.record(&snapshot, &head, &ran).await
@@ -175,7 +177,7 @@ impl Project {
         self.shelf().load()
     }
 
-    fn shelf(&self) -> Shelf {
+    pub fn shelf(&self) -> Shelf {
         let root = PathBuf::from(self.git(&["rev-parse", "--show-toplevel"]).trim());
         shelf_for(self.store.dir(), &root)
     }
@@ -896,6 +898,7 @@ async fn a_linked_worktree_has_states_of_its_own() {
         cwd: "",
         exit: 0,
         run_id: "r",
+        beside: &Beside::default(),
     };
     project.store.record(&snapshot, &head, &[ran]).await;
     fs::write(other.join("src/lib.rs"), "bad\n").unwrap();
@@ -987,16 +990,15 @@ async fn a_file_that_became_a_folder_is_a_file_again() {
     assert!(project.store.undo(&project.root).await.unwrap().exact);
     assert_eq!(files_below(&project.root), before);
 
-    // With the folder staged git would look for its files below a file, and then no snapshot
-    // can be taken. What could not be undone is not done.
+    // Also with the folder staged, when git looks for its files below a file.
     project.git(&["add", "-A"]);
-    let refused = project
-        .store
-        .restore(&project.root, &Ask::default())
-        .await
-        .unwrap_err();
-    assert!(refused.ends_with("No file was changed"), "{refused}");
+    let staged = project.git(&["ls-files", "-s"]);
+    let done = project.restore().await;
+    assert!(done.exact, "{done:?}");
+    assert_eq!(project.read("thing"), "a file\n");
+    assert!(project.store.undo(&project.root).await.unwrap().exact);
     assert_eq!(files_below(&project.root), before);
+    assert_eq!(project.git(&["ls-files", "-s"]), staged);
 }
 
 #[tokio::test]

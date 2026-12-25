@@ -377,17 +377,19 @@ pub enum ProofForm {
     Json,
 }
 
-/// `proof`: which checks passed on exactly the files of a commit. Ends with 0 when one did.
-/// Local: no account and no network.
+/// `proof`: which checks passed on exactly the files of a commit. Ends with 0 when some did and
+/// none failed, with 1 when not, and with 2 when nobody can say. Local: no account and no
+/// network.
 pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
+    const NOBODY_KNOWS: i32 = 2;
     let Some(store) = kept_states() else {
-        return 1;
+        return NOBODY_KNOWS;
     };
     let proof = match store.proof(root, commit).await {
         Ok(proof) => proof,
         Err(error) => {
             eprintln!("{error}.");
-            return 1;
+            return NOBODY_KNOWS;
         }
     };
     let runs = RunStore::default();
@@ -406,7 +408,7 @@ pub async fn proof(root: &Path, commit: Option<&str>, form: ProofForm) -> i32 {
                 .unwrap_or_default()
         ),
     }
-    i32::from(proof.passed.is_empty())
+    i32::from(!proof.is_proven())
 }
 
 /// `last-green`: the last state that passed, what changed since, and the way back to it.
@@ -816,6 +818,9 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
     let snapshot = CheckoutSnapshot::capture(root)
         .await
         .map_err(|error| error.to_string())?;
+    if !status::has_known_ids(&snapshot.root).await {
+        return Err(status::OTHER_IDS.to_string());
+    }
     let pack = snapshot
         .initial_pack()
         .await
@@ -916,8 +921,6 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
 
 /// `install <client>`: write, or print, the client's MCP configuration.
 pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool) -> i32 {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
     let base = match (npx, std::env::current_exe()) {
         (false, Ok(binary)) if std::env::var_os(config::ENV_LAUNCHER).is_none() => {
             Launch::binary(&binary)
@@ -925,7 +928,12 @@ pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool
         _ => Launch::npx(),
     };
     let launch = install::launch_for(client, base, root);
-    let target = install::target(client, root, &home, &config_dir, global);
+    let target = install::target(client, root, &install::Folders::here(), global);
+    if !target.project_scoped {
+        if let Some(why) = install::passed_over(client) {
+            eprintln!("{why}.");
+        }
+    }
     if print {
         println!("# {}: add to {}", client.label(), target.path.display());
         println!("{}", install::snippet(&target, &launch));

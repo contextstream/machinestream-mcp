@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::for_others::names_somebodys_own;
 use crate::green::{GreenStore, Passing};
 use crate::own_programs::checkout_of;
 use crate::routing::{line, purpose};
@@ -160,9 +161,9 @@ fn proposed(passing: &[Passing], top: &Path) -> Vec<Check> {
     for one in passing {
         for (dir, run) in checks_of(one, top) {
             let is_there = found.iter().any(|it| it.run == run && it.dir == dir);
-            let folder = top.join(&dir);
             let steps = line::in_a_row(&run).unwrap_or_else(|| vec![run.as_str()]);
-            if !is_there && steps.iter().all(|step| is_for_everybody(step, &folder)) {
+            let is_for_all = |step: &&str| is_for_everybody(step, top, &dir);
+            if !is_there && steps.iter().all(is_for_all) {
                 found.push(Check {
                     name: String::new(),
                     run,
@@ -245,8 +246,10 @@ fn inside(dir: &str, to: &str) -> Option<String> {
 }
 
 /// Whether a command is a check of the project, for anybody who pushes: not of one file or of
-/// the tests of one name, with nothing in it that belongs to a person, a machine or a shell.
-fn is_for_everybody(command: &str, folder: &Path) -> bool {
+/// the tests of one name, with nothing in it that belongs to a person, a machine or a shell. It
+/// runs in the folder `dir` of the repository at `top`.
+fn is_for_everybody(command: &str, top: &Path, dir: &str) -> bool {
+    let folder = &top.join(dir);
     if purpose::of(command, Some(folder)).is_some() || command.contains(['$', '`', '\n', '\\']) {
         return false;
     }
@@ -257,31 +260,8 @@ fn is_for_everybody(command: &str, folder: &Path) -> bool {
     let is_set = |word: &&&str| line::is_assignment(word);
     let mut variables = words.iter().take_while(is_set);
     variables.all(|word| purpose::is_asked_for(word))
-        && !words.iter().any(|word| is_somebodys_own(word))
+        && !names_somebodys_own(command, dir)
         && !is_a_question(words, folder)
-}
-
-/// Whether a word is about a place that not everybody has: an address, a person's mailbox, a
-/// folder of this machine.
-pub fn is_somebodys_own(word: &str) -> bool {
-    let word = word.trim_matches(['\'', '"']);
-    let value = word.split_once('=').map_or(word, |(_, value)| value);
-    let value = value.trim_matches(['\'', '"']);
-    let numbers: Vec<&str> = value
-        .split([':', '/'])
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .collect();
-    let is_an_address = numbers.len() == 4 && numbers.iter().all(|part| part.parse::<u8>().is_ok());
-    let is_a_mailbox = value.split_once('@').is_some_and(|(name, host)| {
-        let last = host.rsplit('.').next().unwrap_or("");
-        !name.is_empty()
-            && host.contains('.')
-            && last.len() > 1
-            && last.chars().all(|c| c.is_ascii_alphabetic())
-    });
-    value.contains("://") || value.starts_with(['/', '~']) || is_an_address || is_a_mailbox
 }
 
 /// Whether a command asks about one file, or about the tests of one name.
@@ -534,6 +514,7 @@ mod tests {
                 passed("", "cargo clippy --all-targets -- -D warnings"),
                 passed("web", "npm test"),
                 passed("", "npx tsc --noEmit -p tsconfig.build.json"),
+                passed("web/src", "npx tsc --noEmit -p ../../tsconfig.build.json"),
                 passed("web", "npm run lint && npm test && echo done"),
                 passed("", "cd web/src && npm run build"),
                 passed("web", "cd ../.. && npm run build"),
@@ -541,6 +522,7 @@ mod tests {
             ]),
             "checks:\n  \
                types: npx tsc --noEmit -p tsconfig.build.json\n  \
+               src-types:\n    run: npx tsc --noEmit -p ../../tsconfig.build.json\n    dir: web/src\n  \
                clippy: cargo clippy --all-targets -- -D warnings\n  \
                web-lint:\n    run: npm run lint\n    dir: web\n  \
                test: cargo test --workspace\n  \
@@ -579,6 +561,8 @@ mod tests {
             ("", "TEST_EMAIL=jane.doe@acme.example npm test"),
             ("", "DATABASE_URL=postgres://db.example/app npm test"),
             ("", "npm test -- --host=10.1.2.3"),
+            ("", "npm test -- --profile acme"),
+            ("", "npx tsc --noEmit -p ../acme/tsconfig.json"),
             ("", "npm test -- --url=https://staging.example"),
             ("", "npx eslint --config /home/me/eslint.config.js ."),
             ("", "npm run build && cd web && npm test"),
@@ -601,6 +585,8 @@ mod tests {
             "CI=true npm test",
             "npx eslint .",
             "npx tsc --noEmit -p tsconfig.build.json",
+            "npx jest --testPathIgnorePatterns=/node_modules/",
+            "dotnet test /p:CollectCoverage=true",
         ] {
             assert_ne!(file(&[passed("", command)]), "checks:\n", "{command}");
         }

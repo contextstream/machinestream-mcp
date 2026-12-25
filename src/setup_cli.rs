@@ -8,7 +8,7 @@
 //! install script runs it).
 
 use std::io::{BufRead, BufReader, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::check::{CheckResult, CheckSpec, RunOptions};
@@ -197,12 +197,12 @@ pub fn repo_ready_summary(
     }
     if active.is_empty() {
         return Some(format!(
-            "This repo: {} detected (run `machinestream-mcp setup --more-engines` to enable remote checks)",
+            "This project's languages ({}) can run on MachineStream too, once you turn them on: machinestream-mcp setup --more-engines",
             project.more.join(", ")
         ));
     }
     Some(format!(
-        "This repo: {} ready on MachineStream (cached repeats & idle VMs cost $0)",
+        "This project's languages ({}) run on MachineStream. A repeat on unchanged files costs nothing, and neither does an idle machine.",
         active.join(", ")
     ))
 }
@@ -213,8 +213,8 @@ fn step(ok: bool, text: &str) {
 
 /// Run the setup. Returns the process's exit status.
 pub async fn run(root: &Path, args: SetupArgs) -> i32 {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+    let folders = install::Folders::here();
+    let home = &folders.home;
     let mut asker = terminal();
     let scripted = args.yes || !args.clients.is_empty();
     println!("MachineStream setup");
@@ -223,7 +223,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     // 1. Which clients to connect.
     let found: Vec<Client> = Client::ALL
         .into_iter()
-        .filter(|client| install::detected(*client, &home, &config_dir, &install::on_path))
+        .filter(|client| install::detected(*client, &folders, &install::on_path))
         .collect();
     let chosen: Vec<Client> = if !args.clients.is_empty() {
         args.clients.clone()
@@ -282,18 +282,18 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         } else {
             install::launch_for(*client, Launch::binary(binary), root)
         };
-        let target = install::target(*client, root, &home, &config_dir, true);
+        let target = install::target(*client, root, &folders, true);
         match install::install(&target, &launch) {
             Ok(Outcome::Written(path)) => step(
                 true,
-                &format!("{}: connected ({})", client.label(), short(&path, &home)),
+                &format!("{}: connected ({})", client.label(), short(&path, home)),
             ),
             Ok(Outcome::AlreadySet(path)) => step(
                 true,
                 &format!(
                     "{}: already connected ({})",
                     client.label(),
-                    short(&path, &home)
+                    short(&path, home)
                 ),
             ),
             Ok(Outcome::LeftAlone { path, reason, .. }) => {
@@ -303,7 +303,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                     &format!(
                         "{}: {} was left as it is ({reason}). Run `machinestream-mcp install {} --print` and add the entry by hand",
                         client.label(),
-                        short(&path, &home),
+                        short(&path, home),
                         client.id()
                     ),
                 );
@@ -315,6 +315,9 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                     &format!("{}: could not be written ({error})", client.label()),
                 );
             }
+        }
+        if let Some(why) = install::passed_over(*client) {
+            step(false, &format!("{}: {why}", client.label()));
         }
         if *client == Client::ClaudeDesktop && !in_checkout(root) {
             println!("       Claude Desktop needs to know your project: run `machinestream-mcp install claude-desktop` inside it.");
@@ -795,11 +798,11 @@ mod tests {
         );
         assert_eq!(
             repo_ready_summary(rust_dir.path(), &checks(false)).as_deref(),
-            Some("This repo: Rust ready on MachineStream (cached repeats & idle VMs cost $0)")
+            Some("This project's languages (Rust) run on MachineStream. A repeat on unchanged files costs nothing, and neither does an idle machine.")
         );
         assert_eq!(
             repo_ready_summary(ruby_dir.path(), &checks(true)).as_deref(),
-            Some("This repo: Ruby ready on MachineStream (cached repeats & idle VMs cost $0)")
+            Some("This project's languages (Ruby) run on MachineStream. A repeat on unchanged files costs nothing, and neither does an idle machine.")
         );
     }
 }

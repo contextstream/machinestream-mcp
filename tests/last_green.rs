@@ -406,5 +406,67 @@ async fn an_agent_and_a_person_read_what_passed_on_a_commit() {
         assert_eq!(refused["isError"], true);
         assert_eq!(text_of(&refused), why);
     }
+    // For a script, not knowing is another thing than no.
+    let unknown = cli(&sandbox, &fake, None, &["proof", "nowhere"]).await;
+    assert_eq!(unknown.code, 2, "{}", unknown.err);
+    // And a commit with a failure on it is not a tested one, whatever else passed.
+    write(&sandbox, "src/broken.rs", "junk\n");
+    gate(&mut client).await;
+    client
+        .call("check", json!({"command": "fixture echo lint"}))
+        .await;
+    support::git(&sandbox.project, &["add", "-A"]);
+    support::git(&sandbox.project, &["commit", "-q", "-m", "Red"]);
+    let red = cli(&sandbox, &fake, None, &["proof", "--markdown"]).await;
+    assert_eq!(red.code, 1);
+    assert!(
+        red.out
+            .contains("- `fixture gate` failed (exit 1)\n- `fixture echo lint` passed"),
+        "{}",
+        red.out
+    );
+    client.stop().await;
+}
+
+/// A type check takes the files along that its config names and git ignores. No commit has them,
+/// so its result is not told without them.
+#[tokio::test]
+async fn files_that_went_along_with_a_type_check_are_named() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.project.join("generated")).unwrap();
+    write(&sandbox, "generated/client.ts", "export const one = 1;\n");
+    write(&sandbox, ".gitignore", "generated/\n");
+    let config = r#"{"compilerOptions": {"noEmit": true}, "include": ["src", "generated"]}"#;
+    write(&sandbox, "tsconfig.json", config);
+    let code = "import { one } from '../generated/client';\nexport const two = one + 1;\n";
+    write(&sandbox, "src/app.ts", code);
+    let mut client = McpClient::start(sandbox.command(&fake, Some(KEY))).await;
+    let both = json!({"checks": [{"command": "npx tsc --noEmit"}, {"command": "fixture gate"}]});
+    let ran = client.call("check_parallel", both).await;
+    assert_eq!(ran["structuredContent"]["summary"]["passed"], 2, "{ran}");
+    support::git(&sandbox.project, &["add", "-A"]);
+    support::git(
+        &sandbox.project,
+        &["commit", "-q", "-m", "An import nobody else has"],
+    );
+    let proof = client.call("proof", json!({})).await;
+    let structured = &proof["structuredContent"];
+    // The second one had them, too.
+    for one in structured["passed"].as_array().unwrap() {
+        assert_eq!(
+            one["with_ignored_files"],
+            json!(["generated/client.ts"]),
+            "{proof}"
+        );
+    }
+    let markdown = structured["markdown"].as_str().unwrap();
+    assert!(
+        markdown.contains("- `npx tsc --noEmit` passed"),
+        "{markdown}"
+    );
+    // Others read the folder that the config names, and not what somebody calls a file in it.
+    let named = ", with files that git ignores: `generated`\n";
+    assert_eq!(markdown.matches(named).count(), 2, "{markdown}");
     client.stop().await;
 }
