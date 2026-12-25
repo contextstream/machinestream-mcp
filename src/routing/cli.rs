@@ -272,6 +272,7 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>, words: &mut Ve
         local_fallback: false,
         tool: "check",
         green: GreenStore::enabled(),
+        at: None,
         short_lived: true,
         sessions: true,
     };
@@ -354,6 +355,9 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
         lines.push(format!(
             "If it needs something only this machine has (a service, a database, a build made here), run it here: {ENV_SWITCH}=off {command}"
         ));
+    }
+    if result.fails_as_committed() {
+        lines.push(format::how_to_find_the_commit(command));
     }
     if let Some(build) = build.filter(|_| result.passed() == Some(false)) {
         lines.push(format!(

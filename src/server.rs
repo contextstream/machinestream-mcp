@@ -26,6 +26,7 @@ use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::bisect;
 use crate::catalog::{self, Catalog};
 use crate::check::{self, CheckEvent, CheckResult, CheckSpec, Place, RunOptions};
 use crate::config::{self, Settings};
@@ -33,6 +34,7 @@ use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
 use crate::green::{self, Ask, GreenStore, Reader};
 use crate::newer;
+use crate::on_commit::At;
 use crate::ready;
 use crate::routing;
 use crate::runlog::RunStore;
@@ -45,16 +47,16 @@ pub const RUN_URI_PREFIX: &str = "machinestream://runs/";
 pub const ROOT_HEADER: &str = "x-machinestream-root";
 
 pub const INSTRUCTIONS: &str = "\
-MachineStream runs builds, tests, lints and type checks remotely, on the exact state of this checkout (committed, uncommitted and untracked files), and returns the same exit code and output a local run gives.
-- Use `check` for a build, test, lint or type-check command instead of running it in the shell.
-- Use `check_parallel` to run several commands at once against one snapshot of the checkout.
+MachineStream runs builds, tests, lints and type checks remotely, on the exact state of this checkout (committed, uncommitted and untracked files), and returns the exit code and output a local run gives.
+- Use `check` for such a command instead of the shell, and `check_parallel` for several at once. Both take a `commit` that is not checked out.
+- `bisect` finds the commit that broke a check.
 - If a result says a command was not run remotely, run it locally as written. That is a routing answer, not an error.
 - Do not send commands that deploy, publish, change files, start servers or need secrets.
 - `status` says whether checks are ready and what they cost, `setup` does the next missing step, and `run_output` reads a saved run's full output.";
 
 /// Said too where states that passed are kept.
 const LAST_GREEN_INSTRUCTIONS: &str = "
-- When a command fails that passed before, the result names the files changed since. `last_green` shows them, `restore_last_green` puts the files back: ask the user first.
+- When a command fails that passed before, the result names the files changed since. `last_green` shows them, `restore_last_green` puts them back: ask the user first.
 - `proof` says what passed on a commit, for its pull request.";
 
 /// Said too where the client sends the checks it types by itself.
@@ -145,6 +147,8 @@ fn check_tool_definition() -> Tool {
                 "command": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "The command, as you would type it in a shell from the working folder (or from `cwd`). Example: `cargo test -p api`."},
                 "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder. Defaults to the working folder."},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this many seconds."},
+                "commit": {"type": "string", "maxLength": 250, "description": "Run on exactly the files of this commit (an id, a branch or a tag) instead of the checkout's. The checkout is not touched. Good for another branch, a pull request that was fetched, or a commit without the changes on top of it."},
+                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "With `commit`: files or folders of the checkout that go onto the commit as they are now, named from the folder the command runs in. To see whether a new test catches the bug, run it on `HEAD` with only the test's file: it has to fail there."},
                 "fresh": {"type": "boolean", "description": "Run again even if the same command already ran on exactly these files (bypasses the result cache)."},
                 "max_output_lines": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "How many of the last output lines to return. Default: 200 for a failing command, 30 for a passing one. The full output is always saved; read more with `run_output`."}
             },
@@ -184,6 +188,8 @@ fn check_parallel_tool_definition() -> Tool {
                     }
                 },
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop each command after this many seconds."},
+                "commit": {"type": "string", "maxLength": 250, "description": "Run on exactly the files of this commit (an id, a branch or a tag) instead of the checkout's. The checkout is not touched."},
+                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "With `commit`: files or folders of the checkout that go onto the commit as they are now, a new test for example."},
                 "fresh": {"type": "boolean", "description": "Run again even if a command already ran on exactly these files."},
                 "max_output_lines": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "How many of the last output lines to return per command. Default: 60 for a failing command, 5 for a passing one."}
             },
@@ -353,6 +359,36 @@ fn proof_tool_definition() -> Tool {
     .with_raw_output_schema(object(green::proof_schema()))
 }
 
+fn bisect_tool_definition() -> Tool {
+    Tool::new(
+        BISECT,
+        "Find the commit that broke a check. Give it the build, test, lint or type-check command that fails now. It runs on MachineStream on one commit after another, each with exactly its files, until the first one it fails on is known. The checkout is not touched, and nothing uncommitted in it matters. Use it when a check fails on a commit and nobody knows since when. For a bug that no test shows, write one that fails and name its file: a file that is in no commit yet goes onto each of them. Do not use it for a failure that only uncommitted changes cause: `git diff HEAD` shows those. Each run is billed like a `check`. What is known of a commit is not run again, so a call that was cut off can be repeated and goes on where it was.",
+        object(json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "The command that fails, as you would type it in a shell. The narrower the better: one test file finds the same commit faster than the whole suite."},
+                "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder."},
+                "good": {"type": "string", "maxLength": 250, "description": "A commit it passed on (an id, a branch or a tag). Default: one is looked for, further back each time."},
+                "bad": {"type": "string", "maxLength": 250, "description": "A commit it fails on. Default: the one that is checked out."},
+                "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "Files or folders of the checkout that go onto each commit as they are now, named from the folder the command runs in: a test that was changed, for example. A new file that the command names goes by itself."},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this many seconds on each commit. That counts as a failure."}
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        })),
+    )
+    .with_title("Find the commit that broke it")
+    .with_annotations(
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(false)
+            .idempotent(true)
+            .open_world(true),
+    )
+    .with_raw_output_schema(object(bisect::schema()))
+}
+
+const BISECT: &str = "bisect";
 const LAST_GREEN: &str = "last_green";
 const RESTORE_LAST_GREEN: &str = "restore_last_green";
 const PROOF: &str = "proof";
@@ -370,6 +406,7 @@ pub fn builtin_tools() -> Vec<Tool> {
         last_green_tool_definition(),
         restore_last_green_tool_definition(),
         proof_tool_definition(),
+        bisect_tool_definition(),
     ]
 }
 
@@ -436,6 +473,9 @@ fn command_argument(value: Option<String>) -> Result<String, String> {
 pub struct CheckArguments {
     pub spec: CheckSpec,
     pub timeout_seconds: Option<u64>,
+    /// The name of a commit to run on, and what goes onto it.
+    pub commit: Option<String>,
+    pub with: Vec<String>,
     pub fresh: bool,
     pub max_output_lines: Option<usize>,
 }
@@ -447,16 +487,21 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
             "command",
             "cwd",
             "timeout_seconds",
+            "commit",
+            "with",
             "fresh",
             "max_output_lines",
         ],
     )?;
+    let (commit, with) = arg_commit(args)?;
     Ok(CheckArguments {
         spec: CheckSpec {
             command: command_argument(arg_string(args, "command")?)?,
             cwd: arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty()),
         },
         timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
+        commit,
+        with,
         fresh: arg_bool(args, "fresh")?.unwrap_or(false),
         max_output_lines: arg_integer(args, "max_output_lines", 0, 2000)?.map(|n| n as usize),
     })
@@ -467,6 +512,8 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
 pub struct ParallelArguments {
     pub specs: Vec<CheckSpec>,
     pub timeout_seconds: Option<u64>,
+    pub commit: Option<String>,
+    pub with: Vec<String>,
     pub fresh: bool,
     pub max_output_lines: Option<usize>,
 }
@@ -474,8 +521,16 @@ pub struct ParallelArguments {
 pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, String> {
     known_arguments(
         args,
-        &["checks", "timeout_seconds", "fresh", "max_output_lines"],
+        &[
+            "checks",
+            "timeout_seconds",
+            "commit",
+            "with",
+            "fresh",
+            "max_output_lines",
+        ],
     )?;
+    let (commit, with) = arg_commit(args)?;
     let checks = args
         .get("checks")
         .and_then(Value::as_array)
@@ -511,6 +566,8 @@ pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, 
     Ok(ParallelArguments {
         specs,
         timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
+        commit,
+        with,
         fresh: arg_bool(args, "fresh")?.unwrap_or(false),
         max_output_lines: arg_integer(args, "max_output_lines", 0, 2000)?.map(|n| n as usize),
     })
@@ -564,6 +621,34 @@ fn arg_text(args: &JsonObject, name: &str, max: usize) -> Result<Option<String>,
     }
 }
 
+/// Read a list of paths; one alone may stand without a list.
+fn arg_paths(args: &JsonObject, name: &str) -> Result<Vec<String>, String> {
+    let wrong = || format!("{name} must be a list of paths");
+    let paths = match args.get(name) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(path)) => vec![path.clone()],
+        Some(Value::Array(paths)) => {
+            let path = |path: &Value| path.as_str().map(str::to_string).ok_or_else(wrong);
+            paths.iter().map(path).collect::<Result<_, _>>()?
+        }
+        Some(_) => return Err(wrong()),
+    };
+    match paths.iter().any(|path| path.trim().is_empty()) {
+        true => Err(wrong()),
+        false => Ok(paths),
+    }
+}
+
+/// The commit a check is asked for on, and the files of the checkout that go onto it.
+fn arg_commit(args: &JsonObject) -> Result<(Option<String>, Vec<String>), String> {
+    let commit = arg_text(args, "commit", 250)?;
+    let with = arg_paths(args, "with")?;
+    if commit.is_none() && !with.is_empty() {
+        return Err("with goes with commit: a check of the checkout has all of its files".into());
+    }
+    Ok((commit, with))
+}
+
 /// Which kept state `state` or `command` names; neither is the last that passed.
 fn parse_ask(args: &JsonObject) -> Result<Ask, String> {
     let ask = Ask {
@@ -597,6 +682,33 @@ pub fn parse_restore_arguments(args: &JsonObject) -> Result<Option<Ask>, String>
         ),
         Some(true) => Ok(None),
         _ => Ok(Some(ask)),
+    }
+}
+
+/// The arguments of `bisect`.
+pub fn parse_bisect_arguments(args: &JsonObject) -> Result<bisect::Ask, String> {
+    const KNOWN: &[&str] = &["command", "cwd", "good", "bad", "with", "timeout_seconds"];
+    known_arguments(args, KNOWN)?;
+    Ok(bisect::Ask {
+        command: command_argument(arg_string(args, "command")?)?,
+        cwd: arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty()),
+        good: arg_text(args, "good", 250)?,
+        bad: arg_text(args, "bad", 250)?,
+        with: arg_paths(args, "with")?,
+        timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
+    })
+}
+
+/// The commit a check is asked for on, when it names one, with what goes onto it.
+async fn commit_named(
+    scope: &Scope,
+    cwd: Option<&str>,
+    name: Option<&str>,
+    with: &[String],
+) -> Result<Option<At>, String> {
+    match name {
+        Some(name) => At::named(&scope.root, cwd, name, with).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -952,12 +1064,18 @@ impl MachineStream {
             let rendered = format::render_check(&result, arguments.max_output_lines);
             return structured_result(rendered.text, format::structured_check(&result, false));
         };
+        let (cwd, name) = (arguments.spec.cwd.as_deref(), arguments.commit.as_deref());
+        let at = match commit_named(&scope, cwd, name, &arguments.with).await {
+            Ok(at) => at,
+            Err(error) => return tool_error(format!("check was not run: {error}.")),
+        };
         let options = RunOptions {
             timeout_seconds: arguments.timeout_seconds,
             fresh: arguments.fresh,
             local_fallback: config::local_fallback_enabled() && !scope.http,
             tool: "check",
             green: scope.green.clone(),
+            at,
             short_lived: false,
             sessions: !scope.http,
         };
@@ -969,7 +1087,7 @@ impl MachineStream {
             return tool_error("check was cancelled before it finished.");
         };
         let result = results.remove(0);
-        if !scope.http {
+        if !scope.http && result.at.is_none() {
             ran_there(&engine, &result, result.wall_seconds);
         }
         let rendered = format::render_check(&result, arguments.max_output_lines);
@@ -990,6 +1108,11 @@ impl MachineStream {
             Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
         };
         let started = Instant::now();
+        let name = arguments.commit.as_deref();
+        let at = match commit_named(&scope, None, name, &arguments.with).await {
+            Ok(at) => at,
+            Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
+        };
         let results = match scope.engine {
             None => arguments.specs.iter().map(check::not_signed_in).collect(),
             Some(engine) => {
@@ -999,6 +1122,7 @@ impl MachineStream {
                     local_fallback: config::local_fallback_enabled() && !scope.http,
                     tool: "check_parallel",
                     green: scope.green.clone(),
+                    at,
                     short_lived: false,
                     sessions: !scope.http,
                 };
@@ -1008,7 +1132,9 @@ impl MachineStream {
                 {
                     Some(results) => {
                         // The whole call of one of them holds the others' time too.
-                        for result in results.iter().filter(|_| !scope.http) {
+                        let is_of_the_checkout = |result: &&CheckResult| result.at.is_none();
+                        let own = results.iter().filter(is_of_the_checkout);
+                        for result in own.filter(|_| !scope.http) {
                             ran_there(&engine, result, result.seconds);
                         }
                         results
@@ -1477,6 +1603,54 @@ impl MachineStream {
         }
     }
 
+    async fn tool_bisect(
+        &self,
+        scope: &Scope,
+        args: JsonObject,
+        context: &RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let ask = match parse_bisect_arguments(&args) {
+            Ok(ask) => ask,
+            Err(error) => return tool_error(format!("bisect looked at nothing: {error}.")),
+        };
+        let Some(engine) = &scope.engine else {
+            let why = "bisect looked at nothing: this machine is not signed in to MachineStream. Call setup to sign in.";
+            return tool_error(why);
+        };
+        let (events, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let forwarder = context
+            .meta
+            .get_progress_token()
+            .map(|token| tokio::spawn(forward_progress(context.peer.clone(), token, 1, inbox)));
+        let hears = |looked: &bisect::Looked, left: Option<usize>| {
+            let left = left.map(|left| format!(" ({left} commits were left)"));
+            let message = format!("{}{}", looked.line(), left.unwrap_or_default());
+            let _ = events.send(CheckEvent::Notice { index: 0, message });
+        };
+        let (store, green) = (&scope.store, scope.green.clone());
+        let stop = mcp_client::frames::Stop::never();
+        let found = tokio::select! {
+            found = bisect::find(engine, store, green, !scope.http, &ask, &hears, stop) => Some(found),
+            // Dropping the search stops the run it is waiting for.
+            () = context.ct.cancelled() => None,
+        };
+        if let Some(forwarder) = forwarder {
+            forwarder.abort();
+        }
+        match found {
+            Some(Ok(report)) => structured_result(
+                report.text(Reader::Agent, chrono::Utc::now()),
+                report.structured(),
+            ),
+            Some(Err(error)) => {
+                tool_error(format!("bisect has no answer: {}.", engine.redact(&error)))
+            }
+            None => tool_error(
+                "bisect was cancelled before it was done. Called again, it goes on where it was.",
+            ),
+        }
+    }
+
     async fn tool_restore_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
         let ask = match parse_restore_arguments(&args) {
             Ok(ask) => ask,
@@ -1638,6 +1812,7 @@ impl ServerHandler for MachineStream {
             LAST_GREEN => self.tool_last_green(&scope, args).await,
             RESTORE_LAST_GREEN => self.tool_restore_last_green(&scope, args).await,
             PROOF => self.tool_proof(&scope, args).await,
+            BISECT => self.tool_bisect(&scope, args, &context).await,
             other => self.tool_catalog(scope, other, args, &context).await?,
         };
         tracing::debug!(
@@ -1738,7 +1913,10 @@ impl ServerHandler for MachineStream {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
-        Ok(ListPromptsResult::with_all_items(vec![verify_prompt()]))
+        Ok(ListPromptsResult::with_all_items(vec![
+            verify_prompt(),
+            broke_prompt(),
+        ]))
     }
 
     async fn get_prompt(
@@ -1746,31 +1924,32 @@ impl ServerHandler for MachineStream {
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, McpError> {
-        if request.name != VERIFY_PROMPT {
-            return Err(McpError::invalid_params(
-                format!(
-                    "Unknown prompt {}. This server has: {VERIFY_PROMPT}.",
-                    request.name
-                ),
-                None,
-            ));
-        }
-        let scope = request
-            .arguments
-            .as_ref()
-            .and_then(|arguments| arguments.get("scope"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-            .map(|scope| status::one_line(scope, 300));
-        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
-            Role::User,
-            verify_prompt_text(scope.as_deref()),
-        )])
-        .with_description(
-            "Find this project's checks, run them remotely at once, and summarise the failures.",
-        )
-        .into())
+        let argument = |name: &str| {
+            let given = request.arguments.as_ref()?.get(name)?.as_str()?.trim();
+            (!given.is_empty()).then(|| status::one_line(given, 300))
+        };
+        let (text, about) = match request.name.as_str() {
+            VERIFY_PROMPT => (
+                verify_prompt_text(argument("scope").as_deref()),
+                "Find this project's checks, run them remotely at once, and summarise the failures.",
+            ),
+            BROKE_PROMPT => (
+                broke_prompt_text(argument("check").as_deref()),
+                "Find out whether an uncommitted change or a commit broke a check, and which one.",
+            ),
+            other => {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "Unknown prompt {other}. This server has: {VERIFY_PROMPT}, {BROKE_PROMPT}."
+                    ),
+                    None,
+                ))
+            }
+        };
+        let message = PromptMessage::new_text(Role::User, text);
+        Ok(GetPromptResult::new(vec![message])
+            .with_description(about)
+            .into())
     }
 }
 
@@ -1786,6 +1965,36 @@ fn verify_prompt() -> Prompt {
             .with_required(false)]),
     )
     .with_title("Verify my changes")
+}
+
+pub const BROKE_PROMPT: &str = "what-broke-it";
+
+fn broke_prompt() -> Prompt {
+    Prompt::new(
+        BROKE_PROMPT,
+        Some("Find out what broke a check: a change that is not committed, or a commit, and which one."),
+        Some(vec![PromptArgument::new("check")
+            .with_title("Check")
+            .with_description("The command that fails (for example: npm test). Without it, the failing checks of the project are looked for.")
+            .with_required(false)]),
+    )
+    .with_title("What broke it?")
+}
+
+pub fn broke_prompt_text(check: Option<&str>) -> String {
+    let check = match check {
+        Some(check) => format!("The check is `{check}`. Run it with the `check` tool."),
+        None => "Find this project's checks (its build files and any CI configuration name them) and run them in one call with the `check_parallel` tool. Go on with the ones that fail.".to_string(),
+    };
+    format!(
+        "Find out what broke a check in this repository, with MachineStream. Nobody has to check out anything for it, so leave the files, branches and stashes as they are.\n\
+         1. {check} If it passes, say so and stop. If it comes back as not run remotely, say why and stop.\n\
+         2. When the result names the files that changed since it last passed, look there first: `last_green` with `diff: true` shows the changes.\n\
+         3. When there are uncommitted changes, run it once more with `commit: \"HEAD\"`. If it passes there, one of them broke it: `git diff HEAD` and `git status` show them.\n\
+         4. If it fails there too, a commit broke it. Call `bisect` with the command, as narrow as it goes: the one test file rather than the whole suite. Then read the commit it finds with `git show`.\n\
+         5. Say what broke it: the commit, who made it and when, or the uncommitted change; the lines that matter; why the check fails with them; and the fix you propose. When the check comes out differently on the same files, say that instead of blaming anybody.\n\
+         Do not change any code until you have said it."
+    )
 }
 
 pub fn verify_prompt_text(scope: Option<&str>) -> String {
@@ -2047,13 +2256,15 @@ mod tests {
         for phrase in [
             "`check`",
             "`check_parallel`",
+            "`commit`",
+            "`bisect`",
             "run it locally",
             "deploy, publish",
             "secrets",
         ] {
             assert!(INSTRUCTIONS.contains(phrase), "{phrase}");
         }
-        assert!(whole.contains("`restore_last_green` puts the files back: ask the user first"));
+        assert!(whole.contains("`restore_last_green` puts them back: ask the user first"));
         assert!(!whole.contains('\u{2014}'));
         assert!(whole.contains("MACHINESTREAM=off"));
         assert!(!instructions(false, true).contains("last_green"));
@@ -2067,5 +2278,12 @@ mod tests {
         assert!(text.contains("file and line"));
         assert!(text.ends_with("Scope: only the api package"));
         assert!(!verify_prompt_text(None).contains("Scope:"));
+
+        let text = broke_prompt_text(Some("npm test"));
+        assert!(text.contains("1. The check is `npm test`."), "{text}");
+        for tool in ["`check`", "`last_green`", "`bisect`"] {
+            assert!(text.contains(tool), "{tool}");
+        }
+        assert!(broke_prompt_text(None).contains("`check_parallel`"));
     }
 }

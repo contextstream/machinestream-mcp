@@ -35,8 +35,7 @@ const FILES_NAMED: usize = 10;
 /// Commands named one a line, and characters of each.
 const LISTED: usize = 20;
 const COMMAND_CHARS: usize = 200;
-/// Characters of a commit's id that are shown. GitHub makes a link of as many.
-const SHORT_COMMIT: usize = 10;
+
 const SITE: &str = "https://machinestream.io";
 
 /// What the checks say of a commit.
@@ -192,7 +191,7 @@ impl GreenStore {
 fn results_on(all: &[Index], tree: &str) -> Vec<Found> {
     let mut seen: Vec<&Seen> = all
         .iter()
-        .flat_map(|index| &index.seen)
+        .flat_map(Index::results)
         .filter(|seen| seen.tree == tree)
         .collect();
     // An older version did not note what went along with a type check, and so with all that was
@@ -367,8 +366,7 @@ impl Found {
 
 impl Proof {
     fn id(&self) -> &str {
-        let id = &self.commit.id;
-        id.get(..SHORT_COMMIT).unwrap_or(id)
+        self.commit.short()
     }
 
     /// Whether the checks speak for the commit: some passed on its files, and none failed.
@@ -399,32 +397,33 @@ impl Proof {
             return "Fix what failed on exactly these files, or run it again when it was chance. Until then the commit is not a tested one. When the command itself was a slip, say so beside the Markdown.".into();
         }
         if !self.passed.is_empty() && self.elsewhere.is_empty() {
-            let step = match reader {
-                Reader::Agent => "Put the Markdown into the pull request's description.".into(),
+            let about = self.about_the_markdown();
+            return match reader {
+                Reader::Agent => {
+                    format!("Put the Markdown into the pull request's description.{about}")
+                }
                 Reader::Person => {
                     let which = if self.is_head { "" } else { self.id() };
                     let command = format!("machinestream-mcp proof {which} --markdown");
                     format!(
-                        "Put it into the pull request. The Markdown alone: {}",
+                        "Put it into the pull request.{about} The Markdown alone: {}",
                         command.replace("  ", " ")
                     )
                 }
             };
-            return step + &self.about_the_markdown();
         }
         if self.elsewhere.iter().any(|other| other.is_checkout) {
             return "The checkout still holds exactly the files that passed. Commit the rest of them, and those checks count without another run. When one of them belongs in no commit, have git ignore it and check again.".into();
         }
-        match (self.is_head, self.is_checkout) {
-            (true, Some(true)) => {
-                "The checkout holds exactly this commit, so a check that passes on MachineStream now counts for it."
-            }
-            (true, Some(false)) => {
-                "The checkout is not exactly this commit, so a check that passes now does not count for it. Commit the changes or take them out first."
-            }
-            _ => "A check counts for this commit when it passes on MachineStream with exactly its files checked out.",
+        if (self.is_head, self.is_checkout) == (true, Some(true)) {
+            return "The checkout holds exactly this commit, so a check that passes on MachineStream now counts for it.".into();
         }
-        .into()
+        // It need not be checked out for that.
+        let id = self.id();
+        match reader {
+            Reader::Agent => format!("Run the checks on exactly this commit: `check` or `check_parallel` with `commit: \"{id}\"`. The checkout stays as it is."),
+            Reader::Person => format!("machinestream-mcp proof {id} --run  (runs on exactly this commit what passed in your checkout in the last day)"),
+        }
     }
 }
 
@@ -494,8 +493,7 @@ fn different_lines(all: &[Different]) -> Vec<String> {
 
 /// A proof as text.
 pub fn proof_text(proof: &Proof, took: Took<'_>, reader: Reader, now: DateTime<Utc>) -> String {
-    let subject = path_text(&one_line(&proof.commit.subject, 100));
-    let commit = format!("{} ({subject})", proof.id());
+    let commit = proof.commit.text();
     let mut lines = Vec::new();
     if proof.passed.is_empty() {
         lines.push(format!(

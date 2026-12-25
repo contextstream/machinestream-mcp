@@ -161,9 +161,19 @@ pub fn status_line(result: &CheckResult) -> String {
                 },
                 (_, false) => "ran remotely".to_string(),
             };
-            format!("{verdict}{timing}, {place}.")
+            let at = result.at.as_ref();
+            let of = at.map(|at| match at.with.is_empty() {
+                true => format!(", on exactly commit {}", at.commit.text()),
+                false => format!(", on commit {}", at.text()),
+            });
+            format!("{verdict}{timing}, {place}{}.", of.unwrap_or_default())
         }
     }
+}
+
+/// What to type when `command` fails on what is committed.
+pub fn how_to_find_the_commit(command: &str) -> String {
+    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: machinestream-mcp bisect {command}")
 }
 
 /// How many output lines to show for `result` when the caller asked for `asked`.
@@ -272,7 +282,10 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
             )),
             (_, _, false) => Some("Next: fix the failures and run the check again.".to_string()),
         };
-        if let Some(next) = next {
+        if let Some(mut next) = next {
+            if result.fails_as_committed() {
+                next.push_str(" The checkout is as it was committed: if this passed once, `bisect` finds the commit that broke it.");
+            }
             lines.push(String::new());
             lines.push(next);
         }
@@ -301,9 +314,11 @@ pub fn structured_check(result: &CheckResult, truncated: bool) -> Value {
         "truncated": truncated,
         "failures": result.failures,
         "tree": result.tree,
+        "commit": result.at.as_ref().map(|at| &at.commit.id),
+        "with": result.at.as_ref().map(|at| at.with.as_slice()).unwrap_or_default(),
         "reason": result.reason,
         "reason_code": result.reason_code,
-        "run_locally": (!result.ran).then(|| result.command.clone()),
+        "run_locally": (!result.ran && result.at.is_none()).then(|| result.command.clone()),
         "withheld": result.withheld,
         "last_passed": result.last_passed,
         "billing": result.billing,
@@ -330,9 +345,11 @@ pub fn check_output_schema() -> Value {
             "truncated": {"type": "boolean", "description": "The text result shows only part of the output."},
             "failures": {"type": "array", "items": {"type": "object"}, "description": "Failures the service extracted (file, line, col, code, message), when it has them."},
             "tree": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The git tree id of the snapshot the command was sent with."},
+            "commit": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The commit it was asked for on. Null: the files of the checkout as they were."},
+            "with": {"type": "array", "items": {"type": "string"}, "description": "Files of the checkout that went onto that commit, from the repository's top."},
             "reason": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Why it was not run remotely."},
             "reason_code": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-            "run_locally": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The command to run on this machine when ran is false."},
+            "run_locally": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The command to run on this machine when ran is false. Null for a check of a commit: this machine holds other files."},
             "withheld": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "reason": {"type": "string"}}}, "description": "Paths left on this machine and not sent."},
             "last_passed": {"anyOf": [{"type": "object", "properties": {
                 "state": {"type": "string", "description": "The id of the kept state it passed on."},
@@ -606,7 +623,9 @@ mod tests {
             failures: Vec::new(),
             diagnostic_report: None,
             withheld: Vec::new(),
+            at: None,
             last_passed: None,
+            as_committed: false,
             billing: billing::estimate(
                 Usage::Remote { seconds: 4.21 },
                 Some(Price {

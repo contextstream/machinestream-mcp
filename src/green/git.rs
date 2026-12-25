@@ -81,6 +81,30 @@ pub struct Commit {
     pub subject: String,
 }
 
+impl Commit {
+    /// The start of its id. GitHub makes a link of as many characters.
+    pub fn short(&self) -> &str {
+        self.id.get(..10).unwrap_or(&self.id)
+    }
+
+    /// Its id and what it is called. That is somebody's text, and none writes to a terminal.
+    pub fn text(&self) -> String {
+        let subject = crate::status::one_line(&self.subject, 100);
+        format!("{} ({})", self.short(), super::say::path_text(&subject))
+    }
+}
+
+/// What people know a commit by.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct About {
+    pub author: String,
+    /// RFC 3339: when it was written.
+    pub at: String,
+    /// The files that are different from the commit before it, the first ones.
+    pub files: Vec<String>,
+    pub files_count: usize,
+}
+
 /// The checkout's repository, for reading.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -182,6 +206,20 @@ fn nul_separated(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         .map(|item| String::from_utf8_lossy(item).into_owned())
 }
 
+/// A file of a row of `git ls-tree`, `<mode> <type> <oid>\t<path>`. A folder is none.
+fn tree_row(row: &str) -> Option<(String, Blob)> {
+    let (head, path) = row.split_once('\t')?;
+    let mut words = head.split(' ');
+    let (mode, kind, oid) = (words.next()?, words.next()?, words.next()?);
+    (kind != "tree").then(|| {
+        let blob = Blob {
+            mode: mode.to_string(),
+            oid: oid.to_string(),
+        };
+        (path.to_string(), blob)
+    })
+}
+
 /// Rows for `git update-index -z --index-info`.
 fn index_rows(files: &[(String, Blob)]) -> Vec<u8> {
     let mut rows = Vec::new();
@@ -250,6 +288,165 @@ impl Repo {
             tree,
             parents: parents.map(str::to_string).collect(),
             subject: subject.unwrap_or("no message").trim().to_string(),
+        })
+    }
+
+    /// A question about the history, answered as everybody else has it. Its lines.
+    async fn listed(&self, asked: &[&str]) -> Result<Vec<String>, String> {
+        let args: Vec<&str> = ["--no-replace-objects"]
+            .iter()
+            .chain(asked)
+            .copied()
+            .collect();
+        let out = run(&self.root, &[], None, &args).await?;
+        let lines = String::from_utf8_lossy(&out);
+        Ok(lines.lines().map(str::to_string).collect())
+    }
+
+    /// The newest commits in the history of `commit` and of none of the `good` ones, that one
+    /// first, each with the tree of its files.
+    pub async fn trees_in(
+        &self,
+        commit: &str,
+        good: &[String],
+        most: usize,
+    ) -> Result<Vec<(String, String)>, String> {
+        let most = format!("--max-count={most}");
+        let mut asked = vec!["rev-list", "--format=%T", &most, commit, "--not"];
+        asked.extend(good.iter().map(String::as_str));
+        let lines = self.listed(&asked).await?;
+        let pairs = lines.chunks(2).filter_map(|pair| match pair {
+            [commit, tree] => Some((commit.strip_prefix("commit ")?.to_string(), tree.clone())),
+            _ => None,
+        });
+        Ok(pairs.collect())
+    }
+
+    /// The commits up to `bad` that are in the history of none of the `good` ones: first the one
+    /// that cuts them best in two, last `bad` itself.
+    pub async fn halves(&self, bad: &str, good: &[String]) -> Result<Vec<String>, String> {
+        let mut asked = vec!["rev-list", "--bisect-all", bad, "--not"];
+        asked.extend(good.iter().map(String::as_str));
+        let lines = self.listed(&asked).await?;
+        // "<id> (dist=3)"
+        let id = |line: &String| line.split_whitespace().next().map(str::to_string);
+        Ok(lines.iter().filter_map(id).collect())
+    }
+
+    /// The commits that led to `commit`, that one first: of each its first parent.
+    pub async fn first_parents(&self, commit: &str) -> Result<Vec<String>, String> {
+        self.listed(&["rev-list", "--first-parent", commit, "--"])
+            .await
+    }
+
+    /// Whether this clone holds only the newest part of the history.
+    pub async fn is_shallow(&self) -> bool {
+        let said = self.listed(&["rev-parse", "--is-shallow-repository"]).await;
+        said.is_ok_and(|lines| lines.first().is_some_and(|line| line == "true"))
+    }
+
+    /// The files of the checkout that git does not know yet and does not ignore.
+    pub async fn new_files(&self) -> Vec<String> {
+        let args = [
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--full-name",
+        ];
+        let out = run(&self.root, &[], None, &args).await;
+        nul_separated(&out.unwrap_or_default()).collect()
+    }
+
+    /// Those of `paths` at which `tree` has something, a file or a folder.
+    pub async fn there(&self, tree: &str, paths: &[String]) -> Result<HashSet<String>, String> {
+        // A name that git cannot read from a line is none that is found.
+        let named: Vec<&String> = paths.iter().filter(|path| !path.contains('\n')).collect();
+        if named.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let lines: String = named
+            .iter()
+            .map(|path| format!("{tree}:{path}\n"))
+            .collect();
+        let args = ["cat-file", "--batch-check=%(objecttype)"];
+        let out = run(&self.root, &[], Some(lines.into_bytes()), &args).await?;
+        let said = String::from_utf8_lossy(&out).into_owned();
+        let kinds = said.lines().map(|line| matches!(line, "blob" | "tree"));
+        let found = named
+            .into_iter()
+            .zip(kinds)
+            .filter(|(_, is_there)| *is_there);
+        Ok(found.map(|(path, _)| path.clone()).collect())
+    }
+
+    /// The files of `tree` at `paths` and, where one of them is a folder, all that are in it.
+    pub async fn files_below(
+        &self,
+        tree: &str,
+        paths: &[String],
+    ) -> Result<Vec<(String, Blob)>, String> {
+        if paths.is_empty() || tree == EMPTY_TREE {
+            return Ok(Vec::new());
+        }
+        let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", tree, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let out = run(&self.root, &[], None, &args).await?;
+        Ok(nul_separated(&out)
+            .filter_map(|row| tree_row(&row))
+            .collect())
+    }
+
+    /// The id of the tree that `base` is with `files` put into it. The repository gets nothing of
+    /// it, and none of the contents need to be there.
+    pub async fn tree_with(&self, base: &str, files: &[(String, Blob)]) -> Result<String, String> {
+        if files.is_empty() {
+            return Ok(base.to_string());
+        }
+        let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let env = [
+            ("GIT_INDEX_FILE", scratch.path().join("index").into()),
+            ("GIT_OBJECT_DIRECTORY", scratch.path().into()),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                object_folders(&[&self.objects]),
+            ),
+        ];
+        run(&self.root, &env, None, &["read-tree", base]).await?;
+        let put = ["update-index", "-z", "--index-info"];
+        run(&self.root, &env, Some(index_rows(files)), &put).await?;
+        let out = run(&self.root, &env, None, &["write-tree", "--missing-ok"]).await?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    /// Whether `one` is `other`, or in its history.
+    pub async fn leads_to(&self, one: &str, other: &str) -> bool {
+        let asked = ["merge-base", "--is-ancestor", one, other];
+        self.listed(&asked).await.is_ok()
+    }
+
+    /// Who made a commit, when, and which files it changed.
+    pub async fn about(&self, commit: &Commit) -> Result<About, String> {
+        const NAMED: usize = 20;
+        let text = self.listed(&["cat-file", "commit", &commit.id]).await?;
+        // "author Name <mail> 1766600000 +0100"
+        let author = text.iter().find_map(|line| line.strip_prefix("author "));
+        let (author, when) = author.unwrap_or("").split_once(" <").unwrap_or_default();
+        let seconds = when.split_whitespace().rev().nth(1);
+        let seconds = seconds.and_then(|seconds| seconds.parse::<i64>().ok());
+        let at = seconds.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0));
+        let before = match commit.parents.first() {
+            Some(parent) => self.commit(parent).await?.tree,
+            None => EMPTY_TREE.to_string(),
+        };
+        let mut files = self.names_between(&before, &commit.tree).await?;
+        let files_count = files.len();
+        files.truncate(NAMED);
+        Ok(About {
+            author: author.trim().to_string(),
+            at: at.map(super::index::stamp).unwrap_or_default(),
+            files,
+            files_count,
         })
     }
 
@@ -342,26 +539,8 @@ impl Repo {
             args.extend([tree, "--"]);
             args.extend(call);
             let out = run(&self.root, &[], None, &args).await?;
-            for row in nul_separated(&out) {
-                // "<mode> <type> <oid>\t<path>"
-                let Some((head, path)) = row.split_once('\t') else {
-                    continue;
-                };
-                let mut words = head.split(' ');
-                if let (Some(mode), Some(kind), Some(oid)) =
-                    (words.next(), words.next(), words.next())
-                {
-                    if kind != "tree" && wanted.contains(path) {
-                        found.insert(
-                            path.to_string(),
-                            Blob {
-                                mode: mode.to_string(),
-                                oid: oid.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
+            let rows = nul_separated(&out).filter_map(|row| tree_row(&row));
+            found.extend(rows.filter(|(path, _)| wanted.contains(path.as_str())));
         }
         Ok(found)
     }

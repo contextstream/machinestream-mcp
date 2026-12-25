@@ -639,6 +639,7 @@ async fn run_once(engine: &Arc<Engine>, command: &str) -> Option<Box<CheckResult
         local_fallback: false,
         tool: "setup",
         green: GreenStore::enabled(),
+        at: None,
         short_lived: true,
         sessions: true,
     };

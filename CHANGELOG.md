@@ -1,9 +1,21 @@
 # Changelog
 
-## 0.6.0
+## 0.7.0
 
 - **Codex sends its checks by itself, on macOS and Linux.** It goes on typing `npm test`. Its sandbox has no network, so a hook runs the check on MachineStream before the line does, and the line then shows the output and ends with the exit status. Setup offers it, and Codex asks you once whether to trust the hook. With MachineStream installed: `machinestream-mcp routing on`. What a line does stays the same, and what MachineStream does not run stays on it as typed. It takes Codex 0.131 or newer. `routing on|off codex` and `routing on|off claude-code` are about one of them alone.
 - `cd link && cd .. && npm test`: a check is now looked up in the folder that the shell goes to, also behind a link.
+
+## 0.6.0
+
+- **A check runs on any commit, beside your work:** a branch, a tag or a pull request that was fetched, with nothing checked out. The tools `check` and `check_parallel` take `commit`, and so does `machinestream-mcp run --commit REF -- npm test`. Such a command never runs on your machine.
+- **`with` puts files of the checkout onto that commit.** So you see whether a new test catches the bug: on the last commit, without your fix, it has to fail.
+- **`bisect` finds the commit that broke a check,** as a tool for your agent and as `machinestream-mcp bisect npm test`, while the checkout stays as it is. It needs no good commit. It goes by how the check fails: a commit from before the test or the code it is about is not blamed, nor one that failed for another reason. It runs once more on both sides of the place it found. And a new test that is in no commit goes onto each of them, so it finds an old bug too.
+- A prompt, `what-broke-it`, has your agent find out whether an uncommitted change or a commit broke a check, which one, and why. And a check that fails in a checkout with nothing uncommitted says that `bisect` can find the commit.
+- `machinestream-mcp proof --run` first runs what passed in your checkout in the last day on exactly the commit, when you have other changes there.
+
+## 0.5.1
+
+- A check asks no tool for its version where a file of the checkout could start something by that. The files of more version managers are known now: the variables and options that `rbenv`, `pyenv`, `nodenv`, `jenv` and their sisters give to a program, the hooks of Volta, and those of RVM, Rye, aqua and vfox. Update if you use one of them. On a machine without one, nothing could be started.
 
 ## 0.5.0
 

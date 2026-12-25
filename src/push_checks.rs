@@ -45,7 +45,7 @@ pub async fn run(folder: &Path, write: bool) -> i32 {
         );
         return 1;
     };
-    let checks = proposed(&store.passing(&top), &top);
+    let checks = proposed(&store.passing(&top, None), &top);
     let path = top.join(FILE);
     if let Ok(text) = std::fs::read_to_string(&path) {
         return with_a_file(&text, checks);

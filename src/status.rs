@@ -15,6 +15,7 @@ use crate::first_check;
 use crate::format::{age_text, long_text, seconds_text};
 use crate::green::Reader;
 use crate::newer;
+use crate::on_commit;
 use crate::routing;
 use crate::runlog::{RunRecord, RunStore};
 
@@ -450,9 +451,17 @@ impl Status {
                     .seconds
                     .map(|seconds| format!(" in {}", seconds_text(seconds)))
                     .unwrap_or_default();
+                let commit = run.commit.as_deref();
+                let with = match run.with.is_empty() {
+                    true => String::new(),
+                    false => format!(" with {}", on_commit::listed(&run.with)),
+                };
+                let of =
+                    commit.map(|id| format!(" on commit {}{with}", id.get(..10).unwrap_or(id)));
                 lines.push(format!(
-                    "- {}: {}{timing}{}, {} (run {})",
+                    "- {}{}: {}{timing}{}, {} (run {})",
                     one_line(&run.command, 80),
+                    of.unwrap_or_default(),
                     run.result_word(),
                     if run.cached { ", from cache" } else { "" },
                     age_text(&run.started_at, now),
@@ -740,6 +749,8 @@ mod tests {
             exit_code: Some(101),
             seconds: Some(3.94),
             cached: false,
+            commit: None,
+            with: Vec::new(),
             reason: None,
             lines: 10,
             bytes: 100,
