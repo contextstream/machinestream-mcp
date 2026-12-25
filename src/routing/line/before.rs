@@ -233,17 +233,28 @@ impl Command {
     /// Whether the shell can open the files that this command writes to, inside a sandbox that
     /// lets it write to the checkout of `folder` and to the folder for temporary files.
     fn can_write(&self, line: &str, folder: Option<&Path>) -> bool {
+        let top = folder.map(|folder| checkout_of(folder).unwrap_or(folder));
+        self.can_open(line, folder, &|file| {
+            file.starts_with("/tmp") || top.is_some_and(|top| file.starts_with(top))
+        })
+    }
+
+    /// Whether there is a folder now for each file that this command writes to, and `is_allowed`
+    /// holds for it.
+    pub(super) fn can_open(
+        &self,
+        line: &str,
+        folder: Option<&Path>,
+        is_allowed: &dyn Fn(&Path) -> bool,
+    ) -> bool {
         let opens = |target: &Range<usize>| {
             let word = &line[target.clone()];
             let place = folder.zip(literal(word));
+            let file = place.and_then(|(from, name)| super::gone_to(from, &name, &|_| true));
             word == "/dev/null"
-                || place.is_some_and(|(from, name)| {
-                    let top = checkout_of(from).unwrap_or(from);
-                    let Some(file) = super::gone_to(from, &name, &|_| true) else {
-                        return false;
-                    };
-                    let is_allowed = file.starts_with(top) || file.starts_with("/tmp");
-                    is_allowed && !file.is_dir() && file.parent().is_some_and(Path::is_dir)
+                || file.is_some_and(|file| {
+                    let has_a_place = file.parent().is_some_and(Path::is_dir);
+                    is_allowed(&file) && !file.is_dir() && has_a_place
                 })
         };
         self.redirects.iter().all(|(_, redirect)| match redirect {
