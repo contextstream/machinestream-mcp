@@ -158,7 +158,8 @@ impl Slip {
 async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
     let command = args.command.as_str();
     let started = Instant::now();
-    let voice = if args.quiet || error_stream() == ErrorStream::Read {
+    // Somebody who filters the output wants little to read: a line on how it went is enough.
+    let voice = if args.quiet || args.hold || error_stream() == ErrorStream::Read {
         Voice::Pipe
     } else {
         Voice::Agent

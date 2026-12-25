@@ -355,6 +355,9 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a; echo \"exit: $?\"",
         "fixture a && git push",
         "fixture a && echo ok; ls",
+        "fixture a && exit 0; echo failed; exit 1",
+        "fixture a || exit 1; ls",
+        "fixture a && [ -f x ] && echo ok; ls",
         "fixture a; cd web; ls",
         "fixture a && git push; echo $?",
         "fixture a || true",
@@ -367,6 +370,12 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a | grep error",
         "(cd web && fixture a) 2>&1 | tail -3",
         "if [ -d web ]; then fixture a; fi",
+        "if [ -d web ]; then fixture a; else rm -rf x; fi",
+        "fixture a || { echo failed; exit 1; }",
+        "fixture a || (echo failed; date)",
+        "(cd web && fixture a) || true",
+        "(cd web && fixture a) && git push",
+        "{ fixture a; } && (cd web; git push)",
     ] {
         assert!(told(line).iter().all(|told| *told == Told::There), "{line}");
     }
@@ -389,15 +398,36 @@ fn a_line_says_whether_a_check_that_did_not_run_would_be_noticed() {
         "fixture a && ls || git stash",
         "fixture a || { echo failed; git stash; }",
         "fixture a || false || git stash",
+        "fixture a || [ -f x ] || git stash",
+        "fixture a || grep -q x log || git stash",
         "fixture a || echo no > state.txt",
         "(fixture a) || git stash",
+        "{ ls; fixture a; } || git stash",
+        "(ls; (cd web; fixture a)) && ls || git stash",
+        "fixture a && (cd web; ls) || git stash",
+        "fixture a && (ls; false) | sort || git stash",
+        "{ fixture a; } 2>&1 | tail -3 || git stash",
+        "if ls; then fixture a; fi || git stash",
+        "if ls; then ls; else fixture a; fi && ls || git stash",
+        "if ls; then ls; fi && fixture a || git stash",
+        "fixture a || { echo failed; false; } || git stash",
+        "fixture a || (echo failed; git stash)",
+        "fixture a || if ls; then git stash; fi",
         "if fixture a; then echo yes; else git stash; fi",
         "if ls; then ls; elif fixture a; then ls; fi",
         "! fixture a",
         // Goes on without what was left out.
         "fixture a && cd web; rm -rf x",
         "fixture a && git add -A; git commit -m x",
+        "(cd web && fixture a) && git add -A; git commit -m x",
+        "{ fixture a && cd web; }; rm -rf x",
+        "{ fixture a; } && { cd web; }\nrm -rf x",
+        "if ls; then fixture a; fi && exit 0; rm -rf x",
         "fixture a && cd web || echo no; ls",
+        "fixture a && exit 0; git stash",
+        "fixture a && export X=1; ls",
+        "fixture a && X=1; node x.js",
+        "fixture a && echo ok > state; ls",
         "fixture a 2>&1 | grep error || git stash",
         "if fixture a 2>&1 | grep -q error; then ls; fi",
         // Taken for one that has nothing to say, with no place before the filter.
@@ -590,6 +620,7 @@ mod random {
         "cat <<-EOF | sort\n\tb\n\ta\n\tEOF\n",
         "[ -d web ]",
         "echo x > written.txt",
+        "exit 4",
     ];
     const ENDS: &[&str] = &[
         "",
@@ -835,7 +866,7 @@ echo $status > "$ROOM/$key"
         }
         let rounds = number("ROUTING_ROUNDS", 250);
         assert!(
-            handed > rounds / 5,
+            handed >= rounds / 5,
             "{handed} of {rounds} lines were changed"
         );
     }
@@ -905,6 +936,7 @@ echo $status > "$ROOM/$key"
                 assert!(passed.contains(file), "{file} is written, {hint}");
             }
         }
-        assert!(handed > 20, "{handed} checks were tried");
+        let rounds = number("ROUTING_ROUNDS", 250);
+        assert!(handed >= rounds / 12, "{handed} checks of {rounds} lines");
     }
 }

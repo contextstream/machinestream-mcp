@@ -101,7 +101,7 @@ impl Reader {
         let mut others = 0;
         let mut at = 0;
         while let Some(pipeline) = self.pipelines.get(at) {
-            folders.enter(pipeline, &self.parents);
+            folders.enter(pipeline, &self.blocks);
             let folder = folders.now();
             if let Some(piece) = self.piece(line, at, folder.as_deref(), takes, together) {
                 at = piece.last + 1;
@@ -234,7 +234,7 @@ impl Reader {
             return false;
         };
         this.then == Then::And
-            && this.group == next.group
+            && this.block == next.block
             && line[this.end..next.start].replace("\\\n", "").trim() == "&&"
     }
 
@@ -244,39 +244,32 @@ impl Reader {
         if self.turned || self.pipelines[piece.last].asked {
             return Told::Never;
         }
-        let mut at = piece.last;
-        while self.pipelines[at].then == Then::And && at + 1 < self.pipelines.len() {
-            at += 1;
-        }
-        // Nothing goes on without what was left out because it "failed", in another folder
-        // for example (`check && cd web; …`).
-        let matters = |one: &Pipeline| {
-            let harmless = |command: &Command| is_harmless(command, line);
-            one.moves(line) || !one.commands.iter().all(harmless)
-        };
-        let left_out = &self.pipelines[piece.last + 1..=at];
-        if left_out.iter().any(matters) && self.pipelines[at + 1..].iter().any(matters) {
+        let failure = self.failure_of(piece.last);
+        // What is left out because it "failed", such as `cd web`, `export X=1` or `exit`, must
+        // not be missed by anything that goes on all the same.
+        let talks = |command: &Command| only_talks(command, line);
+        let ends = |command: &Command| matches!(command.name(line), "exit" | "return");
+        let matters = |one: &Pipeline| !one.commands.iter().all(talks);
+        let misses = |one: &Pipeline| !one.commands.iter().all(|one| talks(one) || ends(one));
+        let goes_on = &self.pipelines[failure.goes_on..];
+        if failure
+            .left_out
+            .iter()
+            .any(|at| matters(&self.pipelines[*at]))
+            && goes_on.iter().any(misses)
+        {
             return Told::Never;
         }
-        // What runs because it "failed" may only talk.
-        if self.pipelines[at].then == Then::Or {
-            let this = &self.pipelines[at];
-            let only_talks = |next: &Pipeline| {
-                let [command] = next.commands.as_slice() else {
-                    return false;
-                };
-                let talks = matches!(
-                    command.name(line),
-                    "echo" | "printf" | "true" | ":" | "exit" | "date" | "pwd"
-                );
-                talks
-                    && !runs_another(command, line)
-                    && !command.writes_a_file(line)
-                    && next.group == this.group
-            };
-            if this.or_opens || !self.pipelines.get(at + 1).is_some_and(only_talks) {
-                return Told::Never;
-            }
+        // What runs because it "failed" may only talk, or end the line. It must not fail
+        // itself: that could set off the next one.
+        let may_run = |one: &Pipeline| {
+            let command = &one.commands[0];
+            let fails = matches!(command.name(line), "false" | "test" | "[" | "[[")
+                || is_filter(command.name(line));
+            one.commands.len() == 1 && !fails && (talks(command) || ends(command))
+        };
+        if !self.pipelines[failure.instead].iter().all(may_run) {
+            return Told::Never;
         }
         let passes = |pipeline: &Pipeline| pipeline.filters(line, &lets_words_through);
         let mut groups = self.pipelines.iter().filter(|one| one.reads_group);
@@ -292,6 +285,74 @@ impl Reader {
             Told::Never
         } else {
             Told::Before
+        }
+    }
+
+    /// What the rest of the line does when the pipeline at `at` fails, or stands for one that
+    /// did.
+    fn failure_of(&self, at: usize) -> Failure {
+        let mut left_out = Vec::new();
+        let mut block = self.pipelines[at].block;
+        // The command, or the block, that has failed so far, and what joins it to the next.
+        let (mut end, mut then) = (at + 1, self.pipelines[at].then);
+        loop {
+            if end >= self.blocks[block].end {
+                // It was the last one, so its block has failed. A branch is all of its `if`.
+                if block == 0 {
+                    break;
+                }
+                let around = self.blocks[block].around;
+                (end, then) = if self.blocks[around].kind == Kind::If {
+                    (self.blocks[around].end, Then::Next)
+                } else {
+                    self.end_of(block)
+                };
+                block = around;
+                continue;
+            }
+            let (next_end, after) = self.one_at(end, block);
+            match then {
+                Then::Next => break,
+                Then::And => {
+                    left_out.extend(end..next_end);
+                    (end, then) = (next_end, after);
+                }
+                Then::Or => {
+                    return Failure {
+                        left_out,
+                        instead: end..next_end,
+                        goes_on: next_end,
+                    }
+                }
+            }
+        }
+        Failure {
+            left_out,
+            instead: end..end,
+            goes_on: end,
+        }
+    }
+
+    /// Where the command or the block ends that starts at `at` and stands in `block`, and
+    /// what joins it to the next.
+    fn one_at(&self, at: usize, block: usize) -> (usize, Then) {
+        let mut inner = self.pipelines[at].block;
+        if inner == block {
+            return (at + 1, self.pipelines[at].then);
+        }
+        while self.blocks[inner].around != block {
+            inner = self.blocks[inner].around;
+        }
+        self.end_of(inner)
+    }
+
+    /// Where a block ends, with the filters it is piped into, and what joins it to the next.
+    fn end_of(&self, block: usize) -> (usize, Then) {
+        let block = &self.blocks[block];
+        let filters = self.pipelines.get(block.end);
+        match filters.filter(|one| one.reads_group && one.block == block.around) {
+            Some(filters) => (block.end + 1, filters.then),
+            None => (block.end, block.then),
         }
     }
 
@@ -364,6 +425,16 @@ impl Reader {
             .flat_map(|command| command.words_of(line).into_iter().skip(1));
         redirected.chain(teed).collect()
     }
+}
+
+/// What becomes of the rest of a line when a command on it fails.
+struct Failure {
+    /// The pipelines that do not run because of it (`&&`).
+    left_out: Vec<usize>,
+    /// Those that run because of it (`||`).
+    instead: Range<usize>,
+    /// The first one that runs either way.
+    goes_on: usize,
 }
 
 /// The programs a line runs, without their folders and without what only stands around a
@@ -462,6 +533,17 @@ fn only_says(name: &str) -> bool {
     )
 }
 
+/// Whether a command says something, or looks whether something is there, and nothing more: it
+/// makes no difference to what comes after it whether it ran.
+fn only_talks(command: &Command, line: &str) -> bool {
+    let name = command.name(line);
+    let talks = matches!(
+        name,
+        "echo" | "printf" | "true" | "false" | ":" | "date" | "pwd" | "test" | "[" | "[["
+    );
+    (talks || is_filter(name)) && !runs_another(command, line) && !command.writes_a_file(line)
+}
+
 /// Whether one of its words is what another command says.
 fn runs_another(command: &Command, line: &str) -> bool {
     command
@@ -541,16 +623,21 @@ impl Folders {
         }
     }
 
-    /// Go to the subshell of `pipeline` (0 is the line itself). It starts in the folder of the
+    /// Go to the subshell of `pipeline`, or to the line itself. It starts in the folder of the
     /// one around it, and leaving it forgets its own.
-    fn enter(&mut self, pipeline: &Pipeline, parents: &[usize]) {
-        // From the line itself down to the group.
-        let mut path = vec![pipeline.group];
-        let mut inner = pipeline.group;
-        while inner != 0 {
-            inner = parents[inner];
-            path.push(inner);
+    fn enter(&mut self, pipeline: &Pipeline, blocks: &[Block]) {
+        let mut path = Vec::new();
+        let mut inner = pipeline.block;
+        loop {
+            if matches!(blocks[inner].kind, Kind::Line | Kind::Subshell) {
+                path.push(inner);
+            }
+            if inner == 0 {
+                break;
+            }
+            inner = blocks[inner].around;
         }
+        // From the line itself inwards.
         path.reverse();
         let same = self
             .stack
@@ -633,13 +720,12 @@ struct Pipeline {
     instead: bool,
     /// It stands in the condition of an `if`.
     asked: bool,
-    /// What runs when it fails is a group, or an `if`.
-    or_opens: bool,
+
     start: usize,
     end: usize,
     then: Then,
-    /// The subshell it stands in: they are numbered as they open, 0 is the line itself.
-    group: usize,
+    /// The block it stands in.
+    block: usize,
 }
 
 impl Command {
@@ -876,11 +962,37 @@ pub fn is_assignment(word: &str) -> bool {
 /// The commands of a line.
 struct Reader {
     pipelines: Vec<Pipeline>,
-    /// For each subshell, the one around it.
-    parents: Vec<usize>,
-    /// Somewhere on the line a status is turned round (`!`), or a group's failure sets
-    /// something off (`(…) || …`).
+    blocks: Vec<Block>,
+    /// Somewhere on the line a status is turned round (`!`).
     turned: bool,
+}
+
+/// What a block of a line is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The line itself.
+    Line,
+    /// `(…)`
+    Subshell,
+    /// `{ …; }`
+    Braces,
+    /// `if … fi`, with its conditions and its branches in it.
+    If,
+    Condition,
+    Branch,
+}
+
+/// A part of a line that is one command for what comes after it.
+#[derive(Debug, Clone)]
+struct Block {
+    kind: Kind,
+    /// The block it stands in. The line stands in itself.
+    around: usize,
+    /// Its pipelines.
+    start: usize,
+    end: usize,
+    /// What joins it to what comes after it.
+    then: Then,
 }
 
 /// A piece of the line.
@@ -900,19 +1012,12 @@ impl Reader {
         for token in Scanner::new(line).tokens()? {
             reading.take(token, line)?;
         }
-        reading.end_pipeline(Then::Next)?;
         let only_filters = |pipeline: &Pipeline| {
             pipeline.filters(line, &|command, line| is_filter(command.name(line)))
         };
-        let followed = reading.open.is_empty()
-            && reading
-                .pipelines
-                .iter()
-                .all(|pipeline| !pipeline.reads_group || only_filters(pipeline));
-        followed.then_some(Self {
-            pipelines: reading.pipelines,
-            parents: reading.parents,
-            turned: reading.turned,
+        reading.finish().filter(|read| {
+            let mut groups = read.pipelines.iter().filter(|one| one.reads_group);
+            groups.all(only_filters)
         })
     }
 }
@@ -920,8 +1025,9 @@ impl Reader {
 /// A line as far as it is read.
 struct Reading {
     pipelines: Vec<Pipeline>,
-    parents: Vec<usize>,
-    /// The subshells that are open, the innermost last.
+    /// Every block so far, the line itself first.
+    blocks: Vec<Block>,
+    /// Those that are open, the innermost last.
     open: Vec<usize>,
     /// The pipeline being read: the commands before the last pipe, and the present one.
     commands: Vec<Command>,
@@ -929,12 +1035,8 @@ struct Reading {
     errors_too: bool,
     reads_group: bool,
     reads_block: bool,
-    /// Just after `)`, `}` or `fi`: what comes now belongs to the whole group.
-    closed: bool,
-    /// It was `}` or `fi`.
-    closed_block: bool,
-    /// For each open `if`, whether its condition is being read.
-    asking: Vec<bool>,
+    /// The block that ended just now: what comes next belongs to the whole of it.
+    closed: Option<usize>,
     led: bool,
     instead: bool,
     turned: bool,
@@ -944,16 +1046,20 @@ impl Default for Reading {
     fn default() -> Self {
         Self {
             pipelines: Vec::new(),
-            parents: vec![0],
-            open: Vec::new(),
+            blocks: vec![Block {
+                kind: Kind::Line,
+                around: 0,
+                start: 0,
+                end: usize::MAX,
+                then: Then::Next,
+            }],
+            open: vec![0],
             commands: Vec::new(),
             command: Command::default(),
             errors_too: false,
             reads_group: false,
             reads_block: false,
-            closed: false,
-            closed_block: false,
-            asking: Vec::new(),
+            closed: None,
             led: false,
             instead: false,
             turned: false,
@@ -968,25 +1074,32 @@ impl Reading {
             Token::Word(span) => {
                 let word = &line[span.clone()];
                 let first = self.command.is_empty() && self.commands.is_empty();
+                let begins = first && self.closed.is_none();
                 match word {
-                    "fi" | "}" if self.closed || first => {
-                        if word == "fi" {
-                            self.asking.pop()?;
-                        }
-                        (self.closed, self.closed_block) = (true, true);
+                    "}" if first => self.close(Kind::Braces)?,
+                    "then" if first => {
+                        self.close(Kind::Condition)?;
+                        self.open(Kind::Branch);
                     }
-                    "then" | "else" | "elif" if self.closed || first => {
-                        *self.asking.last_mut()? = word == "elif";
-                        self.closed = false;
+                    "elif" if first => {
+                        self.close(Kind::Branch)?;
+                        self.open(Kind::Condition);
                     }
-                    _ if self.closed => return None,
-                    "if" | "{" if first => {
-                        self.opens();
-                        if word == "if" {
-                            self.asking.push(true);
-                        }
+                    "else" if first => {
+                        self.close(Kind::Branch)?;
+                        self.open(Kind::Branch);
                     }
-                    "!" | "time" if first => {
+                    "fi" if first => {
+                        self.close(Kind::Branch)?;
+                        self.close(Kind::If)?;
+                    }
+                    _ if self.closed.is_some() => return None,
+                    "{" if begins => self.open(Kind::Braces),
+                    "if" if begins => {
+                        self.open(Kind::If);
+                        self.open(Kind::Condition);
+                    }
+                    "!" | "time" if begins => {
                         self.led = true;
                         self.turned |= word == "!";
                     }
@@ -1002,14 +1115,13 @@ impl Reading {
                 }
             }
             // The group's own: its errors may join its output, and nothing else.
-            Token::Redirect(_, Redirect::Copy { fd: 2, from: 1 }) if self.closed => {}
-            Token::Redirect(..) if self.closed => return None,
+            Token::Redirect(_, Redirect::Copy { fd: 2, from: 1 }) if self.closed.is_some() => {}
+            Token::Redirect(..) if self.closed.is_some() => return None,
             Token::Redirect(span, redirect) => self.command.redirects.push((span, redirect)),
             Token::Pipe { errors_too } => {
-                if self.closed {
-                    self.closed = false;
+                if let Some(block) = self.closed.take() {
                     self.reads_group = true;
-                    self.reads_block = self.closed_block;
+                    self.reads_block = self.blocks[block].kind != Kind::Subshell;
                 } else if self.command.is_empty() {
                     return None;
                 }
@@ -1021,42 +1133,55 @@ impl Reading {
             }
             Token::Then(then) => {
                 let ended = self.end_pipeline(then)?;
-                if !ended && then != Then::Next && !self.closed {
+                let closed = self.closed.take();
+                if let Some(block) = closed {
+                    self.blocks[block].then = then;
+                }
+                if ended || closed.is_some() {
+                    self.instead = then == Then::Or;
+                } else if then != Then::Next {
                     return None;
                 }
-                self.turned |= self.closed && then == Then::Or;
-                self.instead = then == Then::Or;
-                self.closed = false;
             }
             Token::Open => {
                 // After a word it opens a function's body, after a group nothing at all.
-                if self.closed || !self.command.is_empty() || !self.commands.is_empty() {
+                let begins = self.command.is_empty() && self.commands.is_empty();
+                if !begins || self.closed.is_some() {
                     return None;
                 }
-                self.opens();
-                self.parents.push(self.group());
-                self.open.push(self.parents.len() - 1);
+                self.open(Kind::Subshell);
             }
             Token::Close => {
                 self.end_pipeline(Then::Next)?;
-                self.open.pop()?;
-                (self.closed, self.closed_block) = (true, false);
+                self.close(Kind::Subshell)?;
             }
         }
         Some(())
     }
 
-    fn group(&self) -> usize {
-        self.open.last().copied().unwrap_or(0)
+    /// A block starts here.
+    fn open(&mut self, kind: Kind) {
+        self.blocks.push(Block {
+            kind,
+            around: self.open.last().copied().unwrap_or(0),
+            start: self.pipelines.len(),
+            end: usize::MAX,
+            then: Then::Next,
+        });
+        self.open.push(self.blocks.len() - 1);
+        self.closed = None;
+        // It is the block that runs instead, with everything in it.
+        self.instead = false;
     }
 
-    /// A group starts here, or an `if`.
-    fn opens(&mut self) {
-        if let Some(last) = self.pipelines.last_mut() {
-            last.or_opens |= last.then == Then::Or;
-        }
-        // Then it is the group that runs instead, with everything in it.
-        self.instead = false;
+    /// The innermost block ends here, and it is one of this kind. `None`: it is not.
+    fn close(&mut self, kind: Kind) -> Option<()> {
+        let block = self.open.pop()?;
+        let block_is = self.blocks[block].kind == kind;
+        self.blocks[block].end = self.pipelines.len();
+        self.closed = Some(block);
+        // One with nothing in it is not a line of the shell.
+        (block_is && self.blocks[block].start < self.pipelines.len()).then_some(())
     }
 
     /// End the pipeline being read. `Some(false)` when there is none, `None` when its last
@@ -1067,6 +1192,7 @@ impl Reading {
         }
         let mut commands = std::mem::take(&mut self.commands);
         commands.push(std::mem::take(&mut self.command));
+        let asks = |block: &usize| self.blocks[*block].kind == Kind::Condition;
         self.pipelines.push(Pipeline {
             start: commands.iter().find_map(Command::start)?,
             end: commands.last()?.end()?,
@@ -1075,13 +1201,23 @@ impl Reading {
             reads_block: std::mem::take(&mut self.reads_block),
             led: std::mem::take(&mut self.led),
             instead: std::mem::take(&mut self.instead),
-            asked: self.asking.contains(&true),
-            or_opens: false,
+            asked: self.open.iter().any(asks),
             commands,
             then,
-            group: self.group(),
+            block: self.open.last().copied()?,
         });
         Some(true)
+    }
+
+    /// The line once all of it is read. `None`: something on it is still open.
+    fn finish(mut self) -> Option<Reader> {
+        self.end_pipeline(Then::Next)?;
+        self.blocks[0].end = self.pipelines.len();
+        (self.open == [0]).then_some(Reader {
+            pipelines: self.pipelines,
+            blocks: self.blocks,
+            turned: self.turned,
+        })
     }
 }
 

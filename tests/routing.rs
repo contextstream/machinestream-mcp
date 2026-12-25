@@ -376,8 +376,10 @@ async fn a_check_behind_a_filter_speaks_before_it() {
     assert_eq!(counted.code, 0);
     // The status is the filter's, as it was typed, and the check's own is said.
     let found = desk.types("fixture fail 2>&1 | grep -o E0001").await;
-    assert!(found.out.contains("Failed (exit 101)"), "{}", found.out);
-    assert!(found.out.ends_with("\nE0001\n"), "{}", found.out);
+    let said: Vec<&str> = found.out.lines().collect();
+    assert_eq!(said.len(), 2, "a line and no report: {}", found.out);
+    assert!(said[0].contains("Failed (exit 101)"), "{}", found.out);
+    assert_eq!(said[1], "E0001");
     assert_eq!(found.code, 0);
     let quiet = desk.types("fixture fail > /dev/null 2>&1; echo $?").await;
     assert!(quiet.out.ends_with("\n101\n"), "{}", quiet.out);
