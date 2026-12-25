@@ -521,6 +521,13 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         if !send_checks.is_empty() {
             routing::cli::refresh_hints().await;
         }
+        let any_can = any_is_chosen || able.iter().any(|(_, typing)| typing.is_here());
+        if args.route_checks && !any_can {
+            step(
+                false,
+                "There is no Claude Code and no Codex on this machine to send checks by itself",
+            );
+        }
     } else if args.route_checks {
         step(false, &format!("Your agents run their checks here while remote checks are off. Have them sent later with: {} routing on", routing::PROGRAM));
     }

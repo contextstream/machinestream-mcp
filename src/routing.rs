@@ -159,6 +159,8 @@ pub enum Why {
     Unheard,
     /// It would run before its line does, and what stands before it may matter to it.
     NotAhead,
+    /// It is in another repository than the session, and a check runs outside the sandbox.
+    AnotherRepository,
     Formatter,
     BuiltHere,
     /// Something else on its line may want the files it makes.
@@ -228,6 +230,9 @@ impl Route {
             }
             Why::NotAhead => {
                 "in Codex a check runs before its line does, and what stands before this one may matter to it, or keep the line from coming to it".into()
+            }
+            Why::AnotherRepository => {
+                "it is in another repository than Codex, and only checks of its own are sent".into()
             }
             Why::Formatter => "a formatter takes a moment and is about the files here".into(),
             Why::BuiltHere => {
@@ -348,9 +353,7 @@ pub enum Stays {
     AnotherHook(String),
     /// Commands run in a sandbox without a network.
     Sandboxed,
-    /// A check would run before the line does, and something in front of it may matter to it, or
-    /// keep the line from coming to it.
-    InFront,
+
     /// The repository's own git settings have git start a program, or read another file.
     GitSettings,
     Paused(String),

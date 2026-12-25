@@ -17,7 +17,7 @@ use mcp_client::command_hints;
 
 use super::cli::{new_key_of_a_hook, Slip};
 use super::line::{self, Check, Lead};
-use super::{purpose, Machine, Route, Stays};
+use super::{purpose, Machine, Route, Stays, Why};
 
 /// Variables for a check, by name.
 pub type Variables = Vec<(String, String)>;
@@ -58,12 +58,20 @@ impl Machine {
     /// The checks of `line` that can run before it does. Those that are better run here are
     /// among them, for what follows them.
     pub fn ahead(&self, line: &str, cwd: &Path) -> Result<Vec<Step>, Stays> {
-        let steps = steps_of(self.routed(line, cwd, &|_| false)?);
+        let routed = self.routed(line, cwd, &|_| false)?;
+        let steps = steps_of(routed.clone());
         if steps.iter().any(|step| step.route.goes()) {
-            Ok(steps)
-        } else {
-            Err(Stays::InFront)
+            return Ok(steps);
         }
+        // Those that would go but for their place on the line.
+        let route = |route: Route| match route.goes() {
+            true => Route::here(Why::NotAhead),
+            false => route,
+        };
+        let named = routed
+            .into_iter()
+            .map(|(check, its)| (check.command, route(its)));
+        Err(Stays::BetterHere(named.collect()))
     }
 }
 

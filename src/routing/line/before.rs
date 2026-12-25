@@ -4,10 +4,11 @@
 //! sure to come to it: what is sent is paid for, also when nobody asks for the result. Any
 //! command may do anything, so this knows the few of which both are certain, and no others.
 
+use std::ops::Range;
 use std::path::Path;
 
 use super::{literal, Command, Kind, Lead, Piece, Pipeline, Reader, Redirect, Then};
-use crate::own_programs::checkout_of;
+use crate::own_programs::{checkout_of, main_checkout};
 use crate::routing::purpose;
 
 /// What a command in front of a check is to it.
@@ -51,7 +52,10 @@ impl Reader {
         let first = &self.pipelines[piece.first];
         let from = before.map_or(0, |one| one.last + 1);
         let mut between = (from..piece.first).map(|at| (at, &self.pipelines[at]));
+        // Where the shell cannot open a file for the check, it does not run it.
+        let has_room = first.commands[0].can_write(line, folders[piece.first].as_deref());
         let sure = self.comes_to(first)
+            && has_room
             && between.all(|(at, one)| {
                 // Its status decides nothing.
                 let either_way =
@@ -187,15 +191,23 @@ impl Reader {
 impl Command {
     /// What this command is to a check behind it, when it runs in `folder`.
     fn effect(&self, line: &str, folder: Option<&Path>) -> Effect {
-        let changes_no_file = |redirect: &Redirect| match redirect {
-            Redirect::Out { target, .. } | Redirect::Both { target } => {
-                &line[target.clone()] == "/dev/null"
+        let mut reads_well = true;
+        for (_, redirect) in &self.redirects {
+            match redirect {
+                Redirect::Out { target, .. } | Redirect::Both { target }
+                    if &line[target.clone()] != "/dev/null" =>
+                {
+                    return Effect::Matters;
+                }
+                Redirect::In {
+                    nothing: false,
+                    target,
+                } => reads_well &= is_a_file(folder, &line[target.clone()]),
+                Redirect::Other => return Effect::Matters,
+                _ => {}
             }
-            Redirect::Copy { .. } | Redirect::In { nothing: true } => true,
-            Redirect::In { .. } | Redirect::Other => false,
-        };
-        let is_quiet = self.redirects.iter().all(|(_, one)| changes_no_file(one));
-        if !is_quiet || !self.words_of(line).iter().all(|word| is_mere_text(word)) {
+        }
+        if !self.words_of(line).iter().all(|word| is_mere_text(word)) {
             return Effect::Matters;
         }
         let words = self.plain_words(line);
@@ -206,42 +218,197 @@ impl Command {
                 false => Effect::Matters,
             };
         };
-        effect_of(name, given, folder)
+        let effect = effect_of(name, given, folder);
+        // In a zsh a pattern that finds nothing is an error, and `=x` is the place of a program:
+        // the command fails, and one of the shell's own ends the line.
+        let may_be_odd = name != "[[" && given.iter().any(|word| is_a_bare_sign(word));
+        match effect {
+            Effect::Matters => Effect::Matters,
+            _ if may_be_odd && IN_THE_SHELL.contains(&name) => Effect::Matters,
+            _ if may_be_odd || !reads_well => Effect::MayFail,
+            effect => effect,
+        }
+    }
+
+    /// Whether the shell can open the files that this command writes to, inside a sandbox that
+    /// lets it write to the checkout of `folder` and to the folder for temporary files.
+    fn can_write(&self, line: &str, folder: Option<&Path>) -> bool {
+        let opens = |target: &Range<usize>| {
+            let word = &line[target.clone()];
+            let place = folder.zip(literal(word));
+            word == "/dev/null"
+                || place.is_some_and(|(from, name)| {
+                    let top = checkout_of(from).unwrap_or(from);
+                    let Some(file) = super::gone_to(from, &name, &|_| true) else {
+                        return false;
+                    };
+                    let is_allowed = file.starts_with(top) || file.starts_with("/tmp");
+                    is_allowed && !file.is_dir() && file.parent().is_some_and(Path::is_dir)
+                })
+        };
+        self.redirects.iter().all(|(_, redirect)| match redirect {
+            Redirect::Out { target, .. } | Redirect::Both { target } => opens(target),
+            _ => true,
+        })
     }
 }
+
+/// Commands that a shell runs itself.
+const IN_THE_SHELL: &[&str] = &[
+    ":", "[", "cd", "command", "echo", "export", "false", "printf", "pwd", "set", "test", "true",
+    "type", "which",
+];
+
+/// What a command that reads files wants to be there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wants {
+    Files,
+    /// A folder will do as well.
+    Any,
+}
+
+/// Commands that show what is in files, or in a pipe: the letters of the options that every
+/// version of them knows, and what they want to be there. With others they may fail.
+const READERS: &[(&str, &str, Wants)] = &[
+    ("cat", "bensuv", Wants::Files),
+    ("du", "achkms0123456789d", Wants::Any),
+    ("file", "b", Wants::Any),
+    ("head", "cn0123456789", Wants::Files),
+    ("ls", "1AFRSaghilnoprt", Wants::Any),
+    ("sort", "bdfghiknrtuVM0123456789.,:", Wants::Files),
+    ("tail", "cnr0123456789", Wants::Files),
+    ("uniq", "cdiufs0123456789", Wants::Files),
+    ("wc", "clmw", Wants::Files),
+];
+
+/// Options of git that only choose what is shown, up to their `=`.
+const GIT_SHOWS: &[&str] = &[
+    "--",
+    "--abbrev-ref",
+    "--all",
+    "--branch",
+    "--cached",
+    "--color",
+    "--decorate",
+    "--format",
+    "--graph",
+    "--max-count",
+    "--name-only",
+    "--name-status",
+    "--no-color",
+    "--no-merges",
+    "--no-renames",
+    "--numstat",
+    "--oneline",
+    "--patch",
+    "--porcelain",
+    "--pretty",
+    "--short",
+    "--shortstat",
+    "--show-toplevel",
+    "--since",
+    "--staged",
+    "--stat",
+    "--summary",
+    "--untracked-files",
+    "-b",
+    "-n",
+    "-p",
+    "-s",
+    "-sb",
+    "-u",
+];
+
+/// Tests of `find` that need nothing to be there.
+const FIND_TESTS: &[&str] = &[
+    "!",
+    "(",
+    ")",
+    "-a",
+    "-empty",
+    "-iname",
+    "-ipath",
+    "-maxdepth",
+    "-mindepth",
+    "-mtime",
+    "-name",
+    "-not",
+    "-o",
+    "-path",
+    "-print",
+    "-print0",
+    "-prune",
+    "-size",
+    "-type",
+    "\\!",
+    "\\(",
+    "\\)",
+];
 
 /// [`Command::effect`] for a command without redirections, by its words.
 fn effect_of(name: &str, given: &[&str], folder: Option<&Path>) -> Effect {
     use Effect::{Matters, MayFail};
     let passes = || Effect::Passes(Vec::new());
     let sure = |yes: bool| if yes { passes() } else { MayFail };
-    // `-abc`, whatever stands behind it.
-    let has_letter = |letter: char| {
-        let short = given
+    let is_long = |word: &str| word.starts_with("--") && word.len() > 2;
+    let is_short = |word: &str| word.starts_with('-') && word.len() > 1 && !is_long(word);
+    // A `-` stands for the pipe.
+    let operands = || {
+        given
             .iter()
-            .filter(|word| word.starts_with('-') && !word.starts_with("--"));
-        short.clone().any(|word| word.contains(letter))
+            .filter(|word| !is_short(word) && !is_long(word))
+    };
+    let has_long = given.iter().any(|word| is_long(word));
+    let has_letter = |letter: char| {
+        let mut short = given.iter().filter(|word| is_short(word));
+        short.any(|word| word.contains(letter))
     };
     let starts = |start: &str| given.iter().any(|word| word.starts_with(start));
-    let operands = || given.iter().filter(|word| !word.starts_with('-'));
+    if let Some((_, letters, wants)) = READERS.iter().find(|(known, ..)| *known == name) {
+        let known = |word: &str| word[1..].chars().all(|c| letters.contains(c));
+        let is_known = given
+            .iter()
+            .filter(|word| is_short(word))
+            .all(|word| known(word));
+        let does_more = match name {
+            // Of these another option may write a file, start a program, or never end.
+            "sort" | "tail" | "file" => has_long || !is_known,
+            // The second file is written.
+            "uniq" => operands().filter(|word| !is_number(word)).count() > 1,
+            _ => false,
+        };
+        let is_so = |word: &&str| match wants {
+            Wants::Files => is_a_file(folder, word),
+            Wants::Any => is_there(folder, word),
+        };
+        return match does_more {
+            true => Matters,
+            false => {
+                sure(is_known && !has_long && operands().all(|word| is_number(word) || is_so(word)))
+            }
+        };
+    }
     match name {
-        "echo" | "true" | ":" | "pwd" | "whoami" | "uptime" | "nproc" | "uname" => passes(),
-        "false" | "test" | "[" | "[[" | "type" | "which" | "printenv" | "jq" | "diff" | "cmp"
-        | "basename" | "dirname" | "readlink" | "id" | "seq" | "df" | "ps" => MayFail,
+        "echo" | "true" | ":" | "pwd" => passes(),
+        "env" if given.is_empty() => passes(),
+        "test" | "[" | "[[" => sure(is_true(given, folder)),
+        "basename" | "cmp" | "column" | "cut" | "df" | "diff" | "dirname" | "false" | "fold"
+        | "id" | "jq" | "nl" | "nproc" | "printenv" | "ps" | "readlink" | "realpath" | "seq"
+        | "stat" | "tr" | "type" | "uname" | "uptime" | "which" | "whoami" => MayFail,
+        "tree" if !has_letter('o') && !has_long => MayFail,
         // Anything else sets the clock.
         "date"
             if given
                 .iter()
-                .all(|word| word.starts_with('+') || *word == "-u") =>
+                .all(|word| unquoted(word).starts_with('+') || *word == "-u") =>
         {
             passes()
         }
         "printf" if starts("-v") => Matters,
         "printf" => sure(given.first().is_some_and(|format| {
             let rest = format.replace("%%", "").replace("%s", "");
-            !rest.contains('%')
+            !rest.contains('%') && !unquoted(format).starts_with('-')
         })),
-        "sleep" => sure(operands().all(|word| word.trim_end_matches('s').parse::<f64>().is_ok())),
         "command" if matches!(given.first(), Some(&("-v" | "-V"))) => MayFail,
         "cd" => match given {
             [to] if goes_there(folder, to) => passes(),
@@ -253,32 +420,22 @@ fn effect_of(name: &str, given: &[&str], folder: Option<&Path>) -> Effect {
             Some(set) => Effect::Passes(set),
             None => Matters,
         },
-        // They read what they are told to, or what comes from a pipe.
-        "file" if has_letter('C') || starts("--compile") => Matters,
-        // It goes on for as long as the file does.
-        "tail" if has_letter('f') || has_letter('F') || starts("--") => Matters,
-        "sort" if has_letter('o') || starts("--output") || starts("--compress") => Matters,
-        // The second one is written.
-        "uniq" if operands().filter(|word| !is_number(word)).count() > 1 => Matters,
-        "cat" | "head" | "tail" | "wc" | "nl" | "cut" | "tr" | "fold" | "column" | "sort"
-        | "uniq" | "ls" | "stat" | "du" | "file" | "realpath" => {
-            sure(operands().all(|word| is_number(word) || is_there(folder, word)))
-        }
         "rg" if starts("--pre") || starts("--hostname") => Matters,
         "grep" | "egrep" | "fgrep" | "rg" => MayFail,
-        "sed" => match given.iter().position(|word| !word.starts_with('-')) {
-            Some(at) if only_shows(&given[..at], given[at]) => {
-                sure(given[at + 1..].iter().all(|word| is_there(folder, word)))
-            }
-            _ => Matters,
+        "sed" => match files_shown(given) {
+            Some(files) => sure(files.iter().all(|word| is_a_file(folder, word))),
+            None => Matters,
         },
         "awk" => {
-            let signs = [">", "|", "system", "getline", "@"];
-            let calls = given
-                .iter()
-                .any(|word| signs.iter().any(|sign| word.contains(sign)));
-            let mut options = given.iter().filter(|word| word.starts_with('-'));
-            match calls || !options.all(|word| word.starts_with("-F")) {
+            // `>=` compares, and `||` is an or. Alone the two lead out of it.
+            let does_more = |word: &&str| {
+                let word = word.replace(">=", "").replace("||", "");
+                [">", "|", "system", "getline", "@"]
+                    .iter()
+                    .any(|sign| word.contains(sign))
+            };
+            let mut options = given.iter().filter(|word| is_short(word) || is_long(word));
+            match given.iter().any(does_more) || !options.all(|word| word.starts_with("-F")) {
                 true => Matters,
                 false => MayFail,
             }
@@ -290,19 +447,26 @@ fn effect_of(name: &str, given: &[&str], folder: Option<&Path>) -> Effect {
             }
             let is_a_test = |word: &&&str| word.starts_with(['-', '(', '!', '\\']);
             let mut places = given.iter().take_while(|word| !is_a_test(word));
-            sure(places.all(|word| is_there(folder, word)))
+            let mut tests = given.iter().filter(|word| is_a_test(word));
+            sure(
+                places.all(|word| is_there(folder, word))
+                    && tests.all(|one| FIND_TESTS.contains(one)),
+            )
         }
-        "git" => match given.split_first() {
-            Some((sub, given)) => effect_of_git(sub, given, folder),
-            None => MayFail,
+        "git" => match given {
+            ["--no-pager" | "-P", sub, given @ ..] | [sub, given @ ..] => {
+                effect_of_git(sub, given, folder)
+            }
+            [] => MayFail,
         },
         // A script of the project may take the word for something else.
         _ if name.contains('/') => Matters,
+        // Whoever asks does not know whether it is there.
         _ => match given {
-            ["--version"] => passes(),
-            ["-v"] if matches!(name, "node" | "npm" | "pnpm" | "yarn" | "bun" | "ruby") => passes(),
-            ["-V"] if matches!(name, "python" | "python3" | "cargo" | "rustc") => passes(),
-            ["version"] if name == "go" => passes(),
+            ["--version"] => MayFail,
+            ["-v"] if matches!(name, "node" | "npm" | "pnpm" | "yarn" | "bun" | "ruby") => MayFail,
+            ["-V"] if matches!(name, "python" | "python3" | "cargo" | "rustc") => MayFail,
+            ["version"] if name == "go" => MayFail,
             _ => Matters,
         },
     }
@@ -310,42 +474,76 @@ fn effect_of(name: &str, given: &[&str], folder: Option<&Path>) -> Effect {
 
 /// [`effect_of`] for the parts of git that only show what is there.
 fn effect_of_git(sub: &str, given: &[&str], folder: Option<&Path>) -> Effect {
+    let passes = || Effect::Passes(Vec::new());
     let writes = |word: &&str| word.starts_with("--output") || word.starts_with("--ext-diff");
     if given.iter().any(writes) {
         return Effect::Matters;
     }
-    // `HEAD`, `HEAD~2`, `HEAD^`.
-    let is_a_commit = |word: &str| {
-        word.strip_prefix("HEAD")
-            .is_some_and(|rest| rest.chars().all(|c| matches!(c, '~' | '^' | '0'..='9')))
+    let is_known = |word: &str| {
+        let option = word.split('=').next().unwrap_or(word);
+        GIT_SHOWS.contains(&option) || is_number(option.trim_start_matches('-'))
     };
-    let says_no = [
-        "--quiet",
-        "-q",
-        "--exit-code",
-        "--check",
-        "--no-index",
-        "--error-unmatch",
-    ];
-    let is_sure = given.iter().all(|word| {
-        !says_no.contains(word)
-            && (word.starts_with('-') || is_a_commit(word) || is_there(folder, word))
+    let is_sure = given.iter().all(|word| match word.starts_with('-') {
+        true => is_known(word),
+        false => *word == "HEAD" || is_number(word) || is_there(folder, word),
     });
-    let passes = match sub {
-        "status" | "log" | "diff" | "show" | "ls-files" | "shortlog" => is_sure,
-        "rev-parse" => is_sure && !given.contains(&"--verify"),
-        // With a name it makes a branch.
+    let is_sure = match sub {
+        "status" | "ls-files" => is_sure,
+        "diff" if !given.contains(&"HEAD") => is_sure,
+        // Before the first commit they have nothing to show.
+        "diff" | "log" | "show" | "shortlog" | "rev-parse" => is_sure && has_a_commit(folder),
+        // With a name these make something.
         "branch" => match given {
-            [] | ["--show-current" | "-a" | "-r" | "-v" | "-vv"] => true,
+            [] | ["--show-current" | "-a" | "-r" | "-v" | "-vv"] | ["--list", ..] => true,
             _ => return Effect::Matters,
         },
-        "blame" | "describe" => false,
+        "remote" | "stash" | "tag" => match (sub, given) {
+            ("remote", [] | ["-v"]) | ("stash", ["list"]) => true,
+            ("tag", [] | ["-l" | "--list", ..]) => true,
+            _ => return Effect::Matters,
+        },
+        "config" if matches!(given.first(), Some(&("--get" | "--list" | "-l"))) => false,
+        "blame" | "describe" | "grep" | "merge-base" => false,
         _ => return Effect::Matters,
     };
-    match passes {
-        true => Effect::Passes(Vec::new()),
+    match is_sure {
+        true => passes(),
         false => Effect::MayFail,
     }
+}
+
+/// Whether the checkout of `folder` has a commit, as its log of them tells.
+fn has_a_commit(folder: Option<&Path>) -> bool {
+    let log =
+        |top: &Path| std::fs::metadata(top.join(".git/logs/HEAD")).is_ok_and(|log| log.len() > 0);
+    let top = folder.and_then(checkout_of);
+    top.is_some_and(|top| log(top) || main_checkout(top).is_some_and(|main| log(&main)))
+}
+
+/// Whether a test of a file (`-f package.json`, `! -d dist`) holds now. False also when this
+/// cannot tell.
+fn is_true(given: &[&str], folder: Option<&Path>) -> bool {
+    let given = match given.split_last() {
+        Some((&("]" | "]]"), rest)) => rest,
+        _ => given,
+    };
+    let (wanted, given) = match given {
+        ["!", rest @ ..] => (false, rest),
+        _ => (true, given),
+    };
+    let [test, word] = given else { return false };
+    let Some((folder, name)) = folder.zip(literal(word)) else {
+        return false;
+    };
+    let place = folder.join(name);
+    let is_so = match *test {
+        "-e" => place.exists(),
+        "-f" => place.is_file(),
+        "-d" => place.is_dir(),
+        "-s" => std::fs::metadata(&place).is_ok_and(|file| file.len() > 0),
+        _ => return false,
+    };
+    is_so == wanted
 }
 
 /// Whether the shell makes text of a word and does nothing else on the way: it runs nothing
@@ -358,30 +556,76 @@ fn is_mere_text(word: &str) -> bool {
         return false;
     }
     let is_a_name = |name: &str| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    // `${X}`, `${?}`, `${PIPESTATUS[0]}`, `${X:-none}`.
+    let is_plain = |inner: &str| {
+        let (inner, other) = inner.split_once(":-").unwrap_or((inner, ""));
+        let (name, place) = match inner.strip_suffix(']').and_then(|it| it.split_once('[')) {
+            Some((name, place)) => (name, place),
+            None => (inner, ""),
+        };
+        (is_a_name(name) || matches!(name, "?" | "#" | "!" | "@" | "*"))
+            && (is_number(place) || matches!(place, "" | "@" | "*"))
+            && other
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_./-, ".contains(c))
+    };
     word.split('$')
         .skip(1)
         .all(|rest| match rest.strip_prefix('{') {
             Some(inner) => inner
                 .split_once('}')
-                .is_some_and(|(name, _)| is_a_name(name)),
+                .is_some_and(|(inner, _)| is_plain(inner)),
             None => !rest.starts_with(['(', '[']),
         })
 }
 
+/// Whether a word holds a pattern without quotes, or is something behind a `=`.
+fn is_a_bare_sign(word: &str) -> bool {
+    let mut quote = None;
+    let mut chars = word.chars();
+    if word.starts_with('=') && word.len() > 1 {
+        return true;
+    }
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if open == c => quote = None,
+            (None | Some('"'), '\\') => drop(chars.next()),
+            // `$?` is no pattern, and neither is what stands in `${…}`.
+            (None, '$') => {
+                let rest = chars.as_str();
+                let skip = match rest.strip_prefix('{') {
+                    Some(inner) => inner.find('}').map_or(0, |at| at + 2),
+                    None => usize::from(rest.starts_with(['?', '*'])),
+                };
+                chars = rest[skip..].chars();
+            }
+            (None, '*' | '?' | '[') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn unquoted(word: &str) -> &str {
+    word.trim_matches(['\'', '"'])
+}
+
 fn is_number(word: &str) -> bool {
-    !word.is_empty()
-        && word
-            .trim_start_matches('+')
-            .chars()
-            .all(|c| c.is_ascii_digit())
+    let digits = word.trim_start_matches('+');
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Whether a word names something that is there, as the shell would look for it in `folder`.
 fn is_there(folder: Option<&Path>, word: &str) -> bool {
-    match (folder, literal(word)) {
-        (Some(folder), Some(name)) => folder.join(name).exists(),
-        _ => false,
-    }
+    let place = folder.zip(literal(word));
+    place.is_some_and(|(folder, name)| folder.join(name).exists())
+}
+
+/// [`is_there`], and it is a file. A `-` is the pipe.
+fn is_a_file(folder: Option<&Path>, word: &str) -> bool {
+    let place = folder.zip(literal(word));
+    word == "-" || place.is_some_and(|(folder, name)| folder.join(name).is_file())
 }
 
 fn goes_there(from: Option<&Path>, to: &str) -> bool {
@@ -414,18 +658,33 @@ fn exported(word: &str) -> Option<(String, String)> {
     Some((name.to_string(), value?))
 }
 
+/// The files that a `sed` shows, when it only shows. `None`: it may do more. GNU takes an option
+/// also behind the script (`sed 's/a/b/' -i file`).
+fn files_shown<'a>(given: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut words = given.iter().copied();
+    let mut has_a_script = false;
+    let mut files = Vec::new();
+    while let Some(word) = words.next() {
+        match word {
+            "-n" | "-E" | "-r" | "-u" | "-nE" | "-En" | "-nr" | "-rn" => {}
+            "-e" => {
+                has_a_script = words.next().is_some_and(only_shows);
+                has_a_script.then_some(())?;
+            }
+            _ if word.starts_with('-') => return None,
+            _ if !has_a_script => {
+                has_a_script = only_shows(word);
+                has_a_script.then_some(())?;
+            }
+            file => files.push(file),
+        }
+    }
+    has_a_script.then_some(files)
+}
+
 /// Whether a script of `sed` hands lines on, or leaves some out, or changes words in them, and
 /// does nothing else: others write files, and one runs commands.
-fn only_shows(options: &[&str], script: &str) -> bool {
-    let known = |word: &&str| {
-        matches!(
-            *word,
-            "-n" | "-E" | "-r" | "-u" | "-nE" | "-En" | "-nr" | "-rn"
-        )
-    };
-    if !options.iter().all(known) {
-        return false;
-    }
+fn only_shows(script: &str) -> bool {
     let script = script.trim_matches(['\'', '"']);
     let mut chars = script.chars().peekable();
     // To the next `end` that no backslash stands before.
@@ -441,7 +700,7 @@ fn only_shows(options: &[&str], script: &str) -> bool {
     };
     while let Some(c) = chars.next() {
         let goes_on = match c {
-            '0'..='9' | ',' | '$' | ';' | ' ' | '!' | 'p' | 'd' => true,
+            '0'..='9' | ',' | '$' | ';' | ' ' | '!' | '+' | '~' | 'p' | 'd' => true,
             // It ends with the number behind it.
             'q' => !chars.peek().is_some_and(char::is_ascii_digit),
             '/' => skip(&mut chars, '/'),
@@ -475,21 +734,36 @@ mod tests {
     use super::*;
 
     fn effect(command: &str, folder: &Path) -> Effect {
-        let read = Reader::read(command).unwrap();
+        let read = Reader::read(command).unwrap_or_else(|| panic!("{command}"));
         assert_eq!(read.pipelines.len(), 1, "{command}");
         read.pipelines[0].commands[0].effect(command, Some(folder))
     }
 
+    /// A repository with a commit, a folder and a file.
+    fn checkout() -> tempfile::TempDir {
+        let place = tempfile::tempdir().unwrap();
+        let top = place.path();
+        std::fs::create_dir(top.join("web")).unwrap();
+        std::fs::write(top.join("a.txt"), "a\n").unwrap();
+        std::fs::create_dir_all(top.join(".git/logs")).unwrap();
+        std::fs::write(top.join(".git/logs/HEAD"), "0 1 start\n").unwrap();
+        place
+    }
+
     #[test]
     fn a_command_is_known_to_pass_to_look_or_it_matters() {
-        let folder = tempfile::tempdir().unwrap();
-        let folder = folder.path();
-        std::fs::create_dir(folder.join("web")).unwrap();
-        std::fs::write(folder.join("a.txt"), "a\n").unwrap();
+        let place = checkout();
+        let folder = place.path();
         for command in [
             "echo $HOME ${X} $? 'cost: $5'",
+            "echo \"exit: ${PIPESTATUS[0]} ${?} ${X:-none}\"",
+            "echo '=== tests? [all] ==='",
+            "echo \"done? *\" a=b",
             "ls -la web a.txt",
+            "ls",
             "cat a.txt",
+            "cat -n a.txt",
+            "wc -l < a.txt",
             "head -n 20 a.txt",
             "head -20 a.txt",
             "tail -5 a.txt",
@@ -497,32 +771,41 @@ mod tests {
             "wc -l a.txt 2>/dev/null",
             "sort -u a.txt",
             "sort -k2,2n a.txt 2>&1",
+            "uniq -c a.txt",
             "sed -n '1,20p' a.txt",
+            "sed -n -e '1,5p' a.txt",
             "sed -n '/a/,/b/p;$p' a.txt",
+            "sed -n '/x/,+20p' a.txt",
             "sed 's/a\\/b/c/g; s|x|y|' a.txt",
             "sed -E 's/\\x1b\\[[0-9;]*m//g'",
             "git status --short",
             "git log --oneline -5",
-            "git diff HEAD~1 -- a.txt",
+            "git log --oneline -n 5",
+            "git --no-pager diff --stat",
+            "git diff HEAD --stat -- a.txt",
             "git rev-parse --abbrev-ref HEAD",
             "git branch --show-current",
+            "git branch --list 'x*'",
+            "git remote -v",
+            "git stash list",
             "find . -name '*.ts' -not -path './web/*'",
-            "find web a.txt",
-            "node --version",
-            "node -v",
-            "python3 -V",
-            "go version",
+            "find web a.txt -type f",
             "printf '%s 100%%\\n' done",
             "printf done",
             "date +%s",
+            "date '+%H:%M'",
             "date",
             "pwd",
+            "env",
             "set -euo pipefail",
             "set -x",
             "cd web",
             "cd ./web/..",
             "LC_ALL=C sort a.txt",
-            "sleep 0.5",
+            "[ -f a.txt ]",
+            "test -d web",
+            "[ ! -d dist ]",
+            "[[ -s a.txt ]]",
         ] {
             assert_eq!(
                 effect(command, folder),
@@ -534,29 +817,53 @@ mod tests {
             "ls nothing",
             "ls *.ts",
             "cat nothing",
+            "cat web",
             "cat ~/a.txt",
+            "cat -Z a.txt",
+            "cat --bad a.txt",
+            "wc -l < nothing",
             "head -n 20 nothing",
-            "sort nothing",
             "sed -n 1p nothing",
+            "sed -n 1p web",
             "sed -n '1p' $FILE",
             "which node",
             "type node",
             "command -v node",
-            "test -f a.txt",
-            "[ -d web ]",
+            "node --version",
+            "node -v",
+            "python3 -V",
+            "go version",
+            "no-such-tool --version",
+            "nproc",
+            "test -f nothing",
+            "[ -f web ]",
+            "[ ! -f a.txt ]",
+            "[ \"$X\" = \"\" ]",
             "[[ -n $X ]]",
+            "[[ $X == y* ]]",
             "grep -q a a.txt",
+            "grep a *.txt",
             "rg a",
             "diff a.txt a.txt",
             "git diff --quiet",
             "git diff --exit-code",
             "git diff main",
+            "git diff HEAD~1 --stat",
+            "git log --bad-option",
             "git rev-parse --verify HEAD",
             "git describe",
+            "git grep x",
+            "git config --get user.name",
             "find nothing -name x",
+            "find . -name *.ts",
+            "find . -newer none",
             "printf '%d\\n' $X",
+            "printf '--- tests ---\\n'",
             "awk '{ print $1 }' a.txt",
             "awk -F: '{ print $1 }' a.txt",
+            "awk 'NR>=10 && NR<=40 || NR==1' a.txt",
+            "cut -c1-20 a.txt",
+            "tree -L 2",
             "jq .name a.txt",
             "false",
         ] {
@@ -566,28 +873,44 @@ mod tests {
             "cat a.txt > b.txt",
             "ls web 2> b.txt",
             "ls web &> b.txt",
-            "cat < a.txt",
             "cat <(touch b.txt)",
             "echo $(touch b.txt)",
             "echo `touch b.txt`",
             "echo ${X:=1}",
             "echo ${X:?}",
+            "echo ${X:-$(touch b.txt)}",
             "echo $((X=1))",
+            // In a zsh these end the line.
+            "echo ===",
+            "echo did it work?",
+            "echo [done]",
+            "[ \"$X\" == \"\" ]",
             "sort -o a.txt a.txt",
             "sort -uo a.txt a.txt",
             "sort --output=a.txt a.txt",
+            "sort --out=a.txt a.txt",
+            "sort -c a.txt",
             "uniq a.txt b.txt",
+            "uniq - b.txt",
             "tail -f a.txt",
             "tail --follow a.txt",
+            "tree -o b.txt",
+            "sleep 4",
             "sed -i s/a/b/ a.txt",
             "sed -ni p a.txt",
+            "sed 's/a/b/' -i a.txt",
+            "sed 's/a/b/' a.txt -i",
+            "sed 's/a/b/' a.txt -i.bak",
+            "sed 's/a/b/' --in-place a.txt",
             "sed 's/a/b/w b.txt' a.txt",
             "sed 's/a/touch b.txt/e' a.txt",
             "sed 'w b.txt' a.txt",
             "sed 'e touch b.txt' a.txt",
             "sed -f script a.txt",
+            "sed -n",
             "awk -i inplace '{ print }' a.txt",
             "awk '{ print > \"b.txt\" }' a.txt",
+            "awk '{ print | \"sh\" }' a.txt",
             "awk 'BEGIN { system(\"touch b.txt\") }'",
             "awk -f script a.txt",
             "find . -delete",
@@ -598,8 +921,12 @@ mod tests {
             "git diff --output=b.txt",
             "git checkout other",
             "git branch new",
-            "git -C web status",
+            "git tag v1",
+            "git remote add x y",
             "git stash",
+            "git config user.name x",
+            "git -C web status",
+            "env X=1 ./gen.sh",
             "./gen.sh --version",
             "./gen.sh -v",
             "pytest -v",
@@ -627,5 +954,38 @@ mod tests {
         }
         let set = Effect::Passes(vec![("CI".to_string(), "true".to_string())]);
         assert_eq!(effect("export CI=true", folder), set);
+        // Without a commit there is no log to show.
+        std::fs::write(folder.join(".git/logs/HEAD"), "").unwrap();
+        assert_eq!(effect("git log", folder), Effect::MayFail);
+        assert_eq!(effect("git status", folder), Effect::Passes(Vec::new()));
+    }
+
+    /// Where the shell cannot open the file for its output, a command does not run.
+    #[test]
+    fn a_check_writes_only_where_the_shell_can() {
+        let place = checkout();
+        let can_write = |command: &str| {
+            let read = Reader::read(command).unwrap();
+            read.pipelines[0].commands[0].can_write(command, Some(place.path()))
+        };
+        for command in [
+            "npm test",
+            "npm test > test.log 2>&1",
+            "npm test &> web/test.log",
+            "npm test > /tmp/test.log",
+            "npm test 2>/dev/null",
+        ] {
+            assert!(can_write(command), "{command}");
+        }
+        for command in [
+            "npm test > logs/test.log",
+            "npm test > ~/test.log",
+            "npm test > /var/log/test.log",
+            "npm test > web",
+            "npm test > $LOG",
+            "npm test 2> logs/errors.log",
+        ] {
+            assert!(!can_write(command), "{command}");
+        }
     }
 }

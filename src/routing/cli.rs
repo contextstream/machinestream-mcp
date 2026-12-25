@@ -497,7 +497,8 @@ impl Typing {
 
     /// Whether this client is on this machine.
     pub fn is_here(self) -> bool {
-        files_of(None).iter().any(|file| Self::of(file) == self)
+        let file = file_of(self);
+        file.is_some_and(|file| file.path.parent().is_some_and(Path::is_dir))
     }
 }
 
@@ -557,12 +558,17 @@ pub async fn routing(root: &Path, action: Action) -> i32 {
                     Ok(Some(lines)) => lines.iter().for_each(|line| println!("{line}")),
                     Ok(None) => println!("{}It was on already.", whose(file)),
                     Err(reason) => {
-                        eprintln!("{reason}");
+                        let reason = reason.trim_end_matches('.');
+                        eprintln!("{}: {reason}.", file.entries.client);
                         code = 1;
                     }
                 }
             }
-            if code == 0 {
+            // Also when only one of them took it.
+            if files
+                .iter()
+                .any(|file| matches!(file.state(), State::On(_)))
+            {
                 refresh_hints().await;
             }
         }
@@ -677,11 +683,11 @@ pub fn turn_on(file: &SettingsFile) -> Result<Option<Vec<String>>, String> {
     let program = possible()?;
     let client = Typing::of(file);
     if let Some(version) = (client == Typing::Codex).then(codex::too_old).flatten() {
-        return Err(format!("Codex {version} cannot do this yet: it lets no hook change a command. Update it to 0.131 or newer first."));
+        return Err(format!("version {version} cannot do this yet, since it lets no hook change a command. Update it to 0.131 or newer first"));
     }
     let done = file
         .turn_on(&program)
-        .map_err(|reason| format!("{} was left as it is: {reason}.", file.path.display()))?;
+        .map_err(|reason| format!("{} was left as it is: {reason}", file.path.display()))?;
     Memory::change(|memory| memory.go_on(None));
     if done == Done::Already {
         return Ok(None);
@@ -887,6 +893,10 @@ fn explained(root: &Path, line: &str) -> Vec<String> {
     }
     let is_off = |file: &SettingsFile| file.state() == State::Off && !file.contextstream_does_it();
     for (file, (goes, _)) in files.iter().zip(&all) {
+        let is_codex = Typing::of(file) == Typing::Codex;
+        if *goes && is_codex && !is_off(file) && codex::waits_for_approval() {
+            lines.push(format!("But not yet: {}", codex::NOT_TRUSTED));
+        }
         if *goes && is_off(file) {
             lines.push(format!(
                 "But it is off in {}. Turn it on with: {PROGRAM} {}",
@@ -961,7 +971,6 @@ fn because(stays: Stays, client: Typing) -> String {
         Stays::AnotherHook(hook) if client == Typing::Codex => codex::another_hook(&hook),
         Stays::AnotherHook(hook) => format!("another hook of yours changes commands too ({hook}), and Claude Code takes the change of only one of them. There is more than checks on this line."),
         Stays::Sandboxed => sandbox_advice(),
-        Stays::InFront => format!("{}.", super::Route::here(super::Why::NotAhead).because()),
         Stays::GitSettings => codex::GIT_SETTINGS.into(),
         Stays::Paused(why) => sentence(&why),
         Stays::BetterHere(_) => String::new(),

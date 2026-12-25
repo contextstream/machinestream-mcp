@@ -740,7 +740,7 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         (None, None) => {}
     }
     match routing::codex::sends_checks() {
-        Some(true) if routing::codex::waits_for_approval() => println!(
+        Some(true) if routing::cli::in_the_way(root).is_none() && routing::codex::waits_for_approval() => println!(
             "       Codex: sends the checks it types by itself once you trust the hook (type /hooks in it)"
         ),
         Some(true) => match routing::cli::in_the_way(root).or_else(|| routing::codex::in_its_way(root)) {

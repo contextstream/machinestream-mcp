@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use super::ahead::{self, Ran, Shell, Step, Variables};
 use super::line;
 use super::settings::{Entries, Entry, SettingsFile, State};
-use super::{rules, Machine, Memory, Stays, Switch};
+use super::{rules, Machine, Memory, Route, Stays, Switch, Why};
 use crate::config::Settings;
 use crate::own_programs::{self, checkout_of};
 use crate::{ready, routing::purpose};
@@ -103,7 +103,9 @@ pub fn answer(call: &str) -> Option<String> {
         return None;
     }
     let line = call["tool_input"]["command"].as_str()?;
+    // The shell starts in the folder itself, by whatever link it was named, and goes on by names.
     let cwd = PathBuf::from(call["cwd"].as_str()?);
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
     if Switch::in_env() == Some(Switch::Off) {
         return None;
     }
@@ -154,6 +156,16 @@ pub fn steps(
     session: &Path,
 ) -> Result<Vec<Step>, Stays> {
     let mut steps = machine.ahead(line, cwd)?;
+    let named = |steps: &[Step], stays: Why| -> Vec<(String, Route)> {
+        let route = |step: &Step| match step.route.goes() {
+            true => Route::here(stays),
+            false => step.route,
+        };
+        let each = steps
+            .iter()
+            .map(|step| (step.check.command.clone(), route(step)));
+        each.collect()
+    };
     if a_rule_means(line, session) {
         return Err(Stays::Rule);
     }
@@ -163,14 +175,20 @@ pub fn steps(
     if !git_starts_nothing(session) {
         return Err(Stays::GitSettings);
     }
+    let is_near = |step: &Step| is_in_the_same_checkout(&step.folder, session);
     let last = steps
         .iter()
-        .position(|step| !is_in_the_same_checkout(&step.folder, session) || loads_a_file(step));
-    steps.truncate(last.unwrap_or(steps.len()));
-    match steps.iter().any(|step| step.route.goes()) {
-        true => Ok(steps),
-        false => Err(Stays::InFront),
+        .position(|step| !is_near(step) || loads_a_file(step));
+    let Some(last) = last else { return Ok(steps) };
+    if !steps[..last].iter().any(|step| step.route.goes()) {
+        let why = match is_near(&steps[last]) {
+            true => Why::NotAhead,
+            false => Why::AnotherRepository,
+        };
+        return Err(Stays::BetterHere(named(&steps[last..], why)));
     }
+    steps.truncate(last);
+    Ok(steps)
 }
 
 /// Another hook that changes commands, of the person or of the project that `session` is in, as
@@ -192,43 +210,57 @@ pub fn another_changes(session: &Path) -> Option<String> {
     })
 }
 
-/// The hooks before a command that a `config.toml` holds, in the form of a `hooks.json`.
+/// The hooks that a `config.toml` holds, in the form of a `hooks.json`.
 fn hooks_of_toml(text: &str) -> Option<Value> {
     let settings: toml_edit::DocumentMut = text.parse().ok()?;
-    let groups = settings.get("hooks")?.get("PreToolUse")?;
-    let tables = |item: &toml_edit::Item| -> Vec<toml_edit::Table> {
-        match item {
-            toml_edit::Item::ArrayOfTables(all) => all.iter().cloned().collect(),
-            _ => Vec::new(),
+    Some(json!({"hooks": as_json(settings.get("hooks")?)}))
+}
+
+/// Settings written as TOML, in whichever of its ways.
+fn as_json(item: &toml_edit::Item) -> Value {
+    fn value(one: &toml_edit::Value) -> Value {
+        match one {
+            toml_edit::Value::String(text) => json!(text.value()),
+            toml_edit::Value::Integer(number) => json!(number.value()),
+            toml_edit::Value::Boolean(yes) => json!(yes.value()),
+            toml_edit::Value::Array(all) => all.iter().map(value).collect(),
+            toml_edit::Value::InlineTable(table) => {
+                let entries = table
+                    .iter()
+                    .map(|(name, one)| (name.to_string(), value(one)));
+                Value::Object(entries.collect())
+            }
+            _ => Value::Null,
         }
+    }
+    let table = |table: &toml_edit::Table| -> Value {
+        let entries = table
+            .iter()
+            .map(|(name, one)| (name.to_string(), as_json(one)));
+        Value::Object(entries.collect())
     };
-    let text = |table: &toml_edit::Table, name: &str| -> Value {
-        json!(table.get(name).and_then(toml_edit::Item::as_str))
-    };
-    let groups: Vec<Value> = tables(groups)
-        .iter()
-        .map(|group| {
-            let hooks = group.get("hooks").map(tables).unwrap_or_default();
-            let hooks = hooks
-                .iter()
-                .map(|hook| json!({"command": text(hook, "command")}));
-            json!({"matcher": text(group, "matcher"), "hooks": hooks.collect::<Vec<_>>()})
-        })
-        .collect();
-    Some(json!({"hooks": {"PreToolUse": groups}}))
+    match item {
+        toml_edit::Item::None => Value::Null,
+        toml_edit::Item::Value(one) => value(one),
+        toml_edit::Item::Table(one) => table(one),
+        toml_edit::Item::ArrayOfTables(all) => all.iter().map(table).collect(),
+    }
 }
 
 /// Why no check of Codex goes from `root` now, though it is on: by its own settings, and by
 /// those of the repository.
 pub fn in_its_way(root: &Path) -> Option<String> {
     if waits_for_approval() {
-        return Some("Codex has not been told to trust the hook yet. Start it and choose to trust this one, or type /hooks in it.".into());
+        return Some(NOT_TRUSTED.into());
     }
     if let Some(hook) = another_changes(root) {
         return Some(another_hook(&hook));
     }
     (checkout_of(root).is_some() && !git_starts_nothing(root)).then(|| GIT_SETTINGS.to_string())
 }
+
+/// Said before the person has approved the hook.
+pub const NOT_TRUSTED: &str = "Codex has not been told to trust the hook yet. Start it and choose to trust this one, or type /hooks in it.";
 
 /// Said where another hook changes commands.
 pub fn another_hook(hook: &str) -> String {
@@ -312,7 +344,7 @@ fn said(ran: &Ran) -> Option<String> {
     }
     if let Some((command, why)) = &ran.sent_back {
         answer["systemMessage"] = json!(format!(
-            "MachineStream did not run `{}`: {}. It runs here.",
+            "No result from MachineStream for `{}`: {}. It runs here.",
             crate::status::one_line(command, 80),
             why.trim_end_matches('.')
         ));

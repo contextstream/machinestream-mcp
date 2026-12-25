@@ -163,11 +163,11 @@ Codex runs commands in a sandbox without a network, so a check cannot go from th
 
 - **You approve it once.** Codex asks about every new hook when it starts next. Until you trust this one, Codex runs its checks as typed. It takes Codex 0.131 or newer.
 - **What MachineStream does not run stays as typed.** It runs in the sandbox, as it would without this program.
-- **Only what comes out the same goes.** A check runs before its line only when what stands in front of it is known to change no file and to pass. `cd web && npm test` goes. `npm install zod && npm test`, `test -f .env && npm test` and `eslint --fix . ; npm test` stay as typed.
+- **Only what comes out the same goes.** A check runs before its line only when what stands in front of it is known to change no file, and the line is sure to come to it. `cd web && npm test` goes. `npm install zod && npm test`, `grep -q x a.ts && npm test` and `eslint --fix . ; npm test` stay as typed.
 - **Codex's approvals and your rules hold.** The changed line is judged by Codex as any other. A command that one of your `prefix_rule`s forbids, or asks about, is left to Codex.
 - **It costs what any check costs, once it has run.** That is before Codex asks you about the line, should it ask, and also when you say no then.
 - **If you interrupt Codex, the run on MachineStream stops too.**
-- **One hook changes a command, not two.** When another hook of yours changes commands as well, every check stays as typed.
+- **One hook changes a command, not two.** When another hook of yours changes commands as well, as far as this program can tell, every check stays as typed.
 
 `machinestream-mcp routing` shows both clients, and `routing on codex` or `routing off codex` is about this one alone. It adds one hook to `~/.codex/hooks.json`. What that hook may do outside the sandbox is in [SECURITY.md](SECURITY.md).
 

@@ -278,7 +278,7 @@ async fn what_the_service_does_not_run_stays_on_the_line_as_typed() {
     assert!(refused.out.ends_with("it ran here\n"), "{}", refused.out);
     assert_eq!(
         refused.told,
-        "MachineStream did not run `fixture refuse this`: the fixture service declines this command. It runs here."
+        "No result from MachineStream for `fixture refuse this`: the fixture service declines this command. It runs here."
     );
     // It is not tried again, and the person is not told again.
     assert_eq!(desk.types(line).await.told, "");
@@ -331,6 +331,27 @@ async fn a_result_is_shown_whole_and_once() {
         "{}",
         lost.told
     );
+}
+
+/// A client may name a folder by a link. The shell starts in the folder itself.
+#[tokio::test]
+async fn a_folder_that_is_named_by_a_link_is_the_folder_itself() {
+    let desk = Desk::new().await;
+    let project = &desk.sandbox.project;
+    std::fs::create_dir_all(project.join("packages/v2")).unwrap();
+    std::os::unix::fs::symlink("packages/v2", project.join("latest")).unwrap();
+    let link = project.join("latest");
+    let typed = desk.types_in("cd .. && fixture echo x", &link).await;
+    assert_eq!(typed.marked(), "cd .. && ['fixture echo x']");
+    assert_eq!(desk.fake.hellos().pop().unwrap()["cwd"], "packages");
+    // There is no such folder beside that one.
+    std::fs::create_dir(project.join("web")).unwrap();
+    let typed = desk.types_in("cd ../web && fixture echo x", &link).await;
+    assert_eq!(typed.line, "cd ../web && fixture echo x");
+    // The shell cannot open a file in a folder that is not there, and then runs nothing.
+    let typed = desk.types("fixture echo x > logs/x.log 2>&1").await;
+    assert_eq!(typed.line, "fixture echo x > logs/x.log 2>&1");
+    assert_eq!(desk.there(), 1);
 }
 
 /// Another process ends the one that runs the check. Nobody can say then how it went.
@@ -475,7 +496,10 @@ async fn it_is_turned_on_and_off_for_each_client_that_is_there() {
     // One that is too old for it would run every check twice.
     desk.has_codex("0.125.0");
     let old = desk.cli(&["routing", "on", "codex"]).await;
-    assert!(old.starts_with("Codex 0.125.0 cannot do this yet"), "{old}");
+    assert!(
+        old.starts_with("Codex: version 0.125.0 cannot do this yet"),
+        "{old}"
+    );
     desk.has_codex("0.179.0");
     // Once it is trusted, that is not said any more.
     let real = codex.canonicalize().unwrap();
@@ -517,9 +541,32 @@ async fn it_is_said_why_a_check_stays() {
         said.starts_with("fixture gate\n  goes to MachineStream: "),
         "{said}"
     );
+    // Until the person has approved the hook, that is only a promise.
+    assert!(
+        said.ends_with("\nBut not yet: Codex has not been told to trust the hook yet. Start it and choose to trust this one, or type /hooks in it.\n"),
+        "{said}"
+    );
     let said = why("test -f x && fixture gate").await;
     assert!(
-        said.starts_with("It stays here: in Codex a check runs before its line does"),
+        said.starts_with("fixture gate\n  stays here: in Codex a check runs before its line does"),
+        "{said}"
+    );
+    // Each for its own reason.
+    let said = why("npx tsc --watch; fixture gate").await;
+    assert!(
+        said.contains("npx tsc --watch\n  stays here: it runs until somebody here stops it."),
+        "{said}"
+    );
+    assert!(
+        said.contains("fixture gate\n  stays here: in Codex"),
+        "{said}"
+    );
+    let made = desk.sandbox.project.join("made");
+    std::fs::create_dir(&made).unwrap();
+    git(&made, &["init", "-q", "-b", "main"]);
+    let said = why("cd made && fixture gate").await;
+    assert!(
+        said.contains("stays here: it is in another repository than Codex"),
         "{said}"
     );
     let said = why("fixture echo a | tail -1; rm x; fixture gate").await;
@@ -535,15 +582,33 @@ async fn it_is_said_why_a_check_stays() {
     // Another hook that changes commands: one of the two changes would be lost.
     let folder = desk.sandbox.project.join(".codex");
     std::fs::create_dir_all(&folder).unwrap();
-    let other = "[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"echo updatedInput\"\n";
-    std::fs::write(folder.join("config.toml"), other).unwrap();
-    assert_eq!(desk.types("fixture gate").await.line, "fixture gate");
-    assert_eq!(desk.there(), 0);
-    let said = why("fixture gate").await;
-    assert!(
-        said.contains("another hook of Codex changes commands"),
-        "{said}"
-    );
+    let bin = desk.sandbox.home.join("bin");
+    let script = "#!/bin/sh\necho '{\"hookSpecificOutput\": {\"updatedInput\": {}}}'\n";
+    std::fs::write(bin.join("changer"), script).unwrap();
+    for other in [
+        "[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"echo updatedInput\"\n",
+        "[hooks]\nPreToolUse = [{ matcher = \"Bash\", hooks = [{ type = \"command\", command = \"echo updatedInput\" }] }]\n",
+        // Called by its name alone.
+        "[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"changer --quick\"\n",
+    ] {
+        std::fs::write(folder.join("config.toml"), other).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let mut typing = desk.hook();
+        typing.env("PATH", format!("{}:{path}", bin.display()));
+        let mut child = typing.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let call = desk.call("fixture gate", &desk.sandbox.project);
+        input.write_all(call.as_bytes()).await.unwrap();
+        drop(input);
+        let answer = child.wait_with_output().await.unwrap().stdout;
+        assert_eq!(String::from_utf8_lossy(&answer), "", "{other}");
+        assert_eq!(desk.there(), 0);
+        let said = why("fixture gate").await;
+        assert!(
+            said.contains("another hook of Codex changes commands"),
+            "{said}"
+        );
+    }
     std::fs::write(folder.join("config.toml"), "").unwrap();
 
     // The settings of the repository, once the hook is trusted.

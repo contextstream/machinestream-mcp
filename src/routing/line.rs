@@ -871,7 +871,7 @@ enum Redirect {
     /// `n>&m`.
     Copy { fd: u8, from: u8 },
     /// `<file`; whether that file is `/dev/null`.
-    In { nothing: bool },
+    In { nothing: bool, target: Range<usize> },
     /// Anything else (`<<`, `<<<`, `<>`, a closed descriptor).
     Other,
 }
@@ -1004,7 +1004,7 @@ impl Command {
                 Redirect::Copy { fd: 2, from: 1 } => err = out.clone(),
                 // Behind a `2>&1` it would mean something else without that.
                 Redirect::Copy { fd: 1, from: 2 } if err == Goes::Err => out = Goes::Err,
-                Redirect::In { nothing: true } => {}
+                Redirect::In { nothing: true, .. } => {}
                 _ => return None,
             }
         }
@@ -1338,10 +1338,30 @@ enum Token {
     Close,
 }
 
+/// Whether nothing stands behind a sign that wants a command there: `a &&`, `(a |)`. Then it is
+/// not a line of the shell.
+fn leads_nowhere(tokens: &[Token]) -> bool {
+    let mut waits = false;
+    for token in tokens {
+        match token {
+            // A new line may follow such a sign.
+            Token::Then(Then::Next) => {}
+            Token::Then(_) | Token::Pipe { .. } | Token::Close if waits => return true,
+            Token::Then(_) | Token::Pipe { .. } => waits = true,
+            _ => waits = false,
+        }
+    }
+    waits
+}
+
 impl Reader {
     fn read(line: &str) -> Option<Self> {
         let mut reading = Reading::default();
-        for token in Scanner::new(line).tokens()? {
+        let tokens = Scanner::new(line).tokens()?;
+        if leads_nowhere(&tokens) {
+            return None;
+        }
+        for token in tokens {
             reading.take(token, line)?;
         }
         let only_filters = |pipeline: &Pipeline| {
@@ -1616,7 +1636,13 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 b';' => {
-                    if self.peek(1) == Some(b';') {
+                    // With nothing in front of it, it is not a line of the shell.
+                    let behind = self.tokens.last();
+                    let ends_nothing = matches!(
+                        behind,
+                        None | Some(Token::Then(_) | Token::Open | Token::Pipe { .. })
+                    );
+                    if ends_nothing || self.peek(1) == Some(b';') {
                         return None;
                     }
                     self.at += 1;
@@ -1746,7 +1772,8 @@ impl<'a> Scanner<'a> {
             self.at += 1;
             let target = self.target()?;
             Redirect::In {
-                nothing: fd == 0 && &self.line[target] == "/dev/null",
+                nothing: fd == 0 && &self.line[target.clone()] == "/dev/null",
+                target,
             }
         } else if self.starts_with(">&") {
             self.at += 2;

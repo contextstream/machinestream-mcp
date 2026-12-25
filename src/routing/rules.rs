@@ -201,25 +201,37 @@ pub fn hooks_before_commands(settings: &Value) -> impl Iterator<Item = &str> {
 /// or from the script it runs: a change is answered as `updatedInput`.
 pub fn changes_commands(command: &str) -> bool {
     const SIGN: &str = "updatedInput";
-    const MOST_BYTES: u64 = 1024 * 1024;
+    // Also a program that is made of a script and all it needs.
+    const MOST_BYTES: u64 = 64 * 1024 * 1024;
     let home = dirs::home_dir().unwrap_or_default();
     let project = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_default();
-    let is_a_changer = |word: &str| {
+    // One that is called by its name alone is where the shell finds it.
+    let on_the_path = |name: &str| {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|folder| folder.join(name))
+            .find(|place| place.is_file())
+    };
+    let is_a_changer = |(at, word): (usize, &str)| {
         let word = word.replace(['"', '\''], "");
         let word = ["$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}"]
             .iter()
             .fold(word, |word, name| word.replace(name, &project));
         let path = match word.strip_prefix("~/").or(word.strip_prefix("$HOME/")) {
             Some(rest) => home.join(rest),
+            None if at == 0 && !word.contains('/') => on_the_path(&word).unwrap_or_default(),
             None => PathBuf::from(word),
         };
         let small =
             std::fs::metadata(&path).is_ok_and(|file| file.is_file() && file.len() <= MOST_BYTES);
-        small
-            && std::fs::read(&path)
-                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(SIGN))
+        let holds = |bytes: Vec<u8>| {
+            bytes
+                .windows(SIGN.len())
+                .any(|part| part == SIGN.as_bytes())
+        };
+        small && std::fs::read(&path).is_ok_and(holds)
     };
-    command.contains(SIGN) || command.split_whitespace().any(is_a_changer)
+    command.contains(SIGN) || command.split_whitespace().enumerate().any(is_a_changer)
 }
 
 /// The text of a file without the mark some editors put at its start.
