@@ -2,7 +2,7 @@
 
 Nothing here runs by itself.
 
-1. Set the same version in `Cargo.toml`, `package.json`, `server.json` (twice) and `mcpb/manifest.json`. Add the version to `CHANGELOG.md`.
+1. Set the version with `node scripts/release/version.mjs X.Y.Z`, which writes it wherever it belongs, and add it to `CHANGELOG.md`. `npm test` checks that all of them agree.
 2. Run the checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `npm test`, and the live test (see the README).
 3. Build the five binaries and their checksums, on Linux x86_64, from a clean checkout of the commit to release:
 
@@ -18,7 +18,20 @@ Nothing here runs by itself.
    ```
 
    The install scripts download from `releases/latest/download/`, so a published release is what `curl -fsSL https://machinestream.io/install.sh | sh` installs from then on. Install it that way once and run `machinestream-mcp --version`. The site serves copies of `install.sh` and `install.ps1` from this repository: update them there when they change here.
-5. Optional: pack the Claude Desktop bundle with `scripts/release/bundle.sh` and add it to the release (`gh release upload vX.Y.Z dist/machinestream-mcp.mcpb`). Its launcher downloads the binary from the release, so do this after step 4.
-6. Optional, when the npm package is wanted: publish it (`npm publish`), then the registry entry (`mcp-publisher publish`, which reads `server.json`), and check `npx -y @contextstream/machinestream-mcp@X.Y.Z --version`. The launcher downloads from `releases/download/vX.Y.Z/`, so the release must be public first.
+5. Pack the Claude Desktop bundle with `scripts/release/bundle.sh` and add it to the release (`gh release upload vX.Y.Z dist/machinestream-mcp.mcpb`). Its launcher downloads the binary from the release, so do this after step 4. The script writes the bundle's checksum into `server.json`: commit that.
+6. Publish the entry in the MCP registry, which names the bundle of step 5. Its name belongs to this GitHub organization, so it takes the token of one of the organization's owners, with `read:org` and nothing more:
+
+   ```sh
+   mcp-publisher login github --token <the token>
+   mcp-publisher publish
+   ```
+
+7. When the npm package is wanted: `npm pack`, add the file to the release as well, and publish exactly that file. It takes a sign-in to npm that may publish for `@contextstream`, and no checkout:
+
+   ```sh
+   npm publish https://github.com/contextstream/machinestream-mcp/releases/download/vX.Y.Z/contextstream-machinestream-mcp-X.Y.Z.tgz
+   ```
+
+   Check it with `npx -y @contextstream/machinestream-mcp@X.Y.Z --version`. The launcher downloads from `releases/download/vX.Y.Z/`, so the release must be public first. Then the registry entry can name the package beside the bundle.
 
 To move to a newer engine, change the tag of the four `mcp-*` git dependencies in `Cargo.toml`, run `cargo update -p mcp-client -p mcp-tools -p mcp-session -p mcp-types`, and repeat step 2.

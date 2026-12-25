@@ -8,7 +8,7 @@ This page is for people who list or host `machinestream-mcp` for others: MCP mar
 
 Each user has their own ContextStream account. They give the server their API key (`MACHINESTREAM_API_KEY`, or the `Authorization: Bearer` header over HTTP), or sign in through the `setup` tool. Their checks run in their own account's environment and are paid with their own Context Credits. The marketplace bills nothing; it only distributes the server.
 
-This is how the install scripts, the Claude Desktop bundle and the stdio Docker image work. The npm launcher and the MCP registry entry (`server.json`) in this repository work the same way; they are not published yet.
+This is how the install scripts, the Claude Desktop bundle and the stdio Docker image work. The npm launcher and the MCP registry entry (`server.json`, which names that bundle) work the same way; they are not published yet.
 
 ### (b) Marketplace-paid, billed per credit. Works today with one account.
 
@@ -73,7 +73,7 @@ The image holds git (a snapshot needs it) and no language toolchains. MachineStr
 
 | File | For |
 | --- | --- |
-| `server.json` | The official MCP registry (`io.github.contextstream/machinestream-mcp`, an npm package over stdio), not published yet |
+| `server.json` | The official MCP registry (`io.github.contextstream/machinestream-mcp`), with the Claude Desktop bundle of the release; not published yet |
 | `package.json`, `npm/` | The npm launcher (`npx -y @contextstream/machinestream-mcp`), not published yet |
 | `mcpb/manifest.json` | The Claude Desktop bundle, with the project folder and an optional API key as user settings |
 | `Dockerfile` | Container platforms |

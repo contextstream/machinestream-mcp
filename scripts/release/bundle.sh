@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pack the Claude Desktop bundle, dist/machinestream-mcp.mcpb, from the manifest, the npm
-# launcher and the icon.
+# launcher and the icon, and write its checksum into the registry entry (server.json).
 #
 #   scripts/release/bundle.sh
 #
@@ -21,3 +21,4 @@ cp -r npm "$work/bundle/npm"
 rm -rf "$work/bundle/npm/test"
 npx --yes @anthropic-ai/mcpb validate "$work/bundle/manifest.json"
 npx --yes @anthropic-ai/mcpb pack "$work/bundle" dist/machinestream-mcp.mcpb
+node scripts/release/version.mjs --bundle dist/machinestream-mcp.mcpb
