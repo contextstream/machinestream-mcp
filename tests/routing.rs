@@ -99,8 +99,13 @@ impl Desk {
 
     /// Call the hook in the settings for an event, as Claude Code does.
     async fn hook(&self, event: &str, call: Value) -> Option<Value> {
+        self.hook_at(event, 0, call).await
+    }
+
+    /// The same for the one at this place.
+    async fn hook_at(&self, event: &str, place: usize, call: Value) -> Option<Value> {
         let settings = self.settings();
-        let hook = settings["hooks"][event][0]["hooks"][0]["command"].as_str()?;
+        let hook = settings["hooks"][event][place]["hooks"][0]["command"].as_str()?;
         let mut call = call;
         call["hook_event_name"] = json!(event);
         call["tool_name"] = json!("Bash");
@@ -234,7 +239,7 @@ async fn a_typed_check_runs_there_and_the_rest_of_the_line_here() {
         "{}",
         mixed.line
     );
-    assert!(mixed.line.ends_with(" 2>&1 | tail -1; echo \"exit: $?\""));
+    assert!(mixed.line.ends_with(" | tail -1; echo \"exit: $?\""));
     assert!(mixed.out.contains("Passed (exit 0)"), "{}", mixed.out);
     assert!(mixed.out.ends_with("\na b\nexit: 0\n"), "{}", mixed.out);
 
@@ -343,8 +348,17 @@ async fn where_nobody_is_asked_the_line_does_what_it_did_without_the_service_too
     let failed = desk.types("fixture fail; echo \"exit: $?\"").await;
     assert!(failed.out.ends_with("exit: 101\n"), "{}", failed.out);
     let counted = desk.types("fixture echo a 2>&1 | wc -l").await;
-    assert_eq!(counted.out.trim(), "1", "not a word more: {}", counted.line);
-    assert_eq!(desk.there(), 3);
+    assert!(counted.out.contains("Passed (exit 0)"), "{}", counted.out);
+    assert!(
+        counted.out.ends_with("\n1\n"),
+        "not a word more: {}",
+        counted.out
+    );
+    // The words of a whole group would be counted, so there are none.
+    let counted = desk.types("(ls; fixture echo b) 2>&1 | grep -c b").await;
+    assert!(counted.line.contains(" check --quiet "), "{}", counted.line);
+    assert_eq!(counted.out, "1\n");
+    assert_eq!(desk.there(), 4);
 
     // Turned away, it runs here at once, and nothing takes that for a failure.
     let wrong = desk.sandbox.project.join("wrong");
@@ -356,8 +370,12 @@ async fn where_nobody_is_asked_the_line_does_what_it_did_without_the_service_too
     assert_eq!(away.code, 0);
     assert!(!wrong.exists());
     let broke = desk.types("fixture credits 2>&1 | grep -c here").await;
-    assert!(broke.line.contains(" check --quiet "), "{}", broke.line);
-    assert_eq!(broke.out, "1\n");
+    assert!(
+        broke.out.starts_with("machinestream: running it here ("),
+        "{}",
+        broke.out
+    );
+    assert!(broke.out.ends_with(")\n1\n"), "{}", broke.out);
     assert_eq!(desk.types("fixture echo b").await.line, "fixture echo b");
     let kept = desk.sandbox.cache().join("taken");
     let left = std::fs::read_dir(kept).unwrap().count();
@@ -418,7 +436,29 @@ async fn a_file_gets_the_output_and_not_a_word_more() {
         assert!(ran.line.contains(" check "), "{}", ran.line);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a b\n", "{mode}");
         assert!(ran.out.trim_end().ends_with('1'), "{}", ran.out);
-        assert_eq!(ran.out.contains("Passed (exit 0)"), mode == "default");
+        assert!(ran.out.contains("Passed (exit 0)"), "{}", ran.out);
+
+        // Somebody may look into it while the check runs: nothing of an older run is there, and
+        // what is new comes as it is printed.
+        std::fs::write(&file, "an older run\n").unwrap();
+        let line = format!("fixture slow 1200 {mode} 2>&1 | tee out.txt | tail -1");
+        let run = async { (desk.types(&line).await, Instant::now()) };
+        let look = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let text = std::fs::read_to_string(&file).unwrap();
+                if text.contains(" tick ") {
+                    return (text, Instant::now());
+                }
+            }
+        };
+        let ((ran, ended), (seen, at)) = tokio::join!(run, look);
+        assert!(ran.out.contains("Passed (exit 0)"), "{}", ran.out);
+        assert!(!seen.contains("older"), "{seen}");
+        assert!(
+            at + Duration::from_millis(400) < ended,
+            "it comes at the end"
+        );
     }
     // One that did not run leaves nothing old there for the next command to read.
     desk.mode = "default";
@@ -432,14 +472,34 @@ async fn a_file_gets_the_output_and_not_a_word_more() {
         away.out
     );
     assert!(away.out.ends_with("\n0\n"), "{}", away.out);
-    let kept = std::fs::read_to_string(&file).unwrap();
-    assert!(kept.starts_with("machinestream: nothing ran: "), "{kept}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
     let status = desk
         .types("fixture refuse y > out.txt 2>&1 || exit 3")
         .await;
     assert_eq!(status.code, 3, "{}", status.out);
-    let left = std::fs::read_dir(desk.sandbox.cache().join("taken"));
-    assert_eq!(left.unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_build_says_where_its_files_are_also_in_front_of_a_filter() {
+    let mut desk = Desk::routed().await;
+    for mode in ["default", "bypassPermissions"] {
+        desk.mode = mode;
+        for line in [
+            "fixture build 2>&1 | tail -1; echo done",
+            "(cd src && fixture build) 2>&1 | tail -5",
+            "fixture build > /dev/null 2>&1 && echo done",
+        ] {
+            let built = desk.types(line).await;
+            assert!(built.line.contains(" check "), "{mode}: {}", built.line);
+            assert!(
+                built
+                    .out
+                    .contains("The files it built are there, not here."),
+                "{mode}: {line}: {}",
+                built.out
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -466,6 +526,16 @@ async fn another_hook_that_changes_commands_keeps_its_change() {
         "{}",
         why.out
     );
+    // The command itself never stands on the line then: it would run without that change.
+    let mut desk = desk;
+    desk.mode = "bypassPermissions";
+    let input = json!({"tool_input": {"command": "fixture gate"}});
+    let settings = desk.settings();
+    let ours = settings["hooks"]["PreToolUse"].as_array().unwrap().len() - 1;
+    let answer = desk.hook_at("PreToolUse", ours, input).await.unwrap();
+    let line = answer["hookSpecificOutput"]["updatedInput"]["command"].to_string();
+    assert!(line.contains(" check 'fixture gate'"), "{line}");
+    assert!(!line.contains("else"), "{line}");
     // With nothing else on the line there is nothing to lose.
     let why = desk
         .cli(&["routing", "why", "cd src && fixture gate"])
@@ -486,7 +556,7 @@ async fn a_check_whose_absence_nobody_would_notice_stays_as_typed() {
     );
     for line in [
         "fixture refuse a || touch wrong",
-        "time fixture echo a 2>&1 | grep -c here",
+        "fixture echo a 2>&1 | grep there || echo 'nothing found'",
         "if fixture refuse b; then echo yes; else touch wrong; fi",
     ] {
         assert_eq!(desk.types(line).await.line, line);
@@ -494,7 +564,7 @@ async fn a_check_whose_absence_nobody_would_notice_stays_as_typed() {
     assert_eq!(desk.there(), 0);
     assert!(!desk.sandbox.project.join("wrong").exists());
 
-    // With its errors thrown away it says so where its output goes.
+    // Also with its errors thrown away.
     let dropped = desk.types("fixture refuse c 2>/dev/null").await;
     assert_eq!(dropped.code, 75);
     assert!(

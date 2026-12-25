@@ -209,6 +209,14 @@ fn a_secret_is_told_from_a_word_that_stands_for_one() {
             "SENTRY_DSN=https://4242abcd4242@s.example.com/1 npm test",
             "SENTRY_DSN",
         ),
+        (
+            "AUTH_URL=https://me:Abc123@s.example.com npm test",
+            "AUTH_URL",
+        ),
+        (
+            "NEXT_PUBLIC_KEY=sk_live_4242Abcd4242 npm test",
+            "NEXT_PUBLIC_KEY",
+        ),
         ("MY_PAT=4242-abcd-4242 npm test", "MY_PAT"),
     ] {
         let what = format!("the value of {name}");
@@ -243,6 +251,11 @@ fn a_secret_is_told_from_a_word_that_stands_for_one() {
         "npx playwright test --grep 'session token 42'",
         "npm test -- --fix-dry-run src/A1.ts",
         "npx jest sk-button",
+        // For everybody to see.
+        "NEXT_PUBLIC_API_KEY=pk_test_4242Abcd npm run build",
+        "VITE_MAPS_KEY=Abcd12345678 npm run build",
+        "CACHE_KEY=node-modules-v3 npm test",
+        "KEYCLOAK_URL=https://auth.example.com/realms/a1 npm test",
     ] {
         assert_eq!(secret_in(command), None, "{command}");
         assert_eq!(masked(command), command);

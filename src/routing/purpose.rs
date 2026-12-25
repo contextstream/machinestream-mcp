@@ -388,6 +388,56 @@ fn makes_code(words: &[&str]) -> bool {
         || (!ONLY_CHECKS.contains(name) && first.is_some_and(|word| says_so(word)))
 }
 
+/// Whether a command only puts programs on the `PATH`, as people do in front of a check when
+/// their shell does not: `source ~/.nvm/nvm.sh`, `eval "$(fnm env)"`.
+pub fn finds_programs(words: &[&str]) -> bool {
+    const SCRIPTS: &[&str] = &[
+        "/.cargo/env",
+        "/nvm.sh",
+        "/asdf.sh",
+        "/bin/activate",
+        "/sdkman-init.sh",
+        "~/.bashrc",
+        "~/.bash_profile",
+        "~/.profile",
+        "~/.zprofile",
+        "~/.zshenv",
+        "~/.zshrc",
+    ];
+    // Each with the word that makes it print such a script.
+    const PRINTS_ONE: &[(&str, &str)] = &[
+        ("brew", "shellenv"),
+        ("fnm", "env"),
+        ("goenv", "init"),
+        ("jenv", "init"),
+        ("mise", "activate"),
+        ("nodenv", "init"),
+        ("opam", "env"),
+        ("phpenv", "init"),
+        ("pyenv", "init"),
+        ("rbenv", "init"),
+    ];
+    match words {
+        ["source" | ".", script] => {
+            let script = unquoted(script)
+                .replace("$HOME", "~")
+                .replace("${HOME}", "~");
+            SCRIPTS.iter().any(|known| script.ends_with(known))
+        }
+        ["eval", given] => {
+            let inside = unquoted(given)
+                .strip_prefix("$(")
+                .and_then(|rest| rest.strip_suffix(')'));
+            let words: Vec<&str> = inside.unwrap_or("").split_whitespace().collect();
+            let plain = |word: &&str| !word.contains([';', '&', '|', '$', '`', '(', '<', '>']);
+            words.iter().all(plain)
+                && matches!(words[..], [program, sub, ..]
+                    if PRINTS_ONE.contains(&(base(program), sub)))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a command puts a project's packages in place, which the service does by itself.
 pub fn installs(words: &[&str]) -> bool {
     match words {
@@ -405,22 +455,44 @@ pub fn installs(words: &[&str]) -> bool {
     }
 }
 
-/// Whether a command clears the way for a build's files (`rm -rf dist`), or puts files
-/// somewhere itself. One that only looks at things does not.
-pub fn prepares_files(words: &[&str]) -> bool {
+/// Whether a command looks at what is there and changes nothing.
+pub fn only_looks(words: &[&str]) -> bool {
     const LOOKS: &[&str] = &[
-        "basename", "clear", "command", "date", "df", "diff", "dirname", "du", "env", "file",
-        "find", "git", "hostname", "id", "jq", "ls", "nproc", "printenv", "ps", "readlink",
-        "realpath", "seq", "sleep", "stat", "tree", "type", "uname", "uptime", "which", "whoami",
+        "basename", "cat", "clear", "date", "df", "diff", "dirname", "du", "file", "hostname",
+        "id", "jq", "ls", "nproc", "printenv", "ps", "pwd", "readlink", "realpath", "seq", "sleep",
+        "stat", "tree", "type", "uname", "uptime", "which", "whoami",
     ];
-    let Some(name) = words.first() else {
-        return false;
-    };
-    let asks_version = words.len() == 2 && matches!(words[1], "--version" | "-v" | "-V");
-    let changes = words
-        .iter()
-        .any(|word| matches!(*word, "-delete" | "-exec" | "-execdir"));
-    changes || !(LOOKS.contains(&base(name)) || asks_version || installs(words))
+    const IN_GIT: &[&str] = &[
+        "blame",
+        "describe",
+        "diff",
+        "log",
+        "ls-files",
+        "rev-parse",
+        "show",
+        "shortlog",
+        "status",
+    ];
+    let changes = |word: &&str| word.starts_with("-exec") || matches!(*word, "-delete" | "-ok");
+    let to_a_file = |word: &&str| word.starts_with("-fprint") || word.starts_with("--output");
+    match words {
+        ["git", rest @ ..] => {
+            let sub = rest.iter().find(|word| !word.starts_with('-'));
+            sub.is_some_and(|sub| IN_GIT.contains(sub)) && !rest.iter().any(to_a_file)
+        }
+        ["find", rest @ ..] => !rest.iter().any(|word| changes(word) || to_a_file(word)),
+        [_, "--version" | "-v" | "-V"] => true,
+        [name, ..] => LOOKS.contains(&base(name)),
+        // It sets a variable.
+        [] => false,
+    }
+}
+
+/// Whether a command clears the way for a build's files (`rm -rf dist`), or puts files
+/// somewhere itself.
+pub fn prepares_files(words: &[&str]) -> bool {
+    let brings_sources = words.first() == Some(&"git");
+    !(only_looks(words) || brings_sources || installs(words))
 }
 
 /// Whether a folder is one that builds write to, by its name.
@@ -611,7 +683,7 @@ fn is_secret(name: &str, value: &str) -> bool {
     if logs_in {
         return true;
     }
-    if value.starts_with('$') || is_a_word(value) {
+    if value.starts_with('$') || is_a_word(value) || is_made_public(name, value) {
         return false;
     }
     let name = name
@@ -624,11 +696,25 @@ fn is_secret(name: &str, value: &str) -> bool {
         || name.contains("PASSWD")
         || has(&["PASS"])
         || (parts.len() > 1 && has(&["PWD"]));
-    // What is no name at all is not forwarded either, and says nothing.
+    // What is no name at all is not forwarded either, and says nothing. Neither does the name
+    // of a server (`KEYCLOAK_URL`).
     let is_a_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let telling = (is_a_name && !env_name_forwardable(&name))
+    let is_a_place = value.contains("://") && has(&["URL", "URI", "HOST", "ENDPOINT", "ORIGIN"]);
+    let telling = (is_a_name && !is_a_place && !env_name_forwardable(&name))
         || has(&["PAT", "DSN", "WEBHOOK", "CREDS", "BEARER", "JWT"]);
     password || (telling && value.len() >= 8)
+}
+
+/// Whether a value with a telling name is one that everybody may see: a key that a tool
+/// builds into a page, the name of a cache.
+fn is_made_public(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.contains("PUBLIC")
+        || name.contains("CACHE_KEY")
+        || ["VITE_", "REACT_APP_", "GATSBY_"]
+            .iter()
+            .any(|start| name.starts_with(start))
+        || value.starts_with("pk_")
 }
 
 /// The variables set in front of a command.

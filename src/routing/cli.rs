@@ -28,16 +28,14 @@ pub struct CheckArgs {
     pub taken: Option<String>,
     /// Keep the output there as well, instead of printing it.
     pub hold: bool,
-    /// End with 0 also when the service did not run it. [`status`] says so then.
-    pub either_way: bool,
 }
 
 /// How a command that was handed to `check` came out.
 enum Came {
     /// It ran, or it was stopped while it did: the status to end with.
     To(i32),
-    /// The service did not run it, and what there is to say about that.
-    NotRun(String),
+    /// The service did not run it.
+    NotRun,
 }
 
 /// `check <command>`: run it remotely, in the folder this process was started in, with its
@@ -66,16 +64,7 @@ pub async fn check(args: CheckArgs) -> i32 {
             Ok(()) => 0,
             Err(_) => EXIT_NOT_RUN,
         },
-        (Came::NotRun(said), Some(slip)) if args.either_way => {
-            let kept = std::fs::write(slip.output(), format!("machinestream: {said}\n"))
-                .and_then(|()| slip.write(EXIT_NOT_RUN));
-            if kept.is_ok() {
-                0
-            } else {
-                EXIT_NOT_RUN
-            }
-        }
-        (Came::NotRun(_), slip) => {
+        (Came::NotRun, slip) => {
             // Nobody asks for this one.
             if let Some(slip) = slip {
                 slip.forget();
@@ -169,24 +158,22 @@ impl Slip {
 async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
     let command = args.command.as_str();
     let started = Instant::now();
-    // Somebody who filters the output wants little to read: a line on how it went is enough.
-    let voice = if args.quiet || args.hold || error_stream() == ErrorStream::Read {
-        Voice::Pipe
-    } else {
-        Voice::Agent
-    };
+    // Somebody who filters the output, or puts it into a file, wants little to read: a line on
+    // how it went is enough.
+    let little = args.quiet || args.hold || error_stream() == ErrorStream::Read || goes_elsewhere();
+    let voice = if little { Voice::Pipe } else { Voice::Agent };
     let folder = match std::env::current_dir() {
         Ok(folder) => folder,
         Err(error) => {
             let why = format!("nothing ran: this folder could not be read ({error})");
-            return not_run(args, voice, &why, None);
+            return not_run(args, &why, None);
         }
     };
     let Some(engine) = Engine::connect(&Settings::resolve(), &folder).await else {
         let why = "this machine is not signed in to MachineStream";
         super::sent_back(&folder, command, Keep::All(memory::PAUSE), why);
         let next = "Sign in with: machinestream-mcp login";
-        return not_run(args, voice, &format!("nothing ran: {why}"), Some(next));
+        return not_run(args, &format!("nothing ran: {why}"), Some(next));
     };
     let spec = CheckSpec {
         command: command.to_string(),
@@ -219,7 +206,7 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
             Some("checks_off") => Some("Turn them on with: machinestream-mcp setup"),
             _ => result.next_step.as_deref(),
         };
-        return not_run(args, voice, &why, next);
+        return not_run(args, &why, next);
     }
     super::ran_there(
         &folder,
@@ -232,7 +219,8 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
     let lines = closing_lines(&result, command, build.as_deref());
     let most = match voice {
         _ if args.quiet => 0,
-        Voice::Pipe => 1,
+        // And where the files of a build are.
+        Voice::Pipe => 1 + usize::from(result.built && result.passed() == Some(true)),
         _ => lines.len(),
     };
     if let Some(report) = result
@@ -290,14 +278,13 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
 
 /// Say that a command has no result, why, and what to do: the same command typed again is run
 /// here, by the shell it is typed in. A line that holds the command itself runs it now.
-fn not_run(args: &CheckArgs, voice: Voice, why: &str, next: Option<&str>) -> Came {
+fn not_run(args: &CheckArgs, why: &str, next: Option<&str>) -> Came {
     if args.taken.is_some() && !args.hold {
         let why = why.strip_prefix("nothing ran: ").unwrap_or(why);
-        let said = format!("running it here ({})", why.trim_end_matches('.'));
-        if voice != Voice::Pipe {
-            say(&said);
+        if !args.quiet {
+            say(&format!("running it here ({})", why.trim_end_matches('.')));
         }
-        return Came::NotRun(said);
+        return Came::NotRun;
     }
     let next = next.map(|next| format!(" {}.", next.trim_end_matches('.')));
     let said = format!(
@@ -312,7 +299,7 @@ fn not_run(args: &CheckArgs, voice: Voice, why: &str, next: Option<&str>) -> Cam
     } else {
         say(&said);
     }
-    Came::NotRun(said)
+    Came::NotRun
 }
 
 /// How long a command that was not run there stays here, and what stays with it.
@@ -359,9 +346,29 @@ fn error_stream() -> ErrorStream {
     }
 }
 
+/// Whether the output goes somewhere else than what is said beside it: into a pipe or a file.
+#[cfg(unix)]
+fn goes_elsewhere() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let place = |stream: std::os::fd::BorrowedFd| {
+        let metadata = stream
+            .try_clone_to_owned()
+            .map(std::fs::File::from)
+            .and_then(|file| file.metadata());
+        metadata.ok().map(|file| (file.dev(), file.ino()))
+    };
+    place(std::io::stdout().as_fd()) != place(std::io::stderr().as_fd())
+}
+
 #[cfg(not(unix))]
 fn error_stream() -> ErrorStream {
     ErrorStream::Shown
+}
+
+#[cfg(not(unix))]
+fn goes_elsewhere() -> bool {
+    false
 }
 
 /// What `routing` is to do.

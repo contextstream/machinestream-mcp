@@ -510,19 +510,20 @@ impl Machine {
         if rules.may_mean(line) {
             return Err(Stays::Rule);
         }
-        if let Some(hook) = rules
-            .another_changes
-            .as_ref()
-            .filter(|_| checks[0].has_company)
-        {
-            return Err(Stays::AnotherHook(hook.clone()));
+        if let Some(hook) = &rules.another_changes {
+            if checks[0].has_company {
+                return Err(Stays::AnotherHook(hook.clone()));
+            }
+            // The command itself would run as it was typed, without what that hook does to it.
+            if session == Session::RunsAll {
+                let rules = || rules.clone();
+                return self.hand_over(line, cwd, program, Session::Asks, &rules);
+            }
         }
         if rules.keeps_inside(PROGRAM) {
             return Err(Stays::Sandboxed);
         }
-        let line = line::replaced(line, &going, &|check| {
-            carried(program, check, &line[check.span.clone()], session)
-        });
+        let line = line::replaced(line, &going, &|check| carried(program, check, session));
         // Also when the person refused this very program.
         if rules.may_mean(&line) {
             return Err(Stays::Rule);
@@ -534,23 +535,22 @@ impl Machine {
     }
 }
 
-/// What stands on a line for `check`, which was `typed` there.
-fn carried(program: &str, check: &Check, typed: &str, session: Session) -> String {
+/// What stands on a line for `check`.
+fn carried(program: &str, check: &Check, session: Session) -> String {
     let command = command_hints::shell_quote(&check.command);
     let key = cli::new_key();
     match session {
         // The first command says how it went, or that it did not run. The second has the
-        // output, for the pipe or the file behind it.
-        Session::Asks if matches!(check.told, Told::Before | Told::BeforeAndInTheFile) => {
-            let either = match check.told {
-                Told::BeforeAndInTheFile => "--either-way ",
-                _ => "",
-            };
-            format!("{program} check --hold {either}--taken {key} {command} && {program} check --status {key}")
+        // output, for the pipe behind it.
+        Session::Asks if check.told == Told::Before => {
+            format!(
+                "{program} check --hold --taken {key} {command} && {program} check --status {key}"
+            )
         }
         Session::Asks => format!("{program} check {command}"),
         Session::RunsAll => {
             let quiet = if check.quiet { "--quiet " } else { "" };
+            let typed = &check.typed;
             format!("if {program} check {quiet}--taken {key} {command}; then {program} check --status {key}; else {typed}; fi")
         }
     }

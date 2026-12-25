@@ -322,10 +322,14 @@ fn where_nobody_is_asked_the_command_stands_behind_the_check() {
     let changed = place.hand_over_in(Session::RunsAll, line).unwrap().line;
     assert_eq!(
         without_keys(&changed),
-        "cd web && if /opt/bin/machinestream-mcp check --quiet --taken KEY 'pytest'; \
-         then /opt/bin/machinestream-mcp check --status KEY; else pytest; fi \
-         2>&1 | wc -l || git checkout -- a.py"
+        "cd web && if /opt/bin/machinestream-mcp check --taken KEY 'pytest'; \
+         then /opt/bin/machinestream-mcp check --status KEY; else pytest 2>&1; fi \
+         | wc -l || git checkout -- a.py"
     );
+    // A word more would be counted here.
+    let line = "(cd web && pytest) 2>&1 | wc -l";
+    let changed = place.hand_over_in(Session::RunsAll, line).unwrap().line;
+    assert!(changed.contains("check --quiet --taken"), "{changed}");
     // As it was typed, with a key of its own for each.
     let line = "pytest \\\n  tests; ls; MACHINESTREAM=on pytest";
     let changed = place.hand_over_in(Session::RunsAll, line).unwrap().line;
@@ -349,17 +353,17 @@ fn where_somebody_may_be_asked_a_check_goes_only_when_it_is_heard() {
     let stays = Stays::BetterHere(vec![("pytest".into(), Route::here(Why::Unheard))]);
     assert_eq!(place.hand_over(line), Err(stays));
     assert!(place.hand_over_in(Session::RunsAll, line).is_ok());
-    // Where a filter would drop its words it speaks first, and the filter gets the output.
+    // What it says of itself goes past the file, which gets the output as it comes.
     let line = "cd web && pytest > log 2>&1; grep -c passed log";
     assert_eq!(
-        without_keys(&place.becomes(line)),
-        "cd web && /opt/bin/machinestream-mcp check --hold --either-way --taken KEY 'pytest' \
-         && /opt/bin/machinestream-mcp check --status KEY > log 2>&1; grep -c passed log"
+        place.becomes(line),
+        "cd web && /opt/bin/machinestream-mcp check 'pytest' > log; grep -c passed log"
     );
+    // In front of a pipe it says it first, and then there is no pipe without an output.
     assert_eq!(
         without_keys(&place.becomes("cd web && pytest 2>&1 | grep -c passed; ls")),
         "cd web && /opt/bin/machinestream-mcp check --hold --taken KEY 'pytest' \
-         && /opt/bin/machinestream-mcp check --status KEY 2>&1 | grep -c passed; ls"
+         && /opt/bin/machinestream-mcp check --status KEY | grep -c passed; ls"
     );
     // One check on the line may go without the other, but not away from its build.
     assert_eq!(
