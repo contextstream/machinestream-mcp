@@ -2,6 +2,14 @@
 
 This page is for people who list or host `machinestream-mcp` for others: MCP marketplaces, container platforms, cloud agents.
 
+## Which package to list
+
+The [GitHub release](https://github.com/contextstream/machinestream-mcp/releases/latest) includes native binaries and a Claude Desktop bundle. The default server runs locally over stdio and sends supported checks to a remote Linux worker. Use the repository URL in a directory that asks for a public source. A website, API base URL or developer’s checkout is never the public MCP endpoint.
+
+For the [official registry](https://modelcontextprotocol.io/registry/quickstart), `server.json` points directly to the versioned [MCPB package](https://modelcontextprotocol.io/registry/package-types). Verify the bundle’s release URL and checksum. Use [GitHub Actions with OIDC](https://modelcontextprotocol.io/registry/authentication) for the `contextstream` organization namespace. The registry’s interactive GitHub device flow currently grants only a personal namespace. This route works independently of npm. Offer an `npx` command only after the scoped package is public.
+
+For the [Claude directory](https://claude.com/docs/connectors/building/submission), include the local server in the plugin. The connector form expects a remote HTTPS service.
+
 ## Two ways to offer it
 
 ### (a) Bring your own account. Works today.
@@ -82,5 +90,5 @@ The image holds git (a snapshot needs it) and no language toolchains. MachineStr
 | `plugins/machinestream/` | The plugin, with a manifest for Claude Code and one in the open format of [agent-plugins.org](https://agent-plugins.org) |
 | `gemini-extension.json` | The extension for Gemini CLI, which takes the source of the newest release and starts the npm launcher in it |
 | `Dockerfile` | Container platforms |
-| `smithery.yaml` | Smithery (stdio start command and its settings) |
+| `smithery.yaml` | Historical stdio configuration. [Smithery retired the CLI and proxy](https://www.smithery.ai/future). |
 | `glama.json` | Glama (the maintainers allowed to manage the listing) |

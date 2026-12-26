@@ -263,7 +263,7 @@ Every result leads with the answer and says what to do next, as text. A program 
 
 **Each call says which checkout it is about.** Your agent gives `cwd`: the absolute path of the folder it works in. Nobody else can know that for sure. A session moves into a worktree, or its agents each get one of their own, while this server stays where it was started, and a check there would pass for files that nobody changed. So in Claude Code a call without `cwd` runs nothing, and in other clients neither does one in a repository with more than one checkout. Codex says it beside each call, and where you name the folder yourself, with `--root`, other clients may leave it out. A call reaches the repository its session was started in, with all the worktrees, and the folders that your client has open or had earlier in the session. No other project. And each of these results names its checkout.
 
-The examples below leave `cwd` out where it says nothing new.
+In the examples below, replace `/home/me/shop` with the absolute path to your checkout. A command can use a subdirectory such as `/home/me/shop/web`.
 
 ### `check`
 
@@ -293,7 +293,7 @@ That answers two questions that otherwise take a stash. **Did it fail before my 
 **Does the new test catch the bug?** Run it on the last commit, without your fix. `with` puts files of your checkout onto it, here the test and nothing else. It has to fail there:
 
 ```json
-{ "command": "cargo test --test total", "commit": "HEAD", "with": ["tests/total.rs"] }
+{ "cwd": "/home/me/shop", "command": "cargo test --test total", "commit": "HEAD", "with": ["tests/total.rs"] }
 ```
 
 What git ignores is in no commit. Only of the types that a framework generates (`.next/types`, for example) does a type check take those along that fit the commit.
@@ -303,7 +303,14 @@ What git ignores is in no commit. Only of the types that a framework generates (
 Run 2 to 8 commands at once, against one snapshot.
 
 ```json
-{ "checks": [ { "command": "cargo fmt --check" }, { "command": "cargo clippy" }, { "command": "cargo test" } ] }
+{
+  "cwd": "/home/me/shop",
+  "checks": [
+    { "command": "cargo fmt --check" },
+    { "command": "cargo clippy" },
+    { "command": "cargo test" }
+  ]
+}
 ```
 
 The snapshot is taken once and every command runs on it, in the folder of the call or in a `cwd` of its own. It takes `commit` and `with` too. The result is a one-line summary (`2 passed (1.0 s wall, one snapshot of the checkout).`, from a real run of `cargo check` and `cargo test`) and one block per command, failures first. This is the thing a shell cannot do for an agent: lint, types and tests in one call.
@@ -313,7 +320,7 @@ The snapshot is taken once and every command runs on it, in the folder of the ca
 Am I ready, and what will it cost?
 
 ```json
-{}
+{ "cwd": "/home/me/shop" }
 ```
 
 Read-only and free. It reports the signed-in account, whether remote checks and the extra languages are on, the credit balance and the price, the languages the account can run, whether this folder is a git checkout a snapshot can be taken of, what ran there for you in the last seven days, and the last five runs. When something is missing it names the exact next step.
@@ -323,10 +330,10 @@ Read-only and free. It reports the signed-in account, whether remote checks and 
 Do the next missing step.
 
 ```json
-{ "enable_remote_checks": true }
+{ "cwd": "/home/me/shop" }
 ```
 
-Safe to call at any time. Not signed in: it starts a browser sign-in and returns the link and the code. Signed in with remote checks off: it explains what turning them on means, with the price and your balance, and turns them on only when called with `enable_remote_checks: true`. The extra languages have their own switch, `enable_more_languages: true`. It never turns anything on or spends credits without the explicit argument.
+If you need to sign in, `setup` returns a browser link and a code. If remote checks are off, it shows the price and your balance. Only after you agree should the agent call `setup` again with `enable_remote_checks: true`. Enabling additional languages requires separate approval and `enable_more_languages: true`.
 
 ### `run_output`
 
@@ -343,7 +350,7 @@ Defaults to the newest run of this session or its checkout. It takes `run_id`, `
 It passed before. What broke it?
 
 ```json
-{ "diff": true }
+{ "cwd": "/home/me/shop", "diff": true }
 ```
 
 Each time a remote check passes, the exact files it ran on are kept on your machine, uncommitted and untracked ones included. When a command fails that passed before, its result says so:
@@ -361,7 +368,7 @@ This command last passed 47 s ago (state 6273c587ef). Changed since: src/discoun
 Go back to it, when you say so.
 
 ```json
-{}
+{ "cwd": "/home/me/shop" }
 ```
 
 Files that were changed since are changed back, new ones are taken out, and deleted ones return. These are exactly the files that passed, so running the check again is usually answered from the cache, at once and at no cost. The agent is told to ask you first, and the tool is marked as one that changes files, so that your client can ask too.
@@ -380,7 +387,7 @@ You can do the same yourself with `machinestream-mcp last-green`. Only checks th
 What passed on exactly this commit?
 
 ```json
-{}
+{ "cwd": "/home/me/shop" }
 ```
 
 ```text
@@ -428,7 +435,7 @@ It ends with 0 when some check passed on the commit and none failed, with 1 when
 A test fails, and nobody knows since when. Which commit broke it?
 
 ```json
-{ "command": "cargo test --test total" }
+{ "cwd": "/home/me/shop", "command": "cargo test --test total" }
 ```
 
 It checks one commit after another until the first one that fails is known. This is a real run, with a file in the checkout that was not committed:
@@ -622,6 +629,8 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 The key is never printed. Logs and error messages show a short fingerprint of it instead.
 
 ## Hosting it for others
+
+[Glama](https://glama.ai/mcp/servers/contextstream/machinestream-mcp) and [MCP Marketplace](https://mcpmarketplace.co/servers/machinestream) list MachineStream. If a client asks for a server command, use the installed `machinestream-mcp` binary with no arguments. It communicates over stdio and needs access to the checkout.
 
 `serve --http` is the same server over Streamable HTTP, for container platforms and cloud agents. Each request carries its account's key in `Authorization: Bearer`, so one process can serve several accounts; the folder a session works in comes from the `--root` allowlist. [docs/marketplaces.md](docs/marketplaces.md) describes the ways to offer it and what each needs.
 
