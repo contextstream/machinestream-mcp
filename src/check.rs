@@ -1255,6 +1255,11 @@ fn record(
         command: masked(&result.command),
         cwd: result.cwd.clone(),
         repo: repo.to_string(),
+        checkout: checkouts::top_of(&engine.root)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        process: std::process::id(),
         started_at: started_at.to_string(),
         ran: result.ran,
         place: result.place.as_str().to_string(),

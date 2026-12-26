@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock,
-    Extensions, GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
-    InputRequiredResult, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
-    ProgressToken, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
-    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Extensions,
+    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation, JsonObject,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ProgressNotificationParam, ProgressToken, Prompt, PromptArgument,
+    PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, Role, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{Peer, RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
@@ -29,7 +29,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::bisect;
 use crate::catalog::{self, Catalog};
 use crate::check::{self, CheckEvent, CheckResult, CheckSpec, Place, RunOptions};
-use crate::checkouts::{self, Here, Known, Session};
+use crate::checkouts::{self, Here, Known, Said, Unplaced};
 use crate::client_folders::Asking;
 use crate::config::{self, Settings};
 use crate::engine::Engine;
@@ -107,6 +107,10 @@ impl Roots {
 
 pub struct Core {
     roots: Roots,
+    /// What was known of a session when this server started.
+    start: Known,
+    /// The folders that the client of this process said since.
+    before: Mutex<Vec<PathBuf>>,
     login: Arc<Login>,
     /// How the client of this process answers when it is asked for its folders.
     asking: Asking,
@@ -159,26 +163,41 @@ fn object(value: Value) -> Arc<JsonObject> {
 }
 
 /// `cwd` of a tool that runs a command.
-const CWD: &str = "The folder to run in, relative to the working folder (its default). When you work in another worktree than the one this session was started in, give its absolute path.";
+const CWD: &str = "The folder to run in, by its absolute path: the one you work in, or one below it. The files of its checkout are the ones that count.";
 
 /// `cwd` of a tool that is about a checkout as a whole.
-const CHECKOUT: &str = "The checkout it is about, when you work in another worktree than the one this session was started in: its absolute path.";
+const CHECKOUT: &str =
+    "The absolute path of the folder you work in. The answer is about the checkout it belongs to.";
 
-/// `cwd` where neither the client nor the folder of this server says which project it is about.
-const ALWAYS_NAMED: &str = "The absolute path of the folder you work in. This server cannot tell which project a call is about without it.";
+/// Behind either of them, where somebody named a folder for this server.
+const HAS_A_DEFAULT: &str =
+    " Default: the folder this server was set up for. A relative path starts there.";
 
-/// Have every call of `tool` name its folder.
-fn ask_for_the_folder(tool: &mut Tool) {
+/// Whether a call of `name` has to say its folder. The others hold for the whole machine.
+fn is_about_a_checkout(name: &str) -> bool {
+    !matches!(name, STATUS | SETUP | RUN_OUTPUT)
+}
+
+/// Have every call of `tool` say its folder, or tell what goes for one that does not.
+fn ask_for_the_folder(tool: &mut Tool, is_required: bool) {
     let mut schema = (*tool.input_schema).clone();
-    let Some(folder) = schema
-        .get_mut("properties")
-        .and_then(|all| all.get_mut("cwd"))
-    else {
+    // A tool that the account brings along may not know of it.
+    let known = schema.entry("properties").or_insert_with(|| json!({}));
+    let Some(known) = known.as_object_mut() else {
         return;
     };
-    folder["description"] = json!(ALWAYS_NAMED);
-    let required = schema.entry("required").or_insert_with(|| json!([]));
-    if let Some(required) = required.as_array_mut() {
+    let folder = known
+        .entry("cwd")
+        .or_insert_with(|| json!({"type": "string", "maxLength": 1000, "description": CHECKOUT}));
+    if !is_required {
+        if let Some(Value::String(text)) = folder.get_mut("description") {
+            text.push_str(HAS_A_DEFAULT);
+        }
+    } else if let Some(required) = schema
+        .entry("required")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
         required.push(json!("cwd"));
     }
     tool.input_schema = Arc::new(schema);
@@ -228,7 +247,7 @@ fn check_parallel_tool_definition() -> Tool {
                         "type": "object",
                         "properties": {
                             "command": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "The command, as you would type it in a shell."},
-                            "cwd": {"type": "string", "maxLength": 1000, "description": "A folder to run this one in, relative to the call's `cwd`."}
+                            "cwd": {"type": "string", "maxLength": 1000, "description": "A folder to run this one in, when it is another one: relative to the call's `cwd`, or an absolute path."}
                         },
                         "required": ["command"],
                         "additionalProperties": false
@@ -453,26 +472,6 @@ const BISECT: &str = "bisect";
 const LAST_GREEN: &str = "last_green";
 const RESTORE_LAST_GREEN: &str = "restore_last_green";
 const PROOF: &str = "proof";
-/// The tools whose answer holds for one checkout.
-const IN_A_CHECKOUT: [&str; 6] = [
-    CHECK,
-    CHECK_PARALLEL,
-    BISECT,
-    LAST_GREEN,
-    RESTORE_LAST_GREEN,
-    PROOF,
-];
-/// The tools that take a folder.
-const WITH_A_FOLDER: [&str; 8] = [
-    CHECK,
-    CHECK_PARALLEL,
-    BISECT,
-    LAST_GREEN,
-    RESTORE_LAST_GREEN,
-    PROOF,
-    STATUS,
-    SETUP,
-];
 /// The tools that live on the kept states, and are not offered where none are kept.
 const OF_KEPT_STATES: [&str; 3] = [LAST_GREEN, RESTORE_LAST_GREEN, PROOF];
 
@@ -494,42 +493,64 @@ pub fn builtin_tools() -> Vec<Tool> {
 /// Put the folders that a call of `name` names in the form its tool takes them. The call is about
 /// the folder that comes back, and the `cwd` that is left in `args` starts there. `None`: nobody
 /// said which folder, and the tool has an answer all the same.
-fn placed(session: &Session, name: &str, args: &mut JsonObject) -> Result<Option<Here>, String> {
+fn placed(known: &Known, name: &str, args: &mut JsonObject) -> Result<Option<Here>, Unplaced> {
     let cwd = arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty());
     match name {
-        CHECK | BISECT => {
-            let here = session.here(cwd.as_deref())?;
-            put_cwd(args, here.cwd.clone());
-            Ok(Some(here))
-        }
-        CHECK_PARALLEL => {
-            args.remove("cwd");
-            placed_together(session, cwd, args).map(Some)
-        }
+        CHECK_PARALLEL => placed_together(known, cwd, args).map(Some),
         LAST_GREEN | RESTORE_LAST_GREEN | PROOF => {
             args.remove("cwd");
-            session.here(cwd.as_deref()).map(Some)
+            known.here(cwd.as_deref(), true).map(Some)
         }
         STATUS | SETUP => {
             args.remove("cwd");
-            match (&cwd, session.here_as_far_as_known()) {
-                (None, None) if name == STATUS => session.here(None).map(Some),
-                (None, here) => Ok(here),
-                (Some(cwd), _) => session.here(Some(cwd)).map(Some),
+            match (&cwd, known.here_as_far_as_known()) {
+                (Some(cwd), _) => known.here(Some(cwd), true).map(|here| Some(here.itself())),
+                (None, Ok(None)) if name == STATUS => known.here(None, true).map(Some),
+                (None, here) => here,
             }
         }
-        _ => Ok(session.here_as_far_as_known()),
+        // By its id a run is found wherever it was.
+        RUN_OUTPUT if args.contains_key("run_id") => Ok(None),
+        RUN_OUTPUT => known.here_as_far_as_known(),
+        _ => {
+            let here = known.here(cwd.as_deref(), name != BISECT && is_of_now(args))?;
+            put_cwd(args, here.cwd.clone());
+            Ok(Some(here))
+        }
     }
+}
+
+/// Whether a call is about the files as they are, and not about a commit: that one may have
+/// folders that are not there now.
+fn is_of_now(args: &JsonObject) -> bool {
+    args.get("commit").is_none_or(Value::is_null)
 }
 
 /// [`placed`] for several commands, which all run on one snapshot. `cwd` is the call's own.
 fn placed_together(
-    session: &Session,
+    known: &Known,
     cwd: Option<String>,
     args: &mut JsonObject,
-) -> Result<Here, String> {
-    let checks = args.get_mut("checks").and_then(Value::as_array_mut);
+) -> Result<Here, Unplaced> {
+    let is_of_now = is_of_now(args);
     let mut together: Option<Here> = None;
+    let mut add = |folder: Option<&str>| -> Result<Option<String>, Unplaced> {
+        let here = known.here(folder, is_of_now)?;
+        let first = together.get_or_insert_with(|| here.clone());
+        if first.root != here.root {
+            let (one, other) = (first.root.display(), here.root.display());
+            return Err(Unplaced::No(format!(
+                "the commands of one call run on one snapshot, and these are in different checkouts ({one} and {other}). Make a call for each"
+            )));
+        }
+        Ok(here.cwd)
+    };
+    // The files that go onto a commit are named from there.
+    let own = match &cwd {
+        Some(cwd) => add(Some(cwd))?,
+        None => None,
+    };
+    let checks = args.get_mut("checks").and_then(Value::as_array_mut);
     for check in checks.into_iter().flatten() {
         if check.is_string() {
             *check = json!({"command": check.take()});
@@ -537,26 +558,16 @@ fn placed_together(
         let Some(check) = check.as_object_mut() else {
             continue;
         };
-        let own = arg_string(check, "cwd")?.filter(|own| !own.trim().is_empty());
-        let full = match (&cwd, own) {
-            (Some(cwd), Some(own)) if !checkouts::is_absolute(&own) => Some(format!("{cwd}/{own}")),
-            (cwd, own) => own.or_else(|| cwd.clone()),
+        let its = arg_string(check, "cwd")?.filter(|its| !its.trim().is_empty());
+        let full = match (&cwd, its) {
+            (Some(cwd), Some(its)) if !checkouts::is_absolute(&its) => Some(format!("{cwd}/{its}")),
+            (cwd, its) => its.or_else(|| cwd.clone()),
         };
-        let here = session.here(full.as_deref())?;
-        put_cwd(check, here.cwd.clone());
-        match &together {
-            Some(first) if first.root != here.root => {
-                return Err(format!(
-                    "the commands of one call run on one snapshot, and these are in different checkouts ({} and {}). Make a call for each",
-                    first.root.display(),
-                    here.root.display()
-                ))
-            }
-            _ => together = Some(here),
-        }
+        put_cwd(check, add(full.as_deref())?);
     }
+    put_cwd(args, own);
     // Without a command the tool says what it lacks.
-    together.map_or_else(|| session.here(cwd.as_deref()), Ok)
+    together.map_or_else(|| known.here(None, is_of_now), Ok)
 }
 
 fn put_cwd(args: &mut JsonObject, cwd: Option<String>) {
@@ -600,6 +611,10 @@ fn text_alone(mut result: CallToolResult) -> CallToolResult {
 /// Name the checkout a result is about, in its second line. A first line that ends in a colon
 /// belongs to what comes after it, and then the name goes to the end.
 fn name_checkout(result: &mut CallToolResult, folder: &Path) {
+    if let Some(Value::Object(structured)) = &mut result.structured_content {
+        let name = folder.to_string_lossy();
+        structured.entry("checkout").or_insert_with(|| json!(name));
+    }
     let texts = result.content.iter_mut().find_map(|block| match block {
         ContentBlock::Text(text) => Some(&mut text.text),
         _ => None,
@@ -715,6 +730,8 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
 #[derive(Debug, PartialEq)]
 pub struct ParallelArguments {
     pub specs: Vec<CheckSpec>,
+    /// The call's own folder. Those of the commands stand with them.
+    pub cwd: Option<String>,
     pub timeout_seconds: Option<u64>,
     pub commit: Option<String>,
     pub with: Vec<String>,
@@ -727,6 +744,7 @@ pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, 
         args,
         &[
             "checks",
+            "cwd",
             "timeout_seconds",
             "commit",
             "with",
@@ -769,6 +787,7 @@ pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, 
     }
     Ok(ParallelArguments {
         specs,
+        cwd: arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty()),
         timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
         commit,
         with,
@@ -1009,11 +1028,31 @@ fn is_claude_code(client: &str) -> bool {
     client.contains("claude-code")
 }
 
+fn locked<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The folder that an HTTP request is for.
+fn folder_by_header(allowed: &[PathBuf], extensions: &Extensions) -> Result<PathBuf, McpError> {
+    let parts = extensions.get::<axum::http::request::Parts>();
+    let header = parts.and_then(|parts| parts.headers.get(ROOT_HEADER));
+    let asked = header.and_then(|value| value.to_str().ok()).map(str::trim);
+    crate::http::resolve_root(allowed, asked.filter(|asked| !asked.is_empty()))
+        .map_err(|reason| McpError::invalid_params(format!("X-MachineStream-Root {reason}"), None))
+}
+
 impl MachineStream {
     pub fn new(roots: Roots) -> Self {
+        let mut start = Known::new(roots.own().map(Path::to_path_buf));
+        start.is_named = !matches!(roots, Roots::Started(_));
+        if let Roots::Allowed(allowed) = &roots {
+            start.within = Some(allowed.clone());
+        }
         Self {
             core: Arc::new(Core {
                 roots,
+                start,
+                before: Mutex::new(Vec::new()),
                 asking: Asking::default(),
                 login: Login::new(),
                 catalog: Catalog::new(),
@@ -1086,73 +1125,60 @@ impl MachineStream {
         is_local.then(GreenStore::enabled).flatten()
     }
 
-    /// What is known of the session of a call before the call says anything. `Err`: the client has
-    /// to be asked first.
-    async fn known(
+    /// Whether the client's model has to say the folder with each call: always, unless somebody
+    /// named one for this server. An agent of Claude Code may have a worktree of its own even then.
+    fn asks_for_the_folder(&self, context: &RequestContext<RoleServer>) -> bool {
+        let is_claude_code = |client: Implementation| is_claude_code(&client.name);
+        match self.core.roots {
+            Roots::Started(_) => true,
+            Roots::Named(_) => context.client_info().is_some_and(is_claude_code),
+            Roots::Allowed(_) => false,
+        }
+    }
+
+    /// The folder a call is about, and its arguments as its tool takes them from there. `Err`: what
+    /// the call is answered with instead.
+    async fn place(
         &self,
         request: &CallToolRequestParams,
         context: &RequestContext<RoleServer>,
-    ) -> Result<Known, InputRequiredResult> {
-        let mut known = Known {
-            started: self.core.roots.own().map(Path::to_path_buf),
-            is_named: matches!(self.core.roots, Roots::Named(_)),
-            ..Known::default()
-        };
-        let is_local = self.core.roots.is_local();
-        if !is_local || !WITH_A_FOLDER.contains(&request.name.as_ref()) {
-            return Ok(known);
+    ) -> Result<Result<(JsonObject, Option<Here>), CallToolResponse>, McpError> {
+        let name = request.name.as_ref();
+        let mut known = self.core.start.clone();
+        if let Roots::Allowed(allowed) = &self.core.roots {
+            known.started = Some(folder_by_header(allowed, &context.extensions)?);
+        } else {
+            let codex = checkouts::said_by_codex(&context.meta);
+            known.said = codex.map_or_else(|| self.core.asking.said(request, context), Said::From);
+            // Claude Code lists the folder it is in at the moment.
+            let client = context.client_info();
+            known.is_claude_code = client.is_some_and(|client| is_claude_code(&client.name));
         }
-        if let Some(folder) = checkouts::said_by_codex(&context.meta) {
-            known.said = vec![folder];
-            known.is_followed = true;
-            return Ok(known);
-        }
-        // Claude Code lists the folder it is in at the moment.
-        let client = context.client_info();
-        known.is_followed = client.is_some_and(|client| is_claude_code(&client.name));
-        known.said = self.core.asking.folders(request, context).await?;
-        Ok(known)
-    }
-
-    /// Whether nobody but the call can say where a session is: this process was not started there,
-    /// and the client neither lists its folders nor says it beside a call.
-    fn never_knows_where(&self, context: &RequestContext<RoleServer>) -> bool {
-        let lists = |client: ClientCapabilities| client.roots.is_some();
-        let is_codex = |client: Implementation| client.name.contains("codex");
-        matches!(self.core.roots, Roots::Started(None))
-            && !context.client_capabilities().is_some_and(lists)
-            && !context.client_info().is_some_and(is_codex)
-    }
-
-    /// The folder a call of `name` is about, with its arguments put as the tool takes them from
-    /// there. An error is for whoever called.
-    fn place(
-        &self,
-        name: &str,
-        args: &mut JsonObject,
-        known: Known,
-    ) -> Result<Option<Here>, String> {
-        // Over HTTP the folders are those this server allows.
-        let Roots::Allowed(allowed) = &self.core.roots else {
-            let session = Session::new(known, routing::started::is_above);
-            return placed(&session, name, args);
-        };
-        let takes_a_folder = matches!(name, CHECK | CHECK_PARALLEL | BISECT);
-        let cwd = arg_string(args, "cwd")?;
-        let Some(cwd) = cwd.filter(|cwd| checkouts::is_absolute(cwd)) else {
-            if !takes_a_folder {
-                args.remove("cwd");
+        loop {
+            let folders = match &known.said {
+                Said::From(folder) => std::slice::from_ref(folder),
+                Said::Has(folders) => folders,
+                _ => &[],
+            };
+            {
+                let mut before = locked(&self.core.before);
+                let is_new = |folder: &&PathBuf| !before.contains(folder);
+                let new: Vec<PathBuf> = folders.iter().filter(is_new).cloned().collect();
+                before.extend(new);
+                known.before.clone_from(&before);
             }
-            return Ok(None);
-        };
-        args.remove("cwd");
-        let root = crate::http::resolve_root(allowed, Some(&cwd))
-            .map_err(|reason| format!("cwd {reason}"))?;
-        Ok(Some(Here {
-            root,
-            cwd: None,
-            is_elsewhere: false,
-        }))
+            let mut args = request.arguments.clone().unwrap_or_default();
+            match placed(&known, name, &mut args) {
+                Ok(here) => return Ok(Ok((args, here))),
+                Err(Unplaced::No(why)) => {
+                    return Ok(Err(tool_error(format!("{name} did nothing: {why}.")).into()))
+                }
+                Err(Unplaced::Ask) => match self.core.asking.ask(context).await {
+                    Ok(said) => known.said = said,
+                    Err(question) => return Ok(Err(question.into())),
+                },
+            }
+        }
     }
 
     /// Who this request is for: the key of an HTTP request's `Authorization` header, else
@@ -1189,10 +1215,11 @@ impl MachineStream {
                     Some(key) => base.with_request_key(key.to_string()),
                     None => base,
                 };
-                let root = crate::http::resolve_root(allowed, header(ROOT_HEADER))
-                    .map_err(|reason| format!("X-MachineStream-Root {reason}"))
-                    .map_err(|reason| McpError::invalid_params(reason, None))?;
-                (settings, here.unwrap_or(root), true)
+                let root = match here {
+                    Some(here) => here,
+                    None => folder_by_header(allowed, extensions)?,
+                };
+                (settings, root, true)
             }
             (Roots::Started(_) | Roots::Named(_), _) => {
                 let own = || self.core.roots.own().map(Path::to_path_buf);
@@ -1353,8 +1380,8 @@ impl MachineStream {
             Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
         };
         let started = Instant::now();
-        let name = arguments.commit.as_deref();
-        let at = match commit_named(&scope, None, name, &arguments.with).await {
+        let (cwd, name) = (arguments.cwd.as_deref(), arguments.commit.as_deref());
+        let at = match commit_named(&scope, cwd, name, &arguments.with).await {
             Ok(at) => at,
             Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
         };
@@ -1742,7 +1769,8 @@ impl MachineStream {
         }
     }
 
-    fn tool_run_output(&self, store: &RunStore, args: JsonObject) -> CallToolResult {
+    fn tool_run_output(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
+        let store = &scope.store;
         let (run_id, query) = match parse_output_arguments(&args) {
             Ok(parsed) => parsed,
             Err(error) => return tool_error(format!("run_output read nothing: {error}.")),
@@ -1756,17 +1784,24 @@ impl MachineStream {
                     ))
                 }
             },
-            None => match store.latest_with_output() {
+            None => match store.latest_with_output(checkouts::top_of(&scope.root).as_deref()) {
                 Some(record) => record,
                 None => {
                     return tool_error(
-                        "There is no saved run with output yet. Run check first.",
+                        "There is no saved run of this session with output yet. Run check first, or name a run by its run_id: status lists them.",
                     )
                 }
             },
         };
+        // The runs of every project are kept together.
+        let named = |mut result: CallToolResult| {
+            if !record.checkout.is_empty() {
+                name_checkout(&mut result, Path::new(&record.checkout));
+            }
+            result
+        };
         let Some(text) = store.read_log(&record.id) else {
-            return structured_result(
+            return named(structured_result(
                 format!(
                     "Run {} ({}: {}) has no saved output.",
                     record.id,
@@ -1775,7 +1810,7 @@ impl MachineStream {
                 ),
                 json!({"run_id": record.id, "command": record.command, "result": record.result_word(),
                     "total_lines": 0, "shown_lines": 0, "matches": null, "truncated": false}),
-            );
+            ));
         };
         let selection = format::select_lines(&text, &query);
         let shown = selection.lines.iter().flatten().count();
@@ -1798,12 +1833,12 @@ impl MachineStream {
         }
         let body = format::render_selection(&selection);
         let log_path = store.log_path(&record.id);
-        structured_result(
-            if body.is_empty() {
-                header
-            } else {
-                format!("{header}\n{body}")
-            },
+        let mut text = format!("{header}\nAll of it is in {}", log_path.display());
+        if !body.is_empty() {
+            text.push_str(&format!("\n{body}"));
+        }
+        named(structured_result(
+            text,
             json!({
                 "run_id": record.id,
                 "command": record.command,
@@ -1814,7 +1849,7 @@ impl MachineStream {
                 "truncated": selection.truncated,
                 "log_path": log_path.to_string_lossy(),
             }),
-        )
+        ))
     }
 
     async fn tool_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
@@ -1939,7 +1974,7 @@ impl MachineStream {
         &self,
         scope: Scope,
         name: &str,
-        args: JsonObject,
+        mut args: JsonObject,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let unknown = || {
@@ -1957,6 +1992,10 @@ impl MachineStream {
         let Some(tool) = engine.catalog_tool(name).await else {
             return Err(unknown());
         };
+        // One that does not know of a folder runs at the top of the checkout.
+        if tool.input_schema.pointer("/properties/cwd").is_none() {
+            args.remove("cwd");
+        }
         let channel = Arc::new(crate::peer::ProgressChannel::new(context.peer.clone()));
         let token = context
             .meta
@@ -2050,18 +2089,23 @@ impl ServerHandler for MachineStream {
             .last_listed
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(listed);
-        if self.never_knows_where(&context) {
-            let is_about_one = |tool: &&mut Tool| {
-                WITH_A_FOLDER.contains(&tool.name.as_ref()) && tool.name != SETUP
-            };
-            tools
-                .iter_mut()
-                .filter(is_about_one)
-                .for_each(ask_for_the_folder);
-        }
-        if !config::structured_results() {
-            // A tool that names a form for its result has to give it.
-            tools.iter_mut().for_each(|tool| tool.output_schema = None);
+        let is_required = self.asks_for_the_folder(&context);
+        tools
+            .iter_mut()
+            .filter(|tool| is_about_a_checkout(&tool.name))
+            .for_each(|tool| ask_for_the_folder(tool, is_required));
+        for tool in &mut tools {
+            let names_one = is_about_a_checkout(&tool.name) || tool.name == RUN_OUTPUT;
+            match &mut tool.output_schema {
+                // A tool that names a form for its result has to give it.
+                form if !config::structured_results() => *form = None,
+                Some(form) if names_one => {
+                    let known = Arc::make_mut(form).entry("properties");
+                    known.or_insert_with(|| json!({}))["checkout"] = json!({
+                        "type": "string", "description": "The top folder of the checkout it is about."});
+                }
+                _ => {}
+            }
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -2072,23 +2116,16 @@ impl ServerHandler for MachineStream {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         self.remember_peer(&context.peer);
-        let known = match self.known(&request, &context).await {
-            Ok(known) => known,
-            Err(question) => return Ok(question.into()),
+        let (args, here) = match self.place(&request, &context).await? {
+            Ok(placed) => placed,
+            Err(answer) => return Ok(answer),
         };
         let name = request.name.as_ref();
-        let mut args = request.arguments.unwrap_or_default();
-        let here = match self.place(name, &mut args, known) {
-            Ok(here) => here,
-            Err(error) => return Ok(tool_error(format!("{name} did nothing: {error}.")).into()),
-        };
-        // The checkout is named where the repository has more than one.
-        let named = here.as_ref().filter(|_| IN_A_CHECKOUT.contains(&name));
-        let named = named.and_then(|here| {
-            let top = checkouts::checkout_of(&here.root)?;
-            (here.is_elsewhere || checkouts::has_others(top)).then(|| top.to_path_buf())
-        });
-        let named = named.filter(|_| self.core.roots.is_local());
+        let checkout = here
+            .as_ref()
+            .filter(|_| is_about_a_checkout(name) || name == STATUS);
+        let checkout = checkout.and_then(|here| checkouts::checkout_of(&here.root));
+        let checkout = checkout.map(Path::to_path_buf);
         let here = here.map(|here| here.root);
         let scope = self.scope_in(&context.extensions, here).await?;
         let started = Instant::now();
@@ -2097,7 +2134,7 @@ impl ServerHandler for MachineStream {
             CHECK_PARALLEL => self.tool_check_parallel(scope, args, &context).await,
             STATUS => self.tool_status(scope, args).await,
             SETUP => self.tool_setup(scope, args, &context).await,
-            RUN_OUTPUT => self.tool_run_output(&scope.store, args),
+            RUN_OUTPUT => self.tool_run_output(&scope, args),
             LAST_GREEN => self.tool_last_green(&scope, args).await,
             RESTORE_LAST_GREEN => self.tool_restore_last_green(&scope, args).await,
             PROOF => self.tool_proof(&scope, args).await,
@@ -2110,7 +2147,7 @@ impl ServerHandler for MachineStream {
             is_error = result.is_error.unwrap_or(false),
             "tool call"
         );
-        if let Some(checkout) = named.filter(|_| result.is_error != Some(true)) {
+        if let Some(checkout) = checkout {
             name_checkout(&mut result, &checkout);
         }
         if let Some(costs) = result.structured_content.as_ref().and_then(costs) {

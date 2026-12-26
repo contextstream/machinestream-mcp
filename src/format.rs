@@ -344,14 +344,14 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
             let nobody_knows = result.last_passed.is_none() && result.on_last_commit.is_none();
             let was_stopped = result.was_stopped().is_some();
             if result.fails_as_committed() && !was_stopped {
-                next.push_str(" The checkout is as it was committed: if this passed once, `bisect` finds the commit that broke it.");
+                next.push_str(" The checkout is as it was committed: if this passed once, `bisect` with the same `cwd` finds the commit that broke it.");
             } else if result.place == Place::Remote
                 && result.passed() == Some(false)
                 && result.at.is_none()
                 && nobody_knows
                 && !was_stopped
             {
-                next.push_str(" To see whether it failed before your changes, run it with `commit: \"HEAD\"`: nothing has to be stashed.");
+                next.push_str(" To see whether it failed before your changes, make the same call with `commit: \"HEAD\"`: nothing has to be stashed.");
             }
             lines.push(String::new());
             lines.push(next);

@@ -52,16 +52,18 @@ The installer puts one binary on your machine, connects the MCP clients you pick
 [MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools, and four more for what comes after: two go back to the last state that passed, one says what passed on a commit, and one finds the commit that broke a check.
 
 ```text
-> check {"command": "cargo check"}
+> check {"command": "cargo check", "cwd": "~/shop"}
 
-Failed (exit 101) in 0.2 s, ran remotely.
-Run 20261125-043210-7b51. Full output (30 lines): ~/.cache/machinestream/runs/20261125-043210-7b51.log
+Failed (exit 101) in 0.4 s, ran remotely.
+Checkout: ~/shop
+Run 20261226-034056-1db5. Full output (30 lines): ~/.cache/machinestream/runs/20261226-034056-1db5.log
+This command last passed 1 s ago (state a97b5e1f7b). Changed since: src/lib.rs. [...]
 
 Failures:
 [diagnostics: 2 new failure(s), 0 base failure(s) suppressed]
-- src/lib.rs:3:22 [E0308] mismatched types
+- src/lib.rs:3:25 [E0308] mismatched types
 - src/lib.rs:4:5 [E0308] mismatched types
-
+[...]
 Next: fix the failures and run the check again.
 ```
 
@@ -157,21 +159,23 @@ It adds three hooks and one permission to `~/.claude/settings.json` and changes 
 
 Every result leads with the answer and says what to do next, as text. A program can have each one as JSON too, with `MACHINESTREAM_STRUCTURED=on`. That is off by default, because Claude Code, Codex and VS Code show their model the JSON alone where there is some.
 
-They are about the checkout your agent works in. When a session of Claude Code moves into a worktree, or anywhere else with `/cd`, the tools go with it, and Codex says with every call where it is. Where nobody can tell, as with agents of one session that each work in a worktree of their own, a tool asks for `cwd`, the absolute path, before it does anything. Every tool that is about a checkout takes that path, for any worktree of the same repository. And where a repository has more than one checkout, each result names its own.
+**Each call says which checkout it is about.** Your agent gives `cwd`: the absolute path of the folder it works in. Nobody else can know that for sure. A session moves into a worktree, or its agents each get one of their own, while this server stays where it was started, and a check there would pass for files that nobody changed. So in Claude Code a call without `cwd` runs nothing, nor does it in any client where the repository has more than one checkout. Codex says it beside each call. A call reaches the worktrees and folders of its session, and no other project. And every result names its checkout.
+
+The examples below leave `cwd` out where it says nothing new.
 
 ### `check`
 
 Run one command remotely.
 
 ```json
-{ "command": "npx tsc --noEmit", "cwd": "web", "timeout_seconds": 600 }
+{ "command": "npx tsc --noEmit", "cwd": "/home/me/shop/web", "timeout_seconds": 600 }
 ```
 
 While it runs, the newest output lines arrive as MCP progress notifications, and the call can be cancelled. The result is one status line (passed or failed, exit code, seconds, whether it came from the cache, where it ran), the failures the service extracted, and a bounded tail of the output. The full output is saved on your machine under a run id.
 
-A failed check is a result, not a tool error. So is a check that was not run remotely: it comes back with `ran: false`, the reason, and "Run this command locally: ...".
+A failed check is a result, not a tool error. So is a check that was not run remotely: it says so, with the reason, and "Run this command locally: ...".
 
-<sub>Arguments: `command` (required), `cwd`, `timeout_seconds`, `commit` and `with` (below), `fresh` (run again even if the same command already ran on exactly these files), `max_output_lines`.</sub>
+<sub>Arguments: `command` and `cwd` (required), `timeout_seconds`, `commit` and `with` (below), `fresh` (run again even if the same command already ran on exactly these files), `max_output_lines`.</sub>
 
 #### On a commit
 
@@ -200,7 +204,7 @@ Run 2 to 8 commands at once, against one snapshot.
 { "checks": [ { "command": "cargo fmt --check" }, { "command": "cargo clippy" }, { "command": "cargo test" } ] }
 ```
 
-The snapshot is taken once and every command runs on it. It takes `commit` and `with` too. The result is a one-line summary (`2 passed (1.0 s wall, one snapshot of the checkout).`, from a real run of `cargo check` and `cargo test`) and one block per command, failures first. This is the thing a shell cannot do for an agent: lint, types and tests in one call.
+The snapshot is taken once and every command runs on it, in the folder of the call or in a `cwd` of its own. It takes `commit` and `with` too. The result is a one-line summary (`2 passed (1.0 s wall, one snapshot of the checkout).`, from a real run of `cargo check` and `cargo test`) and one block per command, failures first. This is the thing a shell cannot do for an agent: lint, types and tests in one call.
 
 ### `status`
 
@@ -230,7 +234,7 @@ Read a saved run without running anything.
 { "grep": "error\\[", "context": 2, "max_lines": 50 }
 ```
 
-Defaults to the latest run. It takes `run_id`, `grep` (a regular expression), `context`, `head`, `tail` and `max_lines`. Saved runs are also MCP resources (`machinestream://runs/<id>`).
+Defaults to the newest run of this session or its checkout. It takes `run_id`, `grep` (a regular expression), `context`, `head`, `tail` and `max_lines`. Saved runs are also MCP resources (`machinestream://runs/<id>`).
 
 ### `last_green`
 
@@ -248,7 +252,7 @@ This command last passed 47 s ago (state 6273c587ef). Changed since: src/discoun
 
 `last_green` shows that state, what passed on it, and every file that is different now. With `diff: true` it returns the changes themselves. It picks the newest state on which the commands that fail now passed: a state that only a formatter passed on is no way back from a failing test. Read-only, local and free.
 
-<sub>Arguments: `diff`, `state` (a kept state, by its id), `command` (the last state this command passed on), `max_lines`.</sub>
+<sub>Arguments: `cwd` (required), `diff`, `state` (a kept state, by its id), `command` (the last state this command passed on), `max_lines`.</sub>
 
 ### `restore_last_green`
 
@@ -267,7 +271,7 @@ Files that were changed since are changed back, new ones are taken out, and dele
 
 You can do the same yourself with `machinestream-mcp last-green`. Only checks that this program ran remotely count: one that ran on your machine instead keeps nothing. Over HTTP the two tools are not offered.
 
-<sub>Arguments: `state` and `command`, as above, and `undo`.</sub>
+<sub>Arguments: `cwd` (required), `state` and `command`, as above, and `undo`.</sub>
 
 ### `proof`
 
@@ -315,7 +319,7 @@ gh pr create --title "Add taxes" --body "$(machinestream-mcp proof --markdown)"
 
 It ends with 0 when some check passed on the commit and none failed, with 1 when not, and with 2 when nobody can say.
 
-<sub>Arguments: `commit` (an id, a branch or a tag; by default the commit that is checked out).</sub>
+<sub>Arguments: `cwd` (required), `commit` (an id, a branch or a tag; by default the commit that is checked out).</sub>
 
 ### `bisect`
 
@@ -355,7 +359,7 @@ It passes on bdd78a1abe (Offer gift wrap). Run again on both, it came out the sa
 
 It ends with 0 when it found a commit. It ends with 1 when it has none to name: the check passes there, it never passed, or it comes out in two ways on the same files. It ends with 2 when it could not look. The narrower the command, the sooner it knows: one test file rather than the whole suite. Each run is billed as any check is.
 
-<sub>Arguments: `command` (required), `cwd`, `good` (a commit it passed on, such as the last release; without one, it is looked for), `bad` (a commit it fails on; by default the one that is checked out), `with`, `timeout_seconds` (on each commit).</sub>
+<sub>Arguments: `command` and `cwd` (required), `good` (a commit it passed on, such as the last release; without one, it is looked for), `bad` (a commit it fails on; by default the one that is checked out), `with`, `timeout_seconds` (on each commit).</sub>
 
 ### On every push
 
@@ -460,7 +464,7 @@ Every check result carries a `billing` block with an estimate (`credits_estimate
 
 ## When a check is not run remotely
 
-MachineStream is built around one rule: give back the same exit code, the same passes and failures and the same output your machine would. When the service cannot promise that, it does not guess. The result says `ran: false`, gives the reason in plain words, and says which command to run locally. That happens when, for example:
+MachineStream is built around one rule: give back the same exit code, the same passes and failures and the same output your machine would. When the service cannot promise that, it does not guess. The result says that it did not run, gives the reason in plain words, and says which command to run locally. That happens when, for example:
 
 - the command is not a shape the service takes, or it would change your source files;
 - the project needs a tool version or environment the service cannot match;
@@ -506,7 +510,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | `MACHINESTREAM_API_KEY` | Your account's API key. `CONTEXTSTREAM_API_KEY` works too. Without either, the saved login is used. |
 | `MACHINESTREAM_API_URL` | API base URL (default `https://api.contextstream.io`). `CONTEXTSTREAM_API_URL` works too. |
 | `MACHINESTREAM` | `off` keeps the checks Claude Code types on this machine, `on` sends them however quick they were here. In front of one command, or in the environment, where `off` also keeps the machine from getting ready before a check. Your agent can still call `check`. |
-| `MACHINESTREAM_ROOT` | The checkout checks are about, for clients that do not start servers in the project folder. Same as `--root`. |
+| `MACHINESTREAM_ROOT` | The checkout that calls are about when they do not say it, for clients whose model does not know its folder. Same as `--root`. |
 | `MACHINESTREAM_LOCAL_FALLBACK` | `1` lets the server run a turned-away command on this machine. Off by default, and always off over HTTP. |
 | `MACHINESTREAM_LAST_GREEN` | `off` keeps no states that passed, and leaves out `last_green`, `restore_last_green` and `proof`. |
 | `MACHINESTREAM_PREPARE` | `off` never has the machine get ready before a check. |

@@ -93,7 +93,7 @@ pub fn last_passed_text(last: &LastPassed, reader: Reader, now: DateTime<Utc>) -
     }
     let changed = last.changed.iter().map(|path| path_text(path));
     let next = match reader {
-        Reader::Agent => " last_green with diff: true shows these changes. restore_last_green undoes them all, when the user agrees.".to_string(),
+        Reader::Agent => " With the same `cwd`, last_green shows these changes (diff: true) and restore_last_green undoes them all, when the user agrees.".to_string(),
         Reader::Person => format!("\nSee the changes: {0} last-green diff. Go back: {0} last-green restore.", called()),
     };
     format!(

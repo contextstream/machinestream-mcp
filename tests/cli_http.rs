@@ -592,6 +592,21 @@ async fn http_keeps_sessions_inside_the_allowed_folders_and_never_runs_locally()
         assert!(text.contains("outside the folders"), "{text}");
     }
 
+    // Several commands run in the folder of the call, and in those below it.
+    std::fs::create_dir(web.join("src")).unwrap();
+    let several = json!({"cwd": "web", "checks": [
+        "fixture echo x", {"command": "fixture echo y", "cwd": "src"}]});
+    let there = server
+        .call(&session, None, None, "check_parallel", several)
+        .await;
+    let checks = &there["result"]["structuredContent"]["checks"];
+    assert_eq!(checks[0]["cwd"], "web", "{there}");
+    assert_eq!(checks[1]["cwd"], "web/src", "{there}");
+    let text = there["result"]["content"][0]["text"].as_str().unwrap();
+    let project = sandbox.project.canonicalize().unwrap();
+    let checkout = format!("Checkout: {}", project.display());
+    assert!(text.contains(&checkout), "{text}");
+
     // Even with the local fallback switched on, a caller over HTTP never gets a command
     // run on the server's own machine.
     let refused = server

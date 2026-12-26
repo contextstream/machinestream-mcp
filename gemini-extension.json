@@ -1,6 +1,6 @@
 {
   "name": "machinestream",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Your agent's tests, type checks, linters and builds, run remotely on the exact state of your checkout.",
   "mcpServers": {
     "machinestream": {

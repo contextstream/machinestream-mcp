@@ -9,6 +9,7 @@ use mcp_tools::domains::remote_checks::local_languages;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::checkouts;
 use crate::config::{self, KeySource, Settings};
 use crate::engine::Engine;
 use crate::first_check;
@@ -428,7 +429,14 @@ impl Status {
         if !self.recent.is_empty() {
             lines.push("Recent runs, each on the files as they were then:".to_string());
             let now = chrono::Utc::now();
+            // Those of every project are kept together, and somebody may take one for their own.
+            let own = checkouts::top_of(&self.checkout.folder).unwrap_or_default();
             for run in &self.recent {
+                let is_own = run.checkout.is_empty() || Path::new(&run.checkout) == own;
+                let there = match is_own {
+                    true => String::new(),
+                    false => format!(" in {}", run.checkout),
+                };
                 let timing = run
                     .seconds
                     .map(|seconds| format!(" in {}", seconds_text(seconds)))
@@ -441,7 +449,7 @@ impl Status {
                 let of =
                     commit.map(|id| format!(" on commit {}{with}", id.get(..10).unwrap_or(id)));
                 lines.push(format!(
-                    "- {}{}: {}{timing}{}, {} (run {})",
+                    "- {}{}{there}: {}{timing}{}, {} (run {})",
                     one_line(&run.command, 80),
                     of.unwrap_or_default(),
                     run.result_word(),
@@ -518,6 +526,7 @@ impl Status {
                 "seconds": run.seconds,
                 "cached": run.cached,
                 "where": run.place,
+                "checkout": run.checkout,
                 "age": age_text(&run.started_at, now),
             })).collect::<Vec<_>>(),
             "next_step": self.next_step(),
@@ -729,6 +738,8 @@ mod tests {
             command: "cargo   test\n --all".into(),
             cwd: String::new(),
             repo: "demo".into(),
+            checkout: "/home/x/demo".into(),
+            process: 0,
             started_at: chrono::Utc::now().to_rfc3339(),
             ran: true,
             place: "remote".into(),
@@ -743,7 +754,7 @@ mod tests {
         }];
         let text = status.text();
         assert!(
-            text.contains("- cargo test --all: failed (exit 101) in 3.9 s, 0 s ago (run 20260101-000000-abcd)"),
+            text.contains("- cargo test --all in /home/x/demo: failed (exit 101) in 3.9 s, 0 s ago (run 20260101-000000-abcd)"),
             "{text}"
         );
         assert_eq!(

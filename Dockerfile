@@ -22,7 +22,7 @@ COPY --from=build /src/target/release/machinestream-mcp /usr/local/bin/machinest
 USER machinestream
 WORKDIR /workspace
 # With no arguments the server speaks MCP on stdin and stdout:
-#   docker run -i --rm -e MACHINESTREAM_API_KEY -v "$PWD":/workspace machinestream-mcp
+#   docker run -i --rm -e MACHINESTREAM_API_KEY -v "$PWD":"$PWD" -w "$PWD" machinestream-mcp
 # Over HTTP, for container platforms and cloud agents (see docs/marketplaces.md):
 #   docker run --rm -p 8808:8808 -v "$PWD":/workspace machinestream-mcp \
 #     serve --http 0.0.0.0:8808 --root /workspace --allowed-host mcp.example.com

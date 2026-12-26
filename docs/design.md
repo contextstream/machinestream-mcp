@@ -31,7 +31,7 @@ src/
   server.rs      the MCP surface: tools, resources, the prompt, instructions
   check.rs       one or several commands against one snapshot; turned-away answers; local fallback
   checkouts.rs   which checkout a folder is in, and which one a call is about
-  client_folders.rs the folders a client has, asked with each call
+  client_folders.rs the folders a client has, asked when a call leaves it open
   format.rs      result text and its structured form; output bounding; run_output selection
   runlog.rs      saved runs (output and record), pruning
   green.rs       the states that passed: keeping them, comparing with them, going back to one
@@ -103,15 +103,17 @@ Cancelling the MCP request drops the run's future, which closes its stream.
 
 ## Which checkout a call is about
 
-A client starts this server once, in the folder a session starts in. The agent may move on after that, into a worktree where all its changes are, and most clients say nothing of it. A check of the first folder would then pass for files that nobody changed. That is worse than no answer, so the folder of each call comes from whoever knows best (`checkouts.rs`):
+A client starts this server once, in the folder a session starts in. The agent may move on after that, into a worktree where all its changes are, or be one of several that each have a worktree of their own. A check of the first folder would then pass for files that nobody changed, which is worse than no answer. So (`checkouts.rs`):
 
-1. the call itself, whose `cwd` may be an absolute path;
-2. the client. It is asked for its folders with each call, what the protocol calls roots (`client_folders.rs`). Claude Code lists the folder its session is in at that moment first, so that is followed. Other clients list the folders that are open, and then the one this server was started in stays, when it is one of them. In the newest protocol a server asks nothing by itself: the call is answered with the question (`input_required`), and the client makes it again with the answer. A client that does not is not asked any more. Codex has no roots and says beside each call where it comes from (`sandboxCwd`), to a server that lists `codex/sandbox-state-meta` among its experimental capabilities;
-3. the folder this server was started in. When somebody named it (`--root`, `MACHINESTREAM_ROOT`), only a worktree of its repository takes its place. Some clients start the server of a plugin in the plugin's own folder, which is no project of anybody. Then nothing is known from the start: a call that nobody placed runs nothing, and to a client that can neither list its folders nor say them beside a call, the tools name `cwd` as required.
+**The call says it.** `cwd` is a required argument: the absolute path of the folder the agent works in. Its model knows that, because clients tell it, each agent of a session its own folder. Nobody else knows it for sure. Claude Code locks the worktree that it makes for an agent, but not one that a hook of the user made, nor that of an agent that goes on later, and the locks are those of the project the session was in then. Its calls carry nothing that tells an agent from its session.
 
-Agents of a session that have a worktree of their own are the hard case, because their calls look like those of the session and bring its folder. Claude Code locks such a worktree, and the lock says what for and names its process, which is the one that started this server. So while there are any, a call has to say its folder, and one that does not is told so and runs nothing. Where the repository has more than one checkout, whatever the client, the result names the one it is about.
+**In doubt nothing runs.** A client may let its model leave the argument out, or it is a relative path. Codex says beside each call where it comes from (`sandboxCwd`), to a server that lists `codex/sandbox-state-meta` among its experimental capabilities. In Claude Code, such a call is refused, and in other clients when the repository has more than one checkout, however it is kept: a bare one, a submodule, a git folder that lies apart. Otherwise it is about the folder the client has open, or the one this server was started in. A folder that somebody named for the server (`--root`) is meant for such calls.
 
-A call reaches the worktrees of the session's repository, and the checkouts inside the session's folder or one that the client lists. Other repositories are refused: whoever lets an agent use the tool in one project has said nothing of the others.
+**Nothing falls back.** A folder that is not there is an error, wherever it was named: in the call, by the client, or because the one this server was started in is gone. A relative path that leads into another repository is judged as the absolute one is. And paths are compared where their links lead.
+
+**The result names the checkout**, in its second line, also when nothing came of it.
+
+A call reaches the repository the session was started in and the folders that its client has, or had earlier in the session, since an agent may still be at work there. Other repositories are refused: whoever lets an agent use the tool in one project has said nothing of the others. To know those folders, the client is asked, when the answer decides something (`client_folders.rs`; the protocol calls them roots). In the newest protocol a server asks nothing by itself: the call is answered with the question (`input_required`), and the client makes it again with the answer. One that does not answer gets no further than the repository it started in. A client may also start the server of a plugin in the plugin's own folder, which is no project of anybody. Then the call alone decides.
 
 ## What an agent reads
 
@@ -172,6 +174,8 @@ Other clients can change a command in a hook as well, but run it in a sandbox wi
 **Output is bounded, and never lost.** A result carries a tail (200 lines for a failing command, 30 for a passing one, a few per command in a parallel call, all adjustable) and the path of the full log. `run_output` reads the rest.
 
 **What is kept is what was checked.** A state that passed is the very snapshot the check was sent with, not a second look at the checkout after the run: somebody may have edited it meanwhile. It is the tree of the commit and the changed files on top of it, so it needs the commit but takes little room. The results of commands are matched word for word, without a `2>&1` or a `tail` at the end, which only shape what is shown. Nothing here knows what a command does, so a state counts as a way back only for the commands that passed on it.
+
+**A worktree is told from the one before it.** Agents make worktrees, remove them and make new ones by the same name, on a branch of the same name. The states that were kept in the first one are not offered in the second: git writes a file once when it makes a worktree, and its time is noted with each state. What passed as it was committed still counts.
 
 **Going back cannot lose work.** The rule is that no file is overwritten or deleted unless a copy of its present content was kept first. So the checkout is snapshotted and kept before anything is touched; a file whose content on disk is not what that copy holds is left alone and named (a withheld file, one git ignores, a change git was told not to see); and a file written to in the last moment stops the whole restore. New files are made ready in a folder of their own, so a filter that fails or a full disk ends it before the checkout is touched, and then they change places with the old ones, all of them or none. Git's own index, refs, objects and stash are never written.
 

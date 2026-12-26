@@ -240,7 +240,9 @@ pub struct Line {
 
 impl Line {
     pub async fn of(repo: &Repo, head: Head, index: &Index) -> Self {
-        let elsewhere = |then: &Head| then.branch.is_none() || then.branch != head.branch;
+        let elsewhere = |then: &Head| {
+            then.branch.is_none() || then.branch != head.branch || then.made != head.made
+        };
         let asked = index.states.iter().any(|state| elsewhere(&state.head))
             || index.seen.iter().any(|seen| elsewhere(&seen.head));
         let history = if asked && head.commit.is_some() {
@@ -255,15 +257,25 @@ impl Line {
     /// another name for the same commit. A commit in the history belongs to it too, with the
     /// changes on top of it only when there is no branch to go by: another branch's
     /// uncommitted work is not this one's.
+    ///
+    /// Of a worktree that was here before this one, only what was committed belongs to it: the
+    /// rest went when that one was removed.
     pub fn holds(&self, then: &Head, clean: bool) -> bool {
-        let both_named = then.branch.is_some() && self.head.branch.is_some();
-        if both_named && then.branch == self.head.branch {
-            return true;
+        let is_this_commit = then.commit.is_some() && then.commit == self.head.commit;
+        let is_known =
+            || (then.commit.as_ref()).is_some_and(|commit| self.history.contains(commit));
+        if !self.is_here(then) {
+            return clean && (is_this_commit || is_known());
         }
-        then.commit.as_ref().is_some_and(|commit| {
-            Some(commit) == self.head.commit.as_ref()
-                || ((clean || !both_named) && self.history.contains(commit))
-        })
+        let both_named = then.branch.is_some() && self.head.branch.is_some();
+        (both_named && then.branch == self.head.branch)
+            || is_this_commit
+            || ((clean || !both_named) && is_known())
+    }
+
+    /// Whether what was seen at `then` was seen in this very checkout, as far as anybody said.
+    fn is_here(&self, then: &Head) -> bool {
+        then.made.is_none() || then.made == self.head.made
     }
 
     fn state(&self, state: &State) -> bool {
@@ -374,11 +386,12 @@ impl Index {
         self.states.extend(before);
     }
 
-    /// The files the last restore replaced, unless they are what is there `now`.
-    pub fn to_undo(&self, now: &str) -> Option<&State> {
+    /// The files the last restore replaced here, unless they are what is there `now`.
+    pub fn to_undo(&self, now: &str, line: &Line) -> Option<&State> {
         self.states
             .iter()
             .filter(|state| state.left_at.is_some() && state.tree != now)
+            .filter(|state| line.is_here(&state.head))
             .max_by(|a, b| a.left_at.cmp(&b.left_at))
     }
 

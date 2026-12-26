@@ -57,8 +57,10 @@ The image runs the stdio server by default:
 
 ```sh
 docker build -t machinestream-mcp .
-docker run -i --rm -e MACHINESTREAM_API_KEY -v "$PWD":/workspace machinestream-mcp
+docker run -i --rm -e MACHINESTREAM_API_KEY -v "$PWD":"$PWD" -w "$PWD" machinestream-mcp
 ```
+
+The checkout has the same path in the container as outside, because an agent names the folder it works in by the path that it knows.
 
 and the HTTP server with arguments:
 

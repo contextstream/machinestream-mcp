@@ -1,18 +1,26 @@
 //! Checkouts on this machine: which one a folder is in, and which one a call of a tool is about.
 //!
-//! A server runs in the folder its session was started in, and the agent may have moved on since,
-//! into a worktree where all its changes are. A check of the first folder would then pass for
-//! files that nobody changed. So the folder comes from whoever knows best: the call itself
-//! (`cwd`), then the client, which is asked with each call or says it beside it (Codex), then the
-//! folder this server was started in. Agents of a session may work in worktrees of their own.
-//! Nobody can tell their calls from those of the session, and a call is then asked to say.
+//! A server runs in the folder its session was started in. The agent may have moved on since,
+//! into a worktree where all its changes are, or be one of several that each have a worktree of
+//! their own. A check of the first folder would then pass for files that nobody changed. Only
+//! whoever calls knows where it works, so a call says it (`cwd`). For one that does not, there is
+//! what the client says, when that leaves no doubt. In doubt nothing runs.
 //!
-//! A call reaches the checkouts of the session's repository, and those inside its folder or one that
-//! its client lists, and no others: whoever allows the tool in one project allows it there.
+//! A call reaches the repositories and folders of its session, and no others: whoever allows the
+//! tool in one project allows it there.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+/// `path` as it leads there without links. Windows writes such a path in a form that few programs
+/// take, so there it gets its usual one.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    let real = path.canonicalize().ok()?;
+    let usual = real.to_str().and_then(|real| real.strip_prefix(r"\\?\"));
+    let usual = usual.filter(|usual| !usual.starts_with("UNC"));
+    Some(usual.map(PathBuf::from).unwrap_or(real))
+}
 
 /// The top folder of the checkout `folder` is in.
 pub fn checkout_of(folder: &Path) -> Option<&Path> {
@@ -21,20 +29,41 @@ pub fn checkout_of(folder: &Path) -> Option<&Path> {
         .find(|folder| folder.join(".git").exists())
 }
 
+/// The top folder of the checkout `folder` is in, as it leads there without links.
+pub fn top_of(folder: &Path) -> Option<PathBuf> {
+    checkout_of(&canonical(folder)?).map(Path::to_path_buf)
+}
+
+/// The git folder of the checkout at `top`. A linked worktree has one of its own, inside that of
+/// its repository.
+fn git_folder(top: &Path) -> Option<PathBuf> {
+    let git = top.join(".git");
+    match std::fs::read_to_string(&git) {
+        Ok(text) => Some(top.join(text.strip_prefix("gitdir:")?.trim())),
+        Err(_) => Some(git),
+    }
+}
+
+/// The git folder of the repository that the linked worktree with the git folder `own` is of.
+fn shared_by(own: &Path) -> Option<PathBuf> {
+    let shared = std::fs::read_to_string(own.join("commondir")).ok()?;
+    Some(own.join(shared.trim()))
+}
+
 /// The git folder of the repository that has the checkout at `top`: the same one for all its
 /// worktrees.
 pub fn repository_of(top: &Path) -> Option<PathBuf> {
-    let git = top.join(".git");
-    // A linked worktree has a file there, which names a folder in the main one's.
-    let folder = match std::fs::read_to_string(&git) {
-        Ok(text) => top.join(text.strip_prefix("gitdir:")?.trim()),
-        Err(_) => git,
-    };
-    let common = match std::fs::read_to_string(folder.join("commondir")) {
-        Ok(text) => folder.join(text.trim()),
-        Err(_) => folder,
-    };
-    common.canonicalize().ok()
+    let own = git_folder(top)?;
+    canonical(&shared_by(&own).unwrap_or(own))
+}
+
+/// When the linked worktree at `top` was made. It tells one from another that was removed, and had
+/// the same place and the same name. Git writes that file once.
+pub fn made_at(top: &Path) -> Option<String> {
+    let written = std::fs::metadata(git_folder(top)?.join("commondir")).ok()?;
+    let since = std::time::SystemTime::UNIX_EPOCH;
+    let made = written.modified().ok()?.duration_since(since).ok()?;
+    Some(made.as_nanos().to_string())
 }
 
 /// The main checkout of the repository whose linked worktree `top` is.
@@ -49,43 +78,28 @@ pub fn main_checkout(top: &Path) -> Option<PathBuf> {
     Some(main.to_path_buf())
 }
 
-/// The linked worktrees of a repository that are still there, each with the name git has for it.
-fn worktrees_of(repository: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> {
-    let entries = std::fs::read_dir(repository.join("worktrees"));
-    entries.into_iter().flatten().flatten().filter_map(|entry| {
-        let entry = entry.path();
-        let git = std::fs::read_to_string(entry.join("gitdir")).ok()?;
-        let top = Path::new(git.trim()).parent()?.canonicalize().ok()?;
-        Some((entry, top))
-    })
-}
-
 /// Whether the repository of the checkout at `top` has another checkout on this machine.
-pub fn has_others(top: &Path) -> bool {
-    let is_another =
-        |(_, other): (PathBuf, PathBuf)| top.canonicalize().is_ok_and(|top| top != other);
-    main_checkout(top).is_some()
-        || repository_of(top).is_some_and(|repository| worktrees_of(&repository).any(is_another))
-}
-
-/// Who holds a worktree, by the lock that Claude Code puts on it: a session that moved into it,
-/// or an agent of a session that got it as its own. And the process that is.
-fn holder(lock: &str) -> Option<(Holder, u32)> {
-    let lock = lock.trim();
-    let holder = match lock.split_whitespace().take(2).collect::<Vec<_>>()[..] {
-        ["claude", "session"] => Holder::Session,
-        ["claude", "agent"] => Holder::Agent,
-        _ => return None,
+fn has_others(top: &Path) -> bool {
+    let Some(repository) = repository_of(top) else {
+        return false;
     };
-    let process = lock.rsplit_once("(pid ")?.1;
-    let end = process.find(|c: char| !c.is_ascii_digit())?;
-    Some((holder, process[..end].parse().ok()?))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Holder {
-    Session,
-    Agent,
+    // The first checkout stands in no list, and only a bare repository has none.
+    let says_bare = |file: &str| {
+        let text = std::fs::read_to_string(repository.join(file)).unwrap_or_default();
+        text.lines()
+            .any(|line| line.replace(' ', "").trim() == "bare=true")
+    };
+    let is_linked = git_folder(top).and_then(|own| shared_by(&own)).is_some();
+    if is_linked && !says_bare("config") && !says_bare("config.worktree") {
+        return true;
+    }
+    let listed = std::fs::read_dir(repository.join("worktrees"));
+    let mut others = listed.into_iter().flatten().flatten().filter_map(|entry| {
+        // Newer versions of git may write the path as it leads from there.
+        let git = std::fs::read_to_string(entry.path().join("gitdir")).ok()?;
+        canonical(&entry.path().join(git.trim()))
+    });
+    others.any(|git| git.parent() != Some(top))
 }
 
 /// Where Codex says that a call comes from. It says it to a server whose capabilities have
@@ -96,70 +110,44 @@ pub fn said_by_codex(meta: &serde_json::Map<String, Value>) -> Option<PathBuf> {
         Ok(url) if url.scheme() == "file" => url.to_file_path().ok()?,
         _ => PathBuf::from(folder),
     };
-    // It may be at work on another machine.
-    (path.is_absolute() && path.is_dir()).then_some(path)
+    path.is_absolute().then_some(path)
 }
 
 /// See [`said_by_codex`].
 pub const CODEX_SAYS_WHERE: &str = "codex/sandbox-state-meta";
+
+/// What a client says of where its session is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Said {
+    /// It has folders to list, and was not asked for them yet.
+    NotYet,
+    /// It was asked, and did not answer in time.
+    NoAnswer,
+    /// The folder that this very call comes from.
+    From(PathBuf),
+    /// The folders it has.
+    Has(Vec<PathBuf>),
+    #[default]
+    Nothing,
+}
 
 /// What there is to know a session by, when one of its calls comes in.
 #[derive(Debug, Clone, Default)]
 pub struct Known {
     /// The folder the server was started in. `None` where nobody said.
     pub started: Option<PathBuf>,
+    /// The repository that folder was in then. By now it may be gone.
+    pub repository: Option<PathBuf>,
     /// Whether somebody named that folder for the server, and did not just start it there.
     pub is_named: bool,
-    /// The folders its client says it has.
-    pub said: Vec<PathBuf>,
-    /// Whether the first of them is where the session is, and goes with it. Other clients list
-    /// the folders that are open.
-    pub is_followed: bool,
-}
-
-impl Known {
-    /// Where the client says the session is, when that is not where it was started. `first` is
-    /// the checkout it was started in.
-    fn moved(&self, first: Option<&Path>) -> Option<PathBuf> {
-        let said: Vec<&PathBuf> = self.said.iter().filter(|said| said.is_dir()).collect();
-        let is_in_first = |folder: &Path| first.is_some() && top_of(folder).as_deref() == first;
-        if self.is_followed {
-            let now = *said.first()?;
-            // Whoever named a folder meant that one. A worktree of its repository still is it.
-            let repository = |top: Option<&Path>| top.and_then(repository_of);
-            let is_of_it = || {
-                let theirs = repository(top_of(now).as_deref());
-                theirs.is_some() && theirs == repository(first)
-            };
-            if self.is_named && (is_in_first(now) || !is_of_it()) {
-                return None;
-            }
-            let started = self.started.as_ref()?.canonicalize().ok();
-            return (started != now.canonicalize().ok()).then(|| now.clone());
-        }
-        if self.is_named || said.iter().any(|folder| is_in_first(folder)) {
-            return None;
-        }
-        let in_a_checkout = said.iter().find(|folder| top_of(folder).is_some());
-        in_a_checkout
-            .or(said.first())
-            .map(|folder| (*folder).clone())
-    }
-}
-
-/// Where a session is, before one of its calls says anything.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Session {
-    /// The folder it was started in. `None` where nobody said.
-    started: Option<PathBuf>,
-    /// The checkout that folder is in.
-    first: Option<PathBuf>,
-    /// The folder it is in now, when that is another one.
-    now: Option<PathBuf>,
-    /// The worktrees in which agents of it work.
-    agents: Vec<PathBuf>,
-    /// The folders its client lists: its own, and those somebody opened or added to it.
-    listed: Vec<PathBuf>,
+    pub said: Said,
+    /// Its first folder is where the session is at the moment. Other clients list the folders that
+    /// are open.
+    pub is_claude_code: bool,
+    /// The folders its client said with earlier calls.
+    pub before: Vec<PathBuf>,
+    /// The only folders that calls may reach, for a server that several accounts share.
+    pub within: Option<Vec<PathBuf>>,
 }
 
 /// The folder a call is about.
@@ -168,162 +156,268 @@ pub struct Here {
     pub root: PathBuf,
     /// What is left of the call's `cwd` from there.
     pub cwd: Option<String>,
-    /// Whether that is another checkout than the one the session was started in.
-    pub is_elsewhere: bool,
 }
 
-impl Session {
-    /// The session that is `known` so far. `is_client` says whether a process is its client.
-    pub fn new(known: Known, is_client: impl Fn(u32) -> bool) -> Self {
-        let first = known.started.as_deref().and_then(top_of);
-        let mut session = Self {
-            // Nobody has to have said where it started, for the client to say where it is.
-            now: match &known.started {
-                Some(_) => known.moved(first.as_deref()),
-                None => known.said.iter().find(|said| said.is_dir()).cloned(),
-            },
-            started: known.started,
-            first,
-            agents: Vec::new(),
-            listed: known.said,
-        };
-        let own = session.own().and_then(top_of);
-        let Some(repository) = own.as_deref().and_then(repository_of) else {
-            return session;
-        };
-        let mut sessions = Vec::new();
-        for (entry, top) in worktrees_of(&repository) {
-            let lock = std::fs::read_to_string(entry.join("locked")).unwrap_or_default();
-            match holder(&lock).filter(|(_, process)| is_client(*process)) {
-                Some((Holder::Session, _)) => sessions.push(top),
-                Some((Holder::Agent, _)) => session.agents.push(top),
-                None => {}
-            }
+impl Here {
+    /// The same folder, for a tool that looks at the folder itself.
+    pub fn itself(self) -> Self {
+        let folder = self.cwd.as_ref().map(|cwd| self.root.join(cwd));
+        Self {
+            root: folder
+                .and_then(|folder| canonical(&folder))
+                .unwrap_or(self.root),
+            cwd: None,
         }
-        // For a client that did not say where it is. Several sessions may live in one process,
-        // and then nobody knows which one this is.
-        if session.listed.is_empty() {
-            match sessions.len() {
-                0 | 1 => session.now = sessions.pop().filter(|now| Some(now) != own.as_ref()),
-                _ => session.agents.extend(sessions),
-            }
+    }
+}
+
+/// Why a call has no folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unplaced {
+    /// The client has to be asked for its folders first.
+    Ask,
+    /// What to tell whoever called.
+    No(String),
+}
+
+impl From<String> for Unplaced {
+    fn from(why: String) -> Self {
+        Self::No(why)
+    }
+}
+
+/// The end of an answer to a call that does not say where it comes from.
+const SAY_WHERE: &str = "Call it again with `cwd`: the absolute path of the folder you work in";
+
+fn unclear(why: &str) -> Unplaced {
+    Unplaced::No(format!("{why}. {SAY_WHERE}"))
+}
+
+/// Where `folder` is, when it is one on this machine.
+fn there(folder: &Path) -> Option<PathBuf> {
+    let real = canonical(folder)?;
+    (folder.is_absolute() && real.is_dir()).then_some(real)
+}
+
+/// Where the client says the session is now.
+fn now_in(folder: &Path) -> Result<PathBuf, Unplaced> {
+    there(folder).ok_or_else(|| {
+        let folder = folder.display();
+        unclear(&format!(
+            "the client works in {folder}, and there is no such folder on this machine"
+        ))
+    })
+}
+
+impl Known {
+    /// A session whose server starts in `folder`, now.
+    pub fn new(folder: Option<PathBuf>) -> Self {
+        let started = folder.map(|folder| std::path::absolute(&folder).unwrap_or(folder));
+        let top = started.as_deref().and_then(top_of);
+        Self {
+            repository: top.as_deref().and_then(repository_of),
+            started,
+            ..Self::default()
         }
-        session.agents.sort();
-        session
     }
 
-    /// The folder it is in, as far as anybody said.
-    fn own(&self) -> Option<&Path> {
-        self.now.as_deref().or(self.started.as_deref())
+    /// The folder a call is about that says `cwd`. `is_there`: it has to be there now, and not only
+    /// in the commit that the call is about.
+    pub fn here(&self, cwd: Option<&str>, is_there: bool) -> Result<Here, Unplaced> {
+        let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty());
+        let path = match cwd.map(|cwd| (cwd, absolute(cwd))) {
+            Some((_, Some(path))) => path,
+            // It starts where the call comes from.
+            Some((cwd, None)) => self.own_beyond_doubt()?.join(cwd),
+            None => self.own_beyond_doubt()?,
+        };
+        let real = real(&path).unwrap_or(path);
+        let (name, top) = (real.display(), checkout_of(&real));
+        let is_missing = !real.is_dir() && (is_there || real.exists());
+        // Nobody on the network is told what else is on this machine.
+        if (self.within.is_some() || !is_missing) && !self.reaches(&real, top)? {
+            return Err(Unplaced::No(match (&self.within, top) {
+                (Some(_), _) => format!("{name} is outside the folders this server allows"),
+                (None, Some(_)) => format!(
+                    "{name} is in another repository than this session, and a call stays in the session's. Do without this tool there"
+                ),
+                (None, None) => {
+                    format!("{name} is in no checkout, and outside the folders of this session")
+                }
+            }));
+        }
+        if is_missing {
+            let started = self.started.as_deref().filter(|_| self.within.is_none());
+            let started = started.and_then(there).map_or_else(String::new, |started| {
+                format!(" (this server was started in {})", started.display())
+            });
+            return Err(Unplaced::No(format!("there is no folder {name}{started}")));
+        }
+        if let Some(top) = top.filter(|top| repository_of(top).is_none()) {
+            let top = top.display();
+            return Err(Unplaced::No(format!(
+                "{top} is no checkout any more: its .git leads nowhere"
+            )));
+        }
+        // A session that started in a folder of the checkout stays there.
+        let own = self.started.as_deref().and_then(there);
+        let own = own.filter(|own| top.is_some() && checkout_of(own) == top);
+        let root = own.unwrap_or_else(|| top.unwrap_or(&real).to_path_buf());
+        Ok(Here {
+            cwd: way(&root, &real),
+            root,
+        })
     }
 
     /// The folder of a call that says nothing of one, for an answer that holds anywhere.
-    pub fn here_as_far_as_known(&self) -> Option<Here> {
-        self.own().map(|own| self.in_own(own, None))
-    }
-
-    /// The folder a call is about that says `cwd`.
-    pub fn here(&self, cwd: Option<&str>) -> Result<Here, String> {
-        let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty());
-        if let Some((cwd, path)) = cwd.and_then(|cwd| Some((cwd, absolute(cwd)?))) {
-            return self.named(cwd, &path);
-        }
-        let own = self.own().ok_or(
-            "the client did not say which project it is about. Call it again with `cwd`: the absolute path of the folder you work in",
-        )?;
-        if !self.agents.is_empty() {
-            return Err(format!(
-                "agents of this session work in worktrees of their own, and the call does not say which checkout it is about. Call it again with `cwd`: the absolute path of the folder you work in (the session itself is in {})",
-                own.display()
-            ));
-        }
-        // It may lead into a checkout of its own, such as a worktree inside this one.
-        let there = cwd.and_then(|cwd| own.join(cwd).canonicalize().ok());
-        if let Some(there) = there.as_deref() {
-            if let Some(top) = checkout_of(there) {
-                if top_of(own).as_deref() != Some(top) && self.reaches(top) {
-                    return Ok(self.at(top, there));
-                }
-            }
-        }
-        Ok(self.in_own(own, cwd.map(str::to_string)))
-    }
-
-    /// The folder at `path`, which a call names as `cwd`.
-    fn named(&self, cwd: &str, path: &Path) -> Result<Here, String> {
-        let path = path
-            .canonicalize()
-            .ok()
-            .filter(|path| path.is_dir())
-            .ok_or_else(|| format!("cwd names no folder on this machine: {cwd}"))?;
-        let own = self.own();
-        let Some(top) = checkout_of(&path) else {
-            let is_inside = |own: &Path| own.canonicalize().is_ok_and(|own| path.starts_with(own));
-            if own.is_none_or(is_inside) {
-                return Ok(self.at(&path, &path));
-            }
-            return Err(format!("cwd is not inside a git checkout: {cwd}"));
+    pub fn here_as_far_as_known(&self) -> Result<Option<Here>, Unplaced> {
+        let own = match self.own() {
+            Err(Unplaced::No(_)) => self.started.clone(),
+            own => Some(own?),
         };
-        if let Some(own) = own.filter(|own| top_of(own).as_deref() == Some(top)) {
-            let from = own.canonicalize().unwrap_or_else(|_| own.to_path_buf());
-            return Ok(self.in_own(own, way(&from, &path)));
-        }
-        if !self.reaches(top) {
-            return Err(format!(
-                "cwd is in another repository than this session: {cwd}. Run the command there yourself"
-            ));
-        }
-        Ok(self.at(top, &path))
+        Ok(own.map(|root| Here { root, cwd: None }))
     }
 
-    fn in_own(&self, own: &Path, cwd: Option<String>) -> Here {
-        Here {
-            root: own.to_path_buf(),
-            cwd,
-            is_elsewhere: self.is_elsewhere(top_of(own).as_deref()),
+    /// The folder of a call that does not say it, when there is no doubt.
+    ///
+    /// Nobody can tell the calls of an agent that has a folder of its own from those of its session.
+    /// Claude Code has such agents, and tells each of them where it works, so the call can say it.
+    /// Elsewhere there is doubt where the repository has more than one checkout.
+    fn own_beyond_doubt(&self) -> Result<PathBuf, Unplaced> {
+        // Codex says it of the very call.
+        if matches!(self.said, Said::From(_)) {
+            return self.own();
+        }
+        if self.is_claude_code {
+            let why = "the call does not say which folder it is about, and an agent may have one of its own";
+            return Err(unclear(why));
+        }
+        let own = self.own()?;
+        if self.is_named || !checkout_of(&own).is_some_and(has_others) {
+            return Ok(own);
+        }
+        let why = "this repository has more than one checkout on this machine, and the call does not say which one it is about";
+        let hint = format!(
+            "which need not be the one the session is in ({})",
+            own.display()
+        );
+        Err(Unplaced::No(format!("{why}. {SAY_WHERE}, {hint}")))
+    }
+
+    /// The folder the session is in, as far as anybody said.
+    fn own(&self) -> Result<PathBuf, Unplaced> {
+        if self.is_named {
+            return self.own_of_the_named();
+        }
+        match &self.said {
+            Said::NotYet => Err(Unplaced::Ask),
+            Said::NoAnswer => Err(unclear("the client did not say where it works")),
+            Said::From(folder) => now_in(folder),
+            Said::Has(folders) => match &folders[..] {
+                [] => self.start(),
+                [now, ..] if self.is_claude_code => now_in(now),
+                _ => self.one_of(folders),
+            },
+            Said::Nothing => self.start(),
         }
     }
 
-    /// `path` in another checkout, which has its top at `top`.
-    fn at(&self, top: &Path, path: &Path) -> Here {
-        Here {
-            root: top.to_path_buf(),
-            cwd: way(top, path),
-            is_elsewhere: self.is_elsewhere(Some(top)),
+    /// The folder the server was started in.
+    fn start(&self) -> Result<PathBuf, Unplaced> {
+        let Some(started) = &self.started else {
+            let why = "the client did not say which project it is about";
+            return Err(unclear(why));
+        };
+        let gone = || format!("{}, where this server started, is gone", started.display());
+        there(started).ok_or_else(|| unclear(&gone()))
+    }
+
+    /// Whoever named a folder meant that one. A worktree of its repository still is it.
+    fn own_of_the_named(&self) -> Result<PathBuf, Unplaced> {
+        let named = self.start()?;
+        let now = match &self.said {
+            Said::NotYet if self.is_claude_code => return Err(Unplaced::Ask),
+            Said::From(now) => there(now),
+            Said::Has(folders) if self.is_claude_code => folders.first().and_then(|now| there(now)),
+            _ => None,
+        };
+        let is_it_too = |now: &PathBuf| {
+            let top = checkout_of(now);
+            top != checkout_of(&named) && top.is_some_and(|top| self.is_of_its_repository(top))
+        };
+        Ok(now.filter(is_it_too).unwrap_or(named))
+    }
+
+    /// The one of the folders open in the client that the server was started in, or the only one.
+    fn one_of(&self, folders: &[PathBuf]) -> Result<PathBuf, Unplaced> {
+        let open: Vec<PathBuf> = folders.iter().filter_map(|folder| there(folder)).collect();
+        let started = self.started.as_deref().and_then(there);
+        let is_open = |started: &PathBuf| {
+            let top = checkout_of(started);
+            let shares = |folder: &PathBuf| top.is_some() && checkout_of(folder) == top;
+            open.contains(started) || open.iter().any(shares)
+        };
+        match (started.filter(is_open), &open[..]) {
+            (Some(started), _) => Ok(started),
+            (None, [one]) => Ok(one.clone()),
+            (None, []) => Err(unclear("no folder of the client is on this machine")),
+            (None, _) => Err(unclear(
+                "the client has several folders open, and the call does not say which one it is about",
+            )),
         }
     }
 
-    /// Whether the checkout at `top` is another one than the session was started in.
-    fn is_elsewhere(&self, top: Option<&Path>) -> bool {
-        self.started.is_some() && top.is_some() && top != self.first.as_deref()
+    fn is_of_its_repository(&self, top: &Path) -> bool {
+        self.repository.is_some() && repository_of(top) == self.repository
     }
 
-    /// Whether a call may be about the checkout at `top`.
-    fn reaches(&self, top: &Path) -> bool {
-        let own = [&self.started, &self.now].into_iter().flatten();
-        let mut known = own.chain(&self.listed).peekable();
-        if known.peek().is_none() {
-            return true;
+    /// Whether a call may be about the folder `real`, in the checkout at `top`.
+    fn reaches(&self, real: &Path, top: Option<&Path>) -> Result<bool, Unplaced> {
+        if let Some(allowed) = &self.within {
+            let mut allowed = allowed.iter().filter_map(|folder| there(folder));
+            return Ok(allowed.any(|folder| real.starts_with(folder)));
         }
-        let repository = repository_of(top);
-        known.any(|folder| {
-            let is_inside = folder
-                .canonicalize()
-                .is_ok_and(|folder| top.starts_with(folder));
-            let of_it = top_of(folder).and_then(|top| repository_of(&top));
-            is_inside || (of_it.is_some() && of_it == repository)
-        })
+        if top.is_some_and(|top| self.is_of_its_repository(top)) {
+            return Ok(true);
+        }
+        let repository = top.and_then(repository_of);
+        // In that folder or the checkout it belongs to, or in another checkout of its repository
+        // or of one that is kept in there, as that of a submodule is.
+        let is_in = |folder: &Path| {
+            let Some(folder) = there(folder) else {
+                return false;
+            };
+            let own = checkout_of(&folder);
+            let holds = own.unwrap_or(&folder);
+            let is_of_it = |repository: &PathBuf| {
+                repository.starts_with(holds)
+                    || own.and_then(repository_of).as_ref() == Some(repository)
+            };
+            real.starts_with(holds) || repository.as_ref().is_some_and(is_of_it)
+        };
+        let started = self.started.as_deref();
+        if self.is_named {
+            return Ok(started.is_some_and(is_in));
+        }
+        if self.before.iter().any(|folder| is_in(folder)) {
+            return Ok(true);
+        }
+        match &self.said {
+            Said::NotYet => Err(Unplaced::Ask),
+            Said::From(folder) => Ok(is_in(folder)),
+            Said::Has(folders) if !folders.is_empty() => Ok(folders.iter().any(|one| is_in(one))),
+            Said::NoAnswer if started.is_some() => Err(Unplaced::No(
+                "the client did not say which folders it has. Call it again".into(),
+            )),
+            // Where nobody said anything of a folder, the call alone does.
+            _ => Ok(started.is_none_or(is_in)),
+        }
     }
 }
 
-/// The top folder of the checkout that a folder is in, where links lead.
-fn top_of(folder: &Path) -> Option<PathBuf> {
-    checkout_of(&folder.canonicalize().ok()?).map(Path::to_path_buf)
-}
-
-/// Whether a `cwd` says where it is by itself, and does not start in the working folder.
-pub fn is_absolute(cwd: &str) -> bool {
-    absolute(cwd.trim()).is_some()
+/// Where `path` leads, links and all. What is not there keeps its name.
+fn real(path: &Path) -> Option<PathBuf> {
+    canonical(path).or_else(|| Some(real(path.parent()?)?.join(path.file_name()?)))
 }
 
 /// The path a `cwd` stands for that does not start in the working folder.
@@ -333,6 +427,11 @@ fn absolute(cwd: &str) -> Option<PathBuf> {
         Some(rest) => Some(dirs::home_dir()?.join(rest.strip_prefix('/')?)),
         None => Some(PathBuf::from(cwd)).filter(|path| path.is_absolute()),
     }
+}
+
+/// Whether a `cwd` says where it is by itself, and does not start in the working folder.
+pub fn is_absolute(cwd: &str) -> bool {
+    absolute(cwd.trim()).is_some()
 }
 
 /// The relative path that leads from one folder to another. `None` when they are the same.
@@ -355,410 +454,481 @@ mod tests {
 
     use super::*;
 
-    const CLIENT: u32 = 4242;
-
-    /// A repository with a folder `api` in it, a worktree inside and one beside it.
+    /// A repository with a folder `api` in it, and nothing beside it yet.
     struct Desk {
         _dir: tempfile::TempDir,
+        top: PathBuf,
         main: PathBuf,
-        inside: PathBuf,
-        beside: PathBuf,
     }
 
     fn git(folder: &Path, args: &[&str]) {
         let mut git = std::process::Command::new("git");
-        let output = git
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t.example",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(args)
-            .current_dir(folder)
-            .output()
-            .unwrap();
+        for set in [
+            "user.name=t",
+            "user.email=t@t.example",
+            "init.defaultBranch=main",
+            "protocol.file.allow=always",
+        ] {
+            git.args(["-c", set]);
+        }
+        let output = git.args(args).current_dir(folder).output().unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
     }
 
-    fn repository(folder: &Path) {
+    fn repository(folder: &Path) -> PathBuf {
         std::fs::create_dir_all(folder.join("api")).unwrap();
         std::fs::write(folder.join("api/a.txt"), "a\n").unwrap();
         git(folder, &["init", "-q"]);
         git(folder, &["add", "-A"]);
         git(folder, &["commit", "-q", "-m", "start"]);
+        folder.to_path_buf()
+    }
+
+    /// Another checkout of the repository at `main`.
+    fn worktree(main: &Path, path: &Path) -> PathBuf {
+        let branch = path.file_name().unwrap().to_str().unwrap();
+        let path_text = path.to_str().unwrap();
+        git(main, &["worktree", "add", "-q", "-b", branch, path_text]);
+        path.to_path_buf()
     }
 
     impl Desk {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let top = dir.path().canonicalize().unwrap();
-            let main = top.join("shop");
-            repository(&main);
-            let (inside, beside) = (main.join(".claude/worktrees/one"), top.join("two"));
-            for (branch, path) in [("one", &inside), ("two", &beside)] {
-                let path = path.to_str().unwrap();
-                git(&main, &["worktree", "add", "-q", "-b", branch, path]);
-            }
+            let top = canonical(dir.path()).unwrap();
+            let main = repository(&top.join("shop"));
             Self {
                 _dir: dir,
+                top,
                 main,
-                inside,
-                beside,
             }
         }
 
-        fn lock(&self, worktree: &str, text: &str) {
-            let entry = self.main.join(".git/worktrees").join(worktree);
-            std::fs::write(entry.join("locked"), text).unwrap();
-        }
-
-        fn session(&self) -> Session {
-            Session::new(started_in(&self.main), |process| process == CLIENT)
+        fn session(&self) -> Known {
+            Known::new(Some(self.main.clone()))
         }
     }
 
-    fn started_in(folder: &Path) -> Known {
-        Known {
-            started: Some(folder.to_path_buf()),
-            ..Known::default()
-        }
-    }
-
-    fn found(here: Result<Here, String>) -> (PathBuf, Option<String>, bool) {
+    fn found(here: Result<Here, Unplaced>) -> (PathBuf, Option<String>) {
         let here = here.unwrap();
-        (here.root, here.cwd, here.is_elsewhere)
+        (here.root, here.cwd)
     }
 
     fn some(text: &str) -> Option<String> {
         Some(text.to_string())
     }
 
+    fn refused<T: std::fmt::Debug>(here: Result<T, Unplaced>) -> String {
+        match here {
+            Err(Unplaced::No(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn asks(here: &Result<Here, Unplaced>) -> bool {
+        matches!(here, Err(Unplaced::Ask))
+    }
+
     #[test]
-    fn a_repository_is_the_same_one_in_all_its_worktrees() {
+    fn a_repository_is_the_same_one_in_all_its_checkouts() {
         let desk = Desk::new();
-        let repository = desk.main.join(".git");
-        for top in [&desk.main, &desk.inside, &desk.beside] {
-            assert_eq!(repository_of(top).as_ref(), Some(&repository));
+        assert!(!has_others(&desk.main));
+        let beside = worktree(&desk.main, &desk.top.join("two"));
+        for top in [&desk.main, &beside] {
+            assert_eq!(repository_of(top), Some(desk.main.join(".git")));
             assert!(has_others(top));
         }
         assert_eq!(main_checkout(&desk.main), None);
-        assert_eq!(main_checkout(&desk.beside), Some(desk.main.clone()));
+        assert_eq!(main_checkout(&beside), Some(desk.main.clone()));
+        // Newer versions of git may write both paths as they lead from there.
+        let entry = desk.main.join(".git/worktrees/two");
+        std::fs::write(entry.join("gitdir"), "../../../../two/.git\n").unwrap();
+        std::fs::write(beside.join(".git"), "gitdir: ../shop/.git/worktrees/two\n").unwrap();
+        for top in [&desk.main, &beside] {
+            assert_eq!(repository_of(top), Some(desk.main.join(".git")));
+            assert!(has_others(top));
+        }
         // One that is gone is no other checkout any more.
-        let alone = desk.main.with_file_name("alone");
-        super::tests::repository(&alone);
-        assert!(!has_others(&alone));
-        let gone = desk.main.with_file_name("gone");
-        git(
-            &alone,
-            &["worktree", "add", "-q", "-b", "g", gone.to_str().unwrap()],
-        );
-        assert!(has_others(&alone));
-        std::fs::rename(&gone, desk.main.with_file_name("moved")).unwrap();
-        assert!(!has_others(&alone));
+        std::fs::rename(&beside, desk.top.join("moved")).unwrap();
+        assert!(!has_others(&desk.main));
+    }
+
+    #[test]
+    fn a_repository_may_be_kept_anywhere() {
+        let desk = Desk::new();
+        let (sub, library) = ("vendor/lib", repository(&desk.top.join("lib")));
+        let from = library.to_str().unwrap();
+        git(&desk.main, &["submodule", "add", "-q", from, sub]);
+        let sub = desk.main.join(sub);
+        assert!(!has_others(&sub));
+        let linked = worktree(&sub, &desk.top.join("lib-two"));
+        assert!(has_others(&sub) && has_others(&linked));
+        assert_eq!(repository_of(&sub), repository_of(&linked));
+
+        let apart = desk.top.join("apart");
+        std::fs::create_dir(&apart).unwrap();
+        let kept = desk.top.join("kept.git");
+        let kept_text = kept.to_str().unwrap();
+        git(&apart, &["init", "-q", "--separate-git-dir", kept_text]);
+        git(&apart, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        assert!(!has_others(&apart));
+        let linked = worktree(&apart, &desk.top.join("apart-two"));
+        assert!(has_others(&apart) && has_others(&linked));
+
+        // A bare one has no checkout of its own.
+        let bare = desk.top.join("bare.git");
+        git(&desk.top, &["clone", "-q", "--bare", from, "bare.git"]);
+        let one = worktree(&bare, &desk.top.join("one"));
+        assert!(!has_others(&one));
+        let two = worktree(&bare, &desk.top.join("two"));
+        assert!(has_others(&one) && has_others(&two));
     }
 
     #[test]
     fn a_call_is_about_the_folder_it_names() {
         let desk = Desk::new();
-        let session = desk.session();
-        let here = |cwd: &str| found(session.here(Some(cwd)));
         let main = &desk.main;
-        assert_eq!(found(session.here(None)), (main.clone(), None, false));
-        assert_eq!(here(" "), (main.clone(), None, false));
-        assert_eq!(here("api"), (main.clone(), some("api"), false));
+        let session = desk.session();
+        let here = |cwd: &str| found(session.here(Some(cwd), true));
+        assert_eq!(found(session.here(None, true)), (main.clone(), None));
+        assert_eq!(here(" "), (main.clone(), None));
+        assert_eq!(here("api"), (main.clone(), some("api")));
         // By its absolute path the same folder is the same.
-        assert_eq!(here(main.to_str().unwrap()), (main.clone(), None, false));
+        assert_eq!(here(main.to_str().unwrap()), (main.clone(), None));
         let api = main.join("api");
-        assert_eq!(
-            here(api.to_str().unwrap()),
-            (main.clone(), some("api"), false)
-        );
-        for (folder, top) in [
-            (desk.inside.clone(), &desk.inside),
-            (desk.beside.clone(), &desk.beside),
-        ] {
-            assert_eq!(here(folder.to_str().unwrap()), (top.clone(), None, true));
-            let api = folder.join("api");
-            assert_eq!(
-                here(api.to_str().unwrap()),
-                (top.clone(), some("api"), true)
-            );
+        assert_eq!(here(api.to_str().unwrap()), (main.clone(), some("api")));
+        let inside = worktree(main, &main.join(".claude/worktrees/one"));
+        let beside = worktree(main, &desk.top.join("two"));
+        for top in [inside, beside] {
+            assert_eq!(here(top.to_str().unwrap()), (top.clone(), None));
+            let api = top.join("api");
+            assert_eq!(here(api.to_str().unwrap()), (top, some("api")));
         }
-        // A relative path may lead there too.
-        assert_eq!(
-            here(".claude/worktrees/one/api"),
-            (desk.inside.clone(), some("api"), true)
-        );
-        assert_eq!(here("../two"), (desk.beside.clone(), None, true));
+        // A session that started in a folder of the checkout stays there.
+        let session = Known::new(Some(api.clone()));
+        let here = |cwd: &str| found(session.here(Some(cwd), true));
+        assert_eq!(here(main.to_str().unwrap()), (api.clone(), some("..")));
+        assert_eq!(here(api.to_str().unwrap()), (api, None));
+    }
+
+    /// An agent with a worktree of its own calls as the session does.
+    #[test]
+    fn in_doubt_a_call_has_to_say_its_folder() {
+        let desk = Desk::new();
+        let beside = worktree(&desk.main, &desk.top.join("two"));
+        let ways =
+            |known: Known| [None, Some("api"), Some("../two")].map(|cwd| known.here(cwd, true));
+        for said in [Said::Nothing, Said::Has(vec![desk.main.clone()])] {
+            let mut known = desk.session();
+            known.said = said;
+            for here in ways(known) {
+                let why = refused(here);
+                assert!(why.contains("more than one checkout"), "{why}");
+                assert!(why.contains("Call it again with `cwd`"), "{why}");
+            }
+        }
+        // In Claude Code it may even be a clone that nobody here knows of.
+        let alone = repository(&desk.top.join("alone"));
+        for said in [Said::NotYet, Said::Has(vec![alone.clone()])] {
+            let mut known = Known::new(Some(alone.clone()));
+            (known.said, known.is_claude_code) = (said, true);
+            for here in ways(known) {
+                let why = refused(here);
+                assert!(why.contains("an agent may have one of its own"), "{why}");
+                assert!(why.contains("Call it again with `cwd`"), "{why}");
+            }
+        }
+        // Codex says it of the very call.
+        let mut known = desk.session();
+        known.said = Said::From(beside.join("api"));
+        let here = |cwd: Option<&str>| found(known.here(cwd, true));
+        assert_eq!(here(None), (beside.clone(), some("api")));
+        assert_eq!(here(Some("..")), (beside.clone(), None));
+        // Whoever named a folder meant that one, but Claude Code still has agents.
+        let mut known = desk.session();
+        known.is_named = true;
+        assert_eq!(found(known.here(Some("api"), true)).0, desk.main);
+        known.is_claude_code = true;
+        known.said = Said::Has(vec![desk.main.clone()]);
+        assert!(refused(known.here(None, true)).contains("Call it again with `cwd`"));
+        // What holds anywhere is said all the same.
+        let far = known.here_as_far_as_known().unwrap().unwrap();
+        assert_eq!(far.root, desk.main);
     }
 
     #[test]
-    fn a_session_in_a_folder_of_the_checkout_starts_paths_there() {
+    fn nothing_falls_back_to_another_folder() {
         let desk = Desk::new();
-        let api = desk.main.join("api");
-        let session = Session::new(started_in(&api), |_| false);
-        let here = |cwd: &str| found(session.here(Some(cwd)));
-        assert_eq!(
-            here(desk.main.to_str().unwrap()),
-            (api.clone(), some(".."), false)
-        );
-        assert_eq!(here(api.to_str().unwrap()), (api.clone(), None, false));
-        assert_eq!(here(".."), (api.clone(), some(".."), false));
-        let there = desk.beside.join("api");
-        assert_eq!(
-            here(there.to_str().unwrap()),
-            (desk.beside.clone(), some("api"), true)
-        );
+        let session = desk.session();
+        let file = desk.main.join("api/a.txt");
+        for cwd in [
+            "../twoo",
+            "nosuch",
+            "/no/such/folder",
+            file.to_str().unwrap(),
+        ] {
+            let why = refused(session.here(Some(cwd), true));
+            assert!(why.contains("there is no folder /"), "{cwd}: {why}");
+            assert!(why.contains(desk.main.to_str().unwrap()), "{cwd}: {why}");
+        }
+        assert!(refused(session.here(Some(".."), true)).contains("this session"));
+        // A commit may have a folder that is not there now, in the same checkout.
+        let old = desk.main.join("old/api");
+        for cwd in ["old/api", old.to_str().unwrap()] {
+            let here = found(session.here(Some(cwd), false));
+            assert_eq!(here, (desk.main.clone(), some("old/api")));
+        }
+        for cwd in ["../old", "/no/such/folder"] {
+            let why = refused(session.here(Some(cwd), false));
+            assert!(why.contains("this session"), "{why}");
+        }
+        // A worktree whose repository is gone is none of the checkout it lies in.
+        let stale = desk.main.join("stale");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join(".git"), "gitdir: /no/such/folder\n").unwrap();
+        for cwd in ["stale", stale.to_str().unwrap()] {
+            let why = refused(session.here(Some(cwd), true));
+            assert!(why.contains("its .git leads nowhere"), "{why}");
+        }
+        // Where the client says the session is, there has to be something.
+        let gone = desk.top.join("gone");
+        for (said, is_claude_code) in [
+            (Said::From(gone.clone()), false),
+            (Said::Has(vec![gone.clone(), desk.main.clone()]), true),
+            (Said::Has(vec![gone]), false),
+            (Said::Has(vec!["vscode-remote://ssh/x".into()]), false),
+            (Said::NoAnswer, true),
+        ] {
+            let mut known = desk.session();
+            (known.said, known.is_claude_code) = (said, is_claude_code);
+            for cwd in [None, Some("api")] {
+                let why = refused(known.here(cwd, true));
+                assert!(why.contains("Call it again with `cwd`"), "{why}");
+            }
+            let api = desk.main.join("api");
+            let named = found(known.here(api.to_str(), true));
+            assert_eq!(named, (desk.main.clone(), some("api")));
+        }
+    }
+
+    #[test]
+    fn a_folder_is_where_its_links_lead() {
+        let desk = Desk::new();
+        let other = repository(&desk.top.join("other"));
+        let link = desk.main.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.join("api"), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(other.join("api"), &link).unwrap();
+        let mut known = desk.session();
+        assert!(refused(known.here(link.to_str(), true)).contains("another repository"));
+        known.said = Said::From(link);
+        assert_eq!(found(known.here(None, true)), (other, some("api")));
     }
 
     #[test]
     fn a_call_does_not_reach_another_repository() {
         let desk = Desk::new();
-        let other = desk.main.with_file_name("other");
-        repository(&other);
+        let other = repository(&desk.top.join("other"));
         let session = desk.session();
-        let refused = session.here(other.to_str()).unwrap_err();
-        assert!(refused.contains("another repository"), "{refused}");
-        // Relative, it stays what it was: a path that leads out.
-        let here = session.here(Some("../other")).unwrap();
-        assert_eq!((here.root, here.cwd), (desk.main.clone(), some("../other")));
-        for (cwd, says) in [
-            ("/no/such/folder", "names no folder"),
-            (
-                desk.main.join("api/a.txt").to_str().unwrap(),
-                "names no folder",
-            ),
-            ("/", "not inside a git checkout"),
-        ] {
-            let refused = session.here(Some(cwd)).unwrap_err();
-            assert!(refused.contains(says), "{cwd}: {refused}");
+        for cwd in [other.to_str().unwrap(), "../other", "../other/api"] {
+            let why = refused(session.here(Some(cwd), true));
+            assert!(why.contains("another repository"), "{cwd}: {why}");
         }
-        // One inside the session's folder belongs to it: a submodule, or a folder of projects.
-        let nested = desk.main.join("vendor/lib");
-        repository(&nested);
+        // One inside the session's checkout belongs to it, a submodule for example.
+        let nested = repository(&desk.main.join("vendor/lib"));
         for cwd in ["vendor/lib", nested.to_str().unwrap()] {
-            assert_eq!(
-                found(desk.session().here(Some(cwd))),
-                (nested.clone(), None, true)
-            );
+            let here = found(session.here(Some(cwd), true));
+            assert_eq!(here, (nested.clone(), None));
         }
-        let projects = desk.main.parent().unwrap().to_path_buf();
-        let session = Session::new(started_in(&projects), |_| false);
-        assert_eq!(
-            found(session.here(Some("other/api"))),
-            (other.clone(), some("api"), true)
-        );
-        assert_eq!(
-            found(session.here(other.to_str())),
-            (other.clone(), None, true)
-        );
+        // So does another checkout of that one.
+        let linked = worktree(&nested, &desk.top.join("linked"));
+        assert_eq!(found(session.here(linked.to_str(), true)).0, linked);
+        // From another folder of the checkout too.
+        let session = Known::new(Some(desk.main.join("api")));
+        let here = found(session.here(Some("../vendor/lib/api"), true));
+        assert_eq!(here, (nested, some("api")));
+        // A folder of projects holds them all, unless the client says which one is open.
+        let mut session = Known::new(Some(desk.top.clone()));
+        let here = found(session.here(Some("other/api"), true));
+        assert_eq!(here, (other.clone(), some("api")));
+        session.said = Said::Has(vec![desk.main.clone()]);
+        assert!(refused(session.here(other.to_str(), true)).contains("another repository"));
+        assert_eq!(found(session.here(desk.main.to_str(), true)).0, desk.main);
     }
 
     #[test]
-    fn a_session_that_moved_into_a_worktree_is_followed() {
+    fn a_session_reaches_the_folders_its_client_says_or_said() {
         let desk = Desk::new();
-        desk.lock("one", "claude session one (pid 4242 start 122217682)");
-        let session = desk.session();
-        assert_eq!(found(session.here(None)), (desk.inside.clone(), None, true));
+        let other = repository(&desk.top.join("other"));
+        let there = |known: &Known| found(known.here(other.to_str(), true)).0;
+        let mut known = desk.session();
+        // It is asked when that decides, and not before.
+        known.said = Said::NotYet;
+        assert!(asks(&known.here(other.to_str(), true)));
+        assert!(asks(&known.here(None, true)) && asks(&known.here(Some("api"), true)));
+        let api = desk.main.join("api");
+        assert_eq!(found(known.here(api.to_str(), true)).0, desk.main);
+        // The session went there, or somebody added it.
+        known.is_claude_code = true;
+        let now = |known: &Known| known.here_as_far_as_known().unwrap().unwrap().root;
+        known.said = Said::Has(vec![other.clone()]);
+        assert_eq!((there(&known), now(&known)), (other.clone(), other.clone()));
+        known.said = Said::Has(vec![desk.main.clone(), other.clone()]);
         assert_eq!(
-            found(session.here(Some("api"))),
-            (desk.inside.clone(), some("api"), true)
+            (there(&known), now(&known)),
+            (other.clone(), desk.main.clone())
         );
-        // The first checkout can still be named.
-        assert_eq!(
-            found(session.here(desk.main.to_str())),
-            (desk.main.clone(), None, false)
-        );
-        // Another session's lock says nothing of this one, and neither does another's words.
-        for lock in [
-            "claude session one (pid 4243 start 122217682)",
-            "in use on a disk that is not always there (pid 4242)",
-            "claude session one",
-            "claude session one (pid x)",
-            "",
-        ] {
-            desk.lock("one", lock);
-            let here = found(desk.session().here(None));
-            assert_eq!(here, (desk.main.clone(), None, false), "{lock}");
-        }
-        // It was started there: that is where it is.
-        desk.lock("two", "claude session two (pid 4242 start 1)");
-        let api = desk.beside.join("api");
-        let session = Session::new(started_in(&api), |process| process == CLIENT);
-        assert_eq!(found(session.here(None)), (api, None, false));
+        // An agent may still be at work where the session was.
+        known.said = Said::Has(vec![desk.main.clone()]);
+        assert!(refused(known.here(other.to_str(), true)).contains("another repository"));
+        known.before = vec![other.join("api")];
+        assert_eq!(there(&known), other);
+        // Without an answer nobody knows.
+        known.before.clear();
+        known.said = Said::NoAnswer;
+        assert!(refused(known.here(other.to_str(), true)).contains("Call it again"));
     }
 
     #[test]
-    fn a_call_of_a_session_with_agents_elsewhere_has_to_say() {
+    fn of_open_folders_it_is_the_one_it_was_started_in_or_the_only_one() {
         let desk = Desk::new();
-        desk.lock("one", "claude agent agent-a722 (pid 4242 start 7)");
-        let session = desk.session();
-        for cwd in [None, Some("api")] {
-            let asked = session.here(cwd).unwrap_err();
-            assert!(asked.contains("Call it again with `cwd`"), "{asked}");
-            assert!(asked.contains(desk.main.to_str().unwrap()), "{asked}");
-        }
-        for (folder, elsewhere) in [(&desk.main, false), (&desk.inside, true)] {
-            let here = found(session.here(folder.to_str()));
-            assert_eq!(here, (folder.clone(), None, elsewhere));
-        }
-        // Two sessions in one process are no better.
-        desk.lock("one", "claude session one (pid 4242 start 7)");
-        desk.lock("two", "claude session two (pid 4242 start 7)");
-        assert!(desk.session().here(None).is_err());
-    }
-
-    #[test]
-    fn codex_says_beside_a_call_where_it_is() {
-        let desk = Desk::new();
-        let meta = |folder: &str| {
-            let meta = json!({"codex/sandbox-state-meta": {"sandboxCwd": folder}});
-            said_by_codex(meta.as_object().unwrap())
-        };
-        let url = |folder: &Path| url::Url::from_file_path(folder).unwrap().to_string();
-        let api = desk.beside.join("api");
-        assert_eq!(meta(&url(&api)), Some(api.clone()));
-        assert_eq!(meta(api.to_str().unwrap()), Some(api.clone()));
-        assert_eq!(meta("file:///no/such/folder"), None);
-        assert_eq!(meta("api"), None);
-        assert_eq!(said_by_codex(&serde_json::Map::new()), None);
-    }
-
-    /// What a session is known by whose client says `said`.
-    fn said(started: Option<&PathBuf>, said: &[&PathBuf], is_followed: bool) -> Session {
-        let known = Known {
-            started: started.cloned(),
-            is_named: false,
-            said: said.iter().map(|folder| (*folder).clone()).collect(),
-            is_followed,
-        };
-        Session::new(known, |process| process == CLIENT)
-    }
-
-    #[test]
-    fn a_session_is_where_its_client_says_it_is() {
-        let desk = Desk::new();
-        let main = Some(&desk.main);
-        let (api, there) = (desk.main.join("api"), desk.beside.join("api"));
-        let here = |session: Session| found(session.here(None));
-        assert_eq!(
-            here(said(main, &[&there], true)),
-            (there.clone(), None, true)
-        );
-        assert_eq!(
-            here(said(main, &[&desk.main], true)),
-            (desk.main.clone(), None, false)
-        );
-        // Within the same checkout too: paths in its calls start from there.
-        let moved = said(main, &[&api], true);
-        assert_eq!(here(moved.clone()), (api.clone(), None, false));
-        assert_eq!(
-            found(moved.here(Some(".."))),
-            (api.clone(), some(".."), false)
-        );
-        // Another repository, when the session itself went there.
-        let other = desk.main.with_file_name("other");
-        repository(&other);
-        assert_eq!(
-            here(said(main, &[&other], true)),
-            (other.clone(), None, true)
-        );
-        // A folder that was added to it belongs to it as well.
-        let both = said(main, &[&desk.main, &other], true);
-        let (root, ..) = found(both.here(other.to_str()));
-        assert_eq!(root, other);
-        // It says so, and a lock that is left says nothing against it.
-        desk.lock("one", "claude session one (pid 4242 start 7)");
-        assert_eq!(
-            here(said(main, &[&desk.main], true)),
-            (desk.main.clone(), None, false)
-        );
-        // An agent's call brings the folder of its session, so it still has to say.
-        desk.lock("one", "claude agent agent-a722 (pid 4242 start 7)");
-        assert!(said(main, &[&desk.main], true).here(None).is_err());
-        // They are those of the repository it is in now.
-        assert!(said(main, &[&other], true).here(None).is_ok());
-        let its = other.join(".claude/worktrees/its");
-        git(
-            &other,
-            &["worktree", "add", "-q", "-b", "its", its.to_str().unwrap()],
-        );
-        let lock = other.join(".git/worktrees/its/locked");
-        std::fs::write(lock, "claude agent agent-b1 (pid 4242 start 7)").unwrap();
-        assert!(said(main, &[&other], true).here(None).is_err());
-        // Nobody said where it was started.
-        desk.lock("one", "");
-        let here = found(said(None, &[&there], true).here(Some("..")));
-        assert_eq!(here, (there, some(".."), false));
-    }
-
-    #[test]
-    fn of_open_folders_the_one_it_was_started_in_stays() {
-        let desk = Desk::new();
-        let other = desk.main.with_file_name("other");
-        repository(&other);
+        let other = repository(&desk.top.join("other"));
         let api = desk.main.join("api");
         let here = |started: &PathBuf, open: &[&PathBuf]| {
-            found(said(Some(started), open, false).here(None))
+            let mut known = Known::new(Some(started.clone()));
+            known.said = Said::Has(open.iter().map(|one| (*one).clone()).collect());
+            known.here(None, true)
         };
+        let own = |top: &PathBuf, cwd: Option<&str>| (top.clone(), cwd.map(str::to_string));
+        assert_eq!(found(here(&api, &[&other, &desk.main])), own(&api, None));
         assert_eq!(
-            here(&api, &[&other, &desk.main]),
-            (api.clone(), None, false)
+            found(here(&desk.main, &[&other, &api])),
+            own(&desk.main, None)
         );
         assert_eq!(
-            here(&desk.main, &[&other, &api]),
-            (desk.main.clone(), None, false)
+            found(here(&desk.top, &[&other, &desk.top])),
+            own(&desk.top, None)
         );
-        // Started somewhere else, in a home folder that is under git for example.
-        assert_eq!(here(&other, &[&api]), (api.clone(), None, true));
-        let nowhere = PathBuf::from("/");
-        assert_eq!(here(&nowhere, &[&nowhere, &api]), (api, None, true));
-        let gone = desk.main.join("gone");
-        assert_eq!(here(&desk.main, &[&gone]), (desk.main.clone(), None, false));
+        // Started somewhere else, in a home folder for example.
+        assert_eq!(
+            found(here(&desk.top, &[&api])),
+            own(&desk.main, Some("api"))
+        );
+        let why = refused(here(&desk.top, &[&api, &other]));
+        assert!(why.contains("several folders open"), "{why}");
+        // None is open.
+        assert_eq!(found(here(&desk.main, &[])), own(&desk.main, None));
     }
 
     #[test]
     fn a_folder_that_somebody_named_stays_and_its_worktrees_are_it_too() {
         let desk = Desk::new();
-        let other = desk.main.with_file_name("other");
-        repository(&other);
-        for (said, is_followed, root) in [
-            (&other, true, &desk.main),
-            (&other, false, &desk.main),
-            (&desk.main.join("api"), true, &desk.main),
-            (&desk.beside, true, &desk.beside),
-            (&desk.beside, false, &desk.main),
+        let other = repository(&desk.top.join("other"));
+        let linked = worktree(&other, &desk.top.join("two"));
+        let gone = desk.top.join("gone");
+        let mut known = Known::new(Some(other.clone()));
+        known.is_named = true;
+        let mut root = |said: Said, is_claude_code: bool| {
+            (known.said, known.is_claude_code) = (said, is_claude_code);
+            known.here_as_far_as_known().unwrap().unwrap().root
+        };
+        assert_eq!(root(Said::From(linked.clone()), false), linked);
+        assert_eq!(root(Said::Has(vec![linked.clone()]), true), linked);
+        for (said, is_claude_code) in [
+            (Said::Has(vec![linked]), false),
+            (Said::Has(vec![desk.main.clone()]), true),
+            (Said::From(desk.main.clone()), false),
+            // In a container the client's own paths lead nowhere.
+            (Said::Has(vec![gone.clone()]), true),
+            (Said::From(gone), false),
+            (Said::NotYet, false),
+            (Said::NoAnswer, true),
         ] {
-            let known = Known {
-                started: Some(desk.main.clone()),
-                is_named: true,
-                said: vec![said.clone()],
-                is_followed,
-            };
-            let (here, ..) = found(Session::new(known, |_| false).here(None));
-            assert_eq!(here, *root, "{said:?}");
+            assert_eq!(root(said, is_claude_code), other);
         }
+        known.said = Said::Has(vec![desk.main.clone()]);
+        let why = refused(known.here(desk.main.to_str(), true));
+        assert!(why.contains("another repository"), "{why}");
     }
 
     #[test]
-    fn a_server_that_was_started_nowhere_asks() {
+    fn the_folder_it_was_started_in_may_go() {
         let desk = Desk::new();
-        let session = Session::new(Known::default(), |_| true);
-        assert_eq!(session.here_as_far_as_known(), None);
+        let beside = worktree(&desk.main, &desk.top.join("two"));
+        let session = Known::new(Some(beside.clone()));
+        std::fs::rename(&beside, desk.top.join("moved")).unwrap();
+        assert!(refused(session.here(None, true)).contains("is gone. Call it again with `cwd`"));
+        assert_eq!(found(session.here(desk.main.to_str(), true)).0, desk.main);
+    }
+
+    #[test]
+    fn a_server_that_was_started_nowhere_goes_by_the_call() {
+        let desk = Desk::new();
+        let session = Known::new(None);
+        assert_eq!(session.here_as_far_as_known(), Ok(None));
         for cwd in [None, Some("api")] {
-            let asked = session.here(cwd).unwrap_err();
-            assert!(asked.contains("Call it again with `cwd`"), "{asked}");
+            let why = refused(session.here(cwd, true));
+            assert!(why.contains("Call it again with `cwd`"), "{why}");
         }
         let api = desk.main.join("api");
-        assert_eq!(
-            found(session.here(api.to_str())),
-            (desk.main.clone(), some("api"), false)
-        );
+        let here = found(session.here(api.to_str(), true));
+        assert_eq!(here, (desk.main.clone(), some("api")));
         // Without git it gets the answer that every folder without git gets.
-        let folder = PathBuf::from("/");
-        assert_eq!(found(session.here(Some("/"))), (folder, None, false));
+        let nowhere = PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" });
+        let here = found(session.here(nowhere.to_str(), true));
+        assert_eq!(here, (nowhere, None));
+    }
+
+    #[test]
+    fn over_http_a_call_stays_in_the_folders_it_may_have() {
+        let desk = Desk::new();
+        let other = repository(&desk.top.join("other"));
+        let mut known = desk.session();
+        known.is_named = true;
+        known.within = Some(vec![desk.main.clone()]);
+        assert_eq!(
+            found(known.here(Some("api"), true)),
+            (desk.main.clone(), some("api"))
+        );
+        for cwd in [other.to_str().unwrap(), "../other", "/no/such/folder"] {
+            let why = refused(known.here(Some(cwd), true));
+            assert!(
+                why.contains("outside the folders this server allows"),
+                "{why}"
+            );
+        }
+        let why = refused(known.here(Some("nosuch"), true));
+        assert!(why.ends_with("shop/nosuch"), "{why}");
+        known.within = Some(vec![desk.main.clone(), other.clone()]);
+        assert_eq!(found(known.here(Some("../other"), true)), (other, None));
+    }
+
+    #[test]
+    fn a_worktree_is_told_from_the_one_that_was_there_before() {
+        let desk = Desk::new();
+        let path = desk.top.join("two");
+        assert_eq!(made_at(&desk.main), None);
+        let first = made_at(&worktree(&desk.main, &path));
+        assert!(first.is_some());
+        assert_eq!(made_at(&path), first);
+        let gone = path.to_str().unwrap();
+        git(&desk.main, &["worktree", "remove", gone]);
+        git(&desk.main, &["branch", "-q", "-D", "two"]);
+        assert_ne!(made_at(&worktree(&desk.main, &path)), first);
+    }
+
+    #[test]
+    fn codex_says_beside_a_call_where_it_is() {
+        let meta = |folder: &str| {
+            let meta = json!({"codex/sandbox-state-meta": {"sandboxCwd": folder}});
+            said_by_codex(meta.as_object().unwrap())
+        };
+        let folder = std::env::temp_dir().join("my shop");
+        let url = url::Url::from_file_path(&folder).unwrap();
+        assert_eq!(meta(url.as_str()), Some(folder.clone()));
+        assert_eq!(meta(folder.to_str().unwrap()), Some(folder));
+        assert_eq!(meta("api"), None);
+        assert_eq!(said_by_codex(&serde_json::Map::new()), None);
     }
 }

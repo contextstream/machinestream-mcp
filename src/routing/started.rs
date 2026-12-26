@@ -33,20 +33,6 @@ enum Words {
     Joined(String),
 }
 
-/// Whether `process` is one of those above this one: whoever started it, and who started that.
-pub fn is_above(process: u32) -> bool {
-    static ABOVE: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    let above = ABOVE.get_or_init(|| {
-        let next = |process: &u32| look(*process).map(|found| found.above);
-        let all = std::iter::successors(Some(std::process::id()), next);
-        all.skip(1)
-            .take(MOST)
-            .take_while(|process| *process > 1)
-            .collect()
-    });
-    above.contains(&process)
-}
-
 /// Add what the session above this process was started with.
 pub fn add_to(rules: &mut Rules) {
     let mut process = std::process::id();

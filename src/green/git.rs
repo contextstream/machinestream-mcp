@@ -14,6 +14,8 @@ use mcp_client::checkout_snapshot::EMPTY_TREE;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
+use crate::checkouts;
+
 /// Paths handed to one git command at most, and their characters together.
 const PATHS_PER_CALL: usize = 200;
 const CHARS_PER_CALL: usize = 16_000;
@@ -55,6 +57,9 @@ pub struct Head {
     /// `None` before the first commit.
     #[serde(default)]
     pub commit: Option<String>,
+    /// When the worktree was made, for one that is linked. Older versions did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<String>,
 }
 
 impl Head {
@@ -76,6 +81,7 @@ impl Head {
         Self {
             branch: line(branch),
             commit: line(commit),
+            made: checkouts::top_of(root).and_then(|top| checkouts::made_at(&top)),
         }
     }
 }

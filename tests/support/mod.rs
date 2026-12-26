@@ -990,6 +990,8 @@ pub struct McpClient {
     pub capabilities: Value,
     /// The folders this client lists when it is asked for them. Without any it does not answer.
     pub folders: Vec<PathBuf>,
+    /// How long it takes for the next answer to such a question.
+    pub thinks: Duration,
 }
 
 impl McpClient {
@@ -1055,6 +1057,7 @@ impl McpClient {
             instructions: String::new(),
             capabilities: Value::Null,
             folders: Vec::new(),
+            thinks: Duration::ZERO,
             notifications: Vec::new(),
         }
     }
@@ -1100,6 +1103,7 @@ impl McpClient {
             // for, when there are some.
             if let (Some(server_id), Some(method)) = (message.get("id"), message.get("method")) {
                 let answer = if method == "roots/list" && !self.folders.is_empty() {
+                    tokio::time::sleep(std::mem::take(&mut self.thinks)).await;
                     json!({"jsonrpc": "2.0", "id": server_id, "result": self.listed()})
                 } else {
                     json!({"jsonrpc": "2.0", "id": server_id,
