@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
-use mcp_client::checkout_snapshot::{CheckoutSnapshot, EMPTY_TREE};
+use mcp_client::checkout_snapshot::CheckoutSnapshot;
 use mcp_client::command_hints;
 use mcp_client::frames::{self, Delivery, Event};
 use mcp_client::grant_session::{self, Sessions};
@@ -29,12 +29,12 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
+use crate::checkouts;
 use crate::engine::Engine;
 use crate::green::{Beside, GreenStore, Head, LastPassed, Ran, Repo, Seen};
 use crate::how_it_fails::{Likeness, Signs};
 use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At, Held, Lent};
-use crate::own_programs;
 use crate::routing::purpose::{masked, secret_in};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
 use crate::status;
@@ -523,26 +523,6 @@ fn not_taken(text: Option<String>) -> TurnedAway {
     }
 }
 
-/// `data`, the API's answer to a call, with only the tools in it that can be asked for their
-/// version: one is left out when that may start something of the checkout ([`own_programs`]).
-fn asking_this_machine(data: &Value, root: &Path) -> Value {
-    let mut data = data.clone();
-    let folder = data
-        .pointer("/stream/request/cwd")
-        .and_then(Value::as_str)
-        .map_or_else(|| root.to_path_buf(), |cwd| root.join(cwd));
-    if let Some(tools) = data
-        .pointer_mut("/stream/request/versions")
-        .and_then(Value::as_array_mut)
-    {
-        tools.retain(|tool| {
-            tool.as_str()
-                .is_some_and(|tool| !own_programs::may_answer(tool, &folder))
-        });
-    }
-    data
-}
-
 /// Ask the API for a call.
 async fn ask(
     engine: &Engine,
@@ -659,6 +639,42 @@ pub(crate) async fn run_checks_with_stop(
     results
 }
 
+/// Seconds to wait, one after another, while the service takes no more checks. It counts those of
+/// a minute, and a row of quick ones may come to more.
+const WAITS: &[u64] = &[2, 4, 8, 15, 15, 15, 30];
+
+/// What is said then.
+pub const IT_WAITS: &str =
+    "The service takes no more checks for the moment. So this waits, and goes on.";
+
+/// Run one command of a row of them. When the service takes no more for the moment, `waits` is
+/// told, and it is tried again.
+pub(crate) async fn run_in_a_row(
+    engine: &Arc<Engine>,
+    store: &RunStore,
+    spec: &CheckSpec,
+    options: &RunOptions,
+    stop: &frames::Stop,
+    waits: &(dyn Fn() + Sync),
+) -> CheckResult {
+    let spec = std::slice::from_ref(spec);
+    let mut left = WAITS.iter();
+    loop {
+        let run = run_checks_with_stop(engine, store, spec, options, None, stop.clone());
+        let result = run.await.remove(0);
+        let is_busy = result.reason_code == Some("busy") && !stop.is_set();
+        let Some(wait) = left.next().filter(|_| is_busy) else {
+            return result;
+        };
+        waits();
+        let mut stopped = stop.clone();
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(*wait)) => {}
+            () = stopped.given() => return result,
+        }
+    }
+}
+
 enum Outcome {
     Ran {
         frame: Box<Value>,
@@ -685,7 +701,7 @@ fn ms_since(at: Instant) -> u64 {
 /// Why `spec` has nothing to do on the files of `at`: they lack its folder, or a file it names.
 async fn why_not_there(root: &Path, at: &At, spec: &CheckSpec) -> Option<TurnedAway> {
     let folder = resolve_cwd(&on_commit::folder_of(root), spec.cwd.as_deref()).ok()?;
-    let repo = Repo::open(own_programs::checkout_of(root)?).await.ok()?;
+    let repo = Repo::open(checkouts::checkout_of(root)?).await.ok()?;
     let needed = on_commit::needed(&repo, &folder, &spec.command, None).await;
     let path = on_commit::lacks(&repo, at, &folder, &needed).await?;
     let path = status::one_line(&path, 200);
@@ -879,13 +895,6 @@ async fn remote_attempt(
         Ok(snapshot) => snapshot,
         Err(reason) => return all(outcomes, TurnedAway::new("no_snapshot", reason)),
     };
-    // Only then does somebody have to ask.
-    if snapshot.base_tree == EMPTY_TREE && !status::has_known_ids(&snapshot.root).await {
-        return all(
-            outcomes,
-            TurnedAway::new("no_snapshot", status::OTHER_IDS.to_string()),
-        );
-    }
     if let Some(at) = &options.at {
         // The service asks for what it lacks of a tree, and every commit's are at hand here.
         let held = options.held.as_deref();
@@ -1064,8 +1073,7 @@ async fn drive<Fut: std::future::Future<Output = Result<Value, String>>>(
     call_again: impl FnMut() -> Fut,
 ) -> Result<Outcome, Capture> {
     let index = call.index;
-    let data = asking_this_machine(&call.data, &snapshot.root);
-    let stream = match stream_call(&data) {
+    let stream = match stream_call(&call.data) {
         Ok(stream) => stream,
         Err(message) => {
             return Ok(Outcome::TurnedAway {
@@ -1283,6 +1291,11 @@ fn record(
         command: masked(&result.command),
         cwd: result.cwd.clone(),
         repo: repo.to_string(),
+        checkout: checkouts::top_of(&engine.root)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        process: std::process::id(),
         started_at: started_at.to_string(),
         ran: result.ran,
         place: result.place.as_str().to_string(),
@@ -1617,23 +1630,6 @@ mod tests {
             "MachineStream could not be reached (operation timed out)"
         );
         assert_eq!(not_taken(None).code, "declined");
-    }
-
-    #[test]
-    fn a_tool_the_checkout_answers_for_is_left_out_of_the_question() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        std::fs::create_dir_all(dir.path().join("api")).unwrap();
-        let toolchain = "[toolchain]\npath = \"/x/rust\"\n";
-        std::fs::write(dir.path().join("api/rust-toolchain.toml"), toolchain).unwrap();
-        let asked = |cwd: &str| {
-            let data = json!({"stream": {"request": {"cwd": cwd, "versions": ["rustc", "node"]}}});
-            asking_this_machine(&data, dir.path())["stream"]["request"]["versions"].clone()
-        };
-        assert_eq!(asked(""), json!(["rustc", "node"]));
-        assert_eq!(asked("api"), json!(["node"]));
-        let without = json!({"stream": {"request": {"cwd": ""}}});
-        assert_eq!(asking_this_machine(&without, dir.path()), without);
     }
 
     #[test]

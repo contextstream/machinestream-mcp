@@ -9,11 +9,13 @@ use mcp_tools::domains::remote_checks::local_languages;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::checkouts;
 use crate::config::{self, KeySource, Settings};
 use crate::engine::Engine;
 use crate::first_check;
 use crate::format::{age_text, long_text, seconds_text};
 use crate::green::Reader;
+use crate::install::called;
 use crate::newer;
 use crate::on_commit;
 use crate::routing;
@@ -114,10 +116,6 @@ impl Checkout {
             };
         }
         match CheckoutSnapshot::begin(folder).await {
-            Ok(start) if !has_known_ids(start.root()).await => Self {
-                problem: Some(OTHER_IDS.to_string()),
-                ..base
-            },
             Ok(start) => Self {
                 repo: Some(start.repo_name().to_string()),
                 snapshot: true,
@@ -133,24 +131,6 @@ impl Checkout {
             },
         }
     }
-}
-
-/// Said of a repository whose ids are of the other kind.
-pub const OTHER_IDS: &str =
-    "this repository names its files by SHA-256, which MachineStream cannot read yet";
-
-/// Whether the repository at `root` has the ids that a snapshot is made of. With the others the
-/// engine takes the last commit for an empty one, and a check would run on no files.
-pub async fn has_known_ids(root: &Path) -> bool {
-    let mut git = tokio::process::Command::from(mcp_types::git::command());
-    let said = git
-        .args(["rev-parse", "--show-object-format"])
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await;
-    // An old git does not know the question, nor any other ids.
-    said.map_or(true, |out| out.stdout.trim_ascii() != b"sha256")
 }
 
 async fn git_present() -> bool {
@@ -197,6 +177,8 @@ pub struct Status {
     pub sends_checks: Option<bool>,
     /// A newer version of this program that is out.
     pub newer: Option<String>,
+    /// Whether Claude Code starts this server twice.
+    pub is_there_twice: bool,
 }
 
 impl Status {
@@ -253,6 +235,7 @@ impl Status {
             local_fallback: config::local_fallback_enabled(),
             sends_checks: None,
             newer: None,
+            is_there_twice: false,
         }
     }
 
@@ -278,16 +261,16 @@ impl Status {
 
     /// For a person: what to type.
     fn next_command(&self) -> String {
-        const SETUP: &str = "machinestream-mcp setup";
+        let setup = format!("{} setup", called());
         match &self.account {
-            Account::SignedOut => SETUP.to_string(),
-            Account::Rejected => format!("sign in again with {SETUP}"),
+            Account::SignedOut => setup,
+            Account::Rejected => format!("sign in again with {setup}"),
             Account::Unreachable(_) => {
                 "try again shortly. Until then checks run on this machine, as without MachineStream."
                     .to_string()
             }
             Account::Known { checks, .. } if !checks.enabled && checks.available => {
-                format!("{SETUP} (it shows the price and turns remote checks on after a yes)")
+                format!("{setup} (it shows the price and turns remote checks on after a yes)")
             }
             Account::Known { checks, .. } if !checks.enabled => {
                 "remote checks are unavailable for this account, so run checks on this machine."
@@ -302,7 +285,7 @@ impl Status {
                     Some(true) => "nothing is left to set up. To run a check yourself:",
                     _ => "ask your agent for a check, or run one yourself:",
                 };
-                format!("{agent} machinestream-mcp check '{first}'")
+                format!("{agent} {} check '{first}'", called())
             }
         }
     }
@@ -446,7 +429,14 @@ impl Status {
         if !self.recent.is_empty() {
             lines.push("Recent runs, each on the files as they were then:".to_string());
             let now = chrono::Utc::now();
+            // Those of every project are kept together, and somebody may take one for their own.
+            let own = checkouts::top_of(&self.checkout.folder).unwrap_or_default();
             for run in &self.recent {
+                let is_own = run.checkout.is_empty() || Path::new(&run.checkout) == own;
+                let there = match is_own {
+                    true => String::new(),
+                    false => format!(" in {}", run.checkout),
+                };
                 let timing = run
                     .seconds
                     .map(|seconds| format!(" in {}", seconds_text(seconds)))
@@ -459,7 +449,7 @@ impl Status {
                 let of =
                     commit.map(|id| format!(" on commit {}{with}", id.get(..10).unwrap_or(id)));
                 lines.push(format!(
-                    "- {}{}: {}{timing}{}, {} (run {})",
+                    "- {}{}{there}: {}{timing}{}, {} (run {})",
                     one_line(&run.command, 80),
                     of.unwrap_or_default(),
                     run.result_word(),
@@ -471,6 +461,9 @@ impl Status {
         }
         if let Some(version) = &self.newer {
             lines.push(newer::sentence(version));
+        }
+        if self.is_there_twice {
+            lines.push("Claude Code starts this server twice: for its MachineStream plugin, and for an entry of its own. The user takes the entry out with: claude mcp remove machinestream --scope user".to_string());
         }
         lines.push(format!("Next: {}", self.next_step()));
         lines.join("\n")
@@ -533,6 +526,7 @@ impl Status {
                 "seconds": run.seconds,
                 "cached": run.cached,
                 "where": run.place,
+                "checkout": run.checkout,
                 "age": age_text(&run.started_at, now),
             })).collect::<Vec<_>>(),
             "next_step": self.next_step(),
@@ -671,6 +665,7 @@ mod tests {
             local_fallback: false,
             sends_checks: None,
             newer: None,
+            is_there_twice: false,
         }
     }
 
@@ -743,6 +738,8 @@ mod tests {
             command: "cargo   test\n --all".into(),
             cwd: String::new(),
             repo: "demo".into(),
+            checkout: "/home/x/demo".into(),
+            process: 0,
             started_at: chrono::Utc::now().to_rfc3339(),
             ran: true,
             place: "remote".into(),
@@ -757,7 +754,7 @@ mod tests {
         }];
         let text = status.text();
         assert!(
-            text.contains("- cargo test --all: failed (exit 101) in 3.9 s, 0 s ago (run 20260101-000000-abcd)"),
+            text.contains("- cargo test --all in /home/x/demo: failed (exit 101) in 3.9 s, 0 s ago (run 20260101-000000-abcd)"),
             "{text}"
         );
         assert_eq!(

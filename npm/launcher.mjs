@@ -11,6 +11,8 @@ import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 
 const packagePath = fileURLToPath(new URL("../package.json", import.meta.url));
 export const PACKAGE_VERSION = JSON.parse(await readFile(packagePath, "utf8")).version;
@@ -105,6 +107,16 @@ async function download(url, maxBytes = MAX_DOWNLOAD_BYTES) {
   }
 }
 
+/** The program at `url`: packed, which is less than half the size, or plain where a version has only that. */
+async function downloadProgram(url) {
+  try {
+    const packed = await download(new URL(`${url}.gz`));
+    return await promisify(gunzip)(packed, { maxOutputLength: MAX_DOWNLOAD_BYTES });
+  } catch {
+    return download(url);
+  }
+}
+
 async function isFile(file) {
   try {
     return (await stat(file)).isFile();
@@ -131,7 +143,7 @@ export async function resolveBinary(env = process.env, platform = process.platfo
   const base = releaseBase(PACKAGE_VERSION, env);
   const [sumsText, binary] = await Promise.all([
     download(new URL(CHECKSUMS_FILE, base), 1024 * 1024).then((buffer) => buffer.toString("utf8")),
-    download(new URL(artifact, base)),
+    downloadProgram(new URL(artifact, base)),
   ]);
   const expected = parseChecksums(sumsText).get(artifact);
   if (!expected) {

@@ -10,7 +10,7 @@ Nothing here runs by itself.
    XWIN_ACCEPT_LICENSE=1 scripts/release/build.sh all
    ```
 
-   It writes `dist/` with `machinestream-mcp-linux-x64`, `-linux-arm64`, `-macos-x64`, `-macos-arm64`, `-windows-x64.exe` and `SHA256SUMS`, and checks each binary before it says OK. The head of the script says what it needs, how each binary is built and how it is checked.
+   It writes `dist/` with `machinestream-mcp-linux-x64`, `-linux-arm64`, `-macos-x64`, `-macos-arm64`, `-windows-x64.exe`, each one packed beside it (`.gz`), and `SHA256SUMS`, and checks each binary before it says OK. The head of the script says what it needs, how each binary is built and how it is checked.
 4. Tag `vX.Y.Z`, push the tag, and publish the release with those files:
 
    ```sh
@@ -18,7 +18,7 @@ Nothing here runs by itself.
    ```
 
    The install scripts download from `releases/latest/download/`, so a published release is what `curl -fsSL https://machinestream.io/install.sh | sh` installs from then on. Install it that way once and run `machinestream-mcp --version`. The site serves copies of `install.sh` and `install.ps1` from this repository: update them there when they change here.
-5. Pack the Claude Desktop bundle with `scripts/release/bundle.sh` and add it to the release (`gh release upload vX.Y.Z dist/machinestream-mcp.mcpb`). Its launcher downloads the binary from the release, so do this after step 4. The script writes the bundle's checksum into `server.json`: commit that.
+5. Pack the Claude Desktop bundle with `scripts/release/bundle.sh` and add it to the release (`gh release upload vX.Y.Z dist/machinestream-mcp.mcpb`). Its launcher downloads the binary from the release, so do this after step 4. The script writes the bundle's checksum into `server.json`. Then let the plugin fetch the new version, with checksums of its own: `node scripts/release/version.mjs --plugin dist/SHA256SUMS`. Commit both. This is what brings the version to people who have the plugin, so it comes after the release and never before: until then there is nothing to fetch.
 6. Publish the entry in the MCP registry, which names the bundle of step 5. Its name belongs to this GitHub organization, so it takes the token of one of the organization's owners, with `read:org` and nothing more:
 
    ```sh

@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::{literal, Command, Kind, Lead, Piece, Pipeline, Reader, Redirect, Then};
-use crate::own_programs::{checkout_of, main_checkout};
+use crate::checkouts::{checkout_of, main_checkout};
 use crate::routing::purpose;
 
 /// What a command in front of a check is to it.
@@ -768,6 +768,7 @@ mod tests {
         let top = place.path();
         std::fs::create_dir(top.join("web")).unwrap();
         std::fs::write(top.join("a.txt"), "a\n").unwrap();
+        crate::checkouts::pretend_one(top);
         std::fs::create_dir_all(top.join(".git/logs")).unwrap();
         std::fs::write(top.join(".git/logs/HEAD"), "0 1 start\n").unwrap();
         place

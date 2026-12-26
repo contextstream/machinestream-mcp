@@ -9,9 +9,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::checkouts::checkout_of;
 use crate::for_others::names_somebodys_own;
 use crate::green::{GreenStore, Passing};
-use crate::own_programs::checkout_of;
 use crate::routing::{line, purpose};
 
 pub const FILE: &str = ".machinestream.yml";
@@ -500,6 +500,7 @@ mod tests {
 
     fn file(passing: &[Passing]) -> String {
         let dir = tempfile::tempdir().unwrap();
+        crate::checkouts::pretend_one(dir.path());
         std::fs::create_dir_all(dir.path().join("web/src")).unwrap();
         std::fs::write(dir.path().join("web/src/a.test.ts"), "").unwrap();
         std::fs::write(dir.path().join("tsconfig.build.json"), "").unwrap();

@@ -12,13 +12,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::check::{CheckResult, CheckSpec, RunOptions};
+use crate::checkouts::checkout_of;
 use crate::cli::{run_there, Ended, Voice};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::first_check;
 use crate::format;
 use crate::green::GreenStore;
-use crate::install::{self, Client, Launch, Outcome};
+use crate::install::{self, called, Client, Launch, Outcome};
 use crate::routing::{self, cli::Typing};
 use crate::setup::{self, Login, LoginState};
 use crate::status;
@@ -197,8 +198,9 @@ pub fn repo_ready_summary(
     }
     if active.is_empty() {
         return Some(format!(
-            "This project's languages ({}) can run on MachineStream too, once you turn them on: machinestream-mcp setup --more-engines",
-            project.more.join(", ")
+            "This project's languages ({}) can run on MachineStream too, once you turn them on: {} setup --more-engines",
+            project.more.join(", "),
+            called()
         ));
     }
     Some(format!(
@@ -229,7 +231,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         args.clients.clone()
     } else if found.is_empty() {
         println!("  No MCP client was found on this machine.");
-        println!("  Connect one later with: machinestream-mcp install <client>");
+        println!("  Connect one later with: {} install <client>", called());
         Vec::new()
     } else {
         println!("  Clients found:");
@@ -242,7 +244,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
             let Some(asker) = asker.as_mut() else {
                 println!();
                 println!("There is no terminal to ask on, so nothing was changed.");
-                println!("Run `machinestream-mcp setup` in a terminal, or `machinestream-mcp setup --yes` to connect every client found.");
+                println!("Run `{0} setup` in a terminal, or `{0} setup --yes` to connect every client found.", called());
                 return 1;
             };
             loop {
@@ -263,8 +265,13 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
 
     // 2. Connect them to this binary, by its own path.
     let mut failed = false;
-    let binary = std::env::current_exe().ok();
+    let binary = config::own_program().ok();
+    let has_plugin = routing::claude::file().is_some_and(|file| file.has_our_plugin());
     for client in &chosen {
+        if *client == Client::ClaudeCode && has_plugin {
+            step(true, "Claude Code: connected by its MachineStream plugin");
+            continue;
+        }
         let Some(binary) = &binary else {
             step(
                 false,
@@ -276,7 +283,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
             failed = true;
             continue;
         };
-        let launch = if *client == Client::ClaudeDesktop && !in_checkout(root) {
+        let launch = if *client == Client::ClaudeDesktop && checkout_of(root).is_none() {
             // No project folder to point at: the entry is written without one.
             Launch::binary(binary)
         } else {
@@ -301,9 +308,10 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                 step(
                     false,
                     &format!(
-                        "{}: {} was left as it is ({reason}). Run `machinestream-mcp install {} --print` and add the entry by hand",
+                        "{}: {} was left as it is ({reason}). Run `{} install {} --print` and add the entry by hand",
                         client.label(),
                         short(&path, home),
+                        called(),
                         client.id()
                     ),
                 );
@@ -319,8 +327,8 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         if let Some(why) = install::passed_over(*client) {
             step(false, &format!("{}: {why}", client.label()));
         }
-        if *client == Client::ClaudeDesktop && !in_checkout(root) {
-            println!("       Claude Desktop needs to know your project: run `machinestream-mcp install claude-desktop` inside it.");
+        if *client == Client::ClaudeDesktop && checkout_of(root).is_none() {
+            println!("       Claude Desktop needs to know your project: run `{} install claude-desktop` inside it.", called());
         }
     }
     if !chosen.is_empty() {
@@ -334,14 +342,20 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     } else if args.skip_login {
         step(
             false,
-            "Not signed in (skipped). Sign in with: machinestream-mcp login",
+            &format!("Not signed in (skipped). Sign in with: {} login", called()),
         );
     } else {
         match sign_in(&settings.api_url, args.no_browser).await {
             Ok(Some(email)) => step(true, &format!("Signed in as {email}")),
             Ok(None) => step(true, "Signed in"),
             Err(reason) => {
-                step(false, &format!("Sign-in did not complete: {reason}. Try again with: machinestream-mcp login"));
+                step(
+                    false,
+                    &format!(
+                        "Sign-in did not complete: {reason}. Try again with: {} login",
+                        called()
+                    ),
+                );
                 failed = true;
             }
         }
@@ -404,7 +418,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
                     } else {
                         step(
                             false,
-                            "Extra languages: off. Turn them on any time with: machinestream-mcp setup --more-engines",
+                            &format!("Extra languages: off. Turn them on any time with: {} setup --more-engines", called()),
                         );
                     }
                 }
@@ -472,7 +486,13 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
             Err(mcp_types::Error::Http {
                 status: 401 | 403, ..
             }) => {
-                step(false, "The service did not accept this login. Sign in again with: machinestream-mcp login");
+                step(
+                    false,
+                    &format!(
+                        "The service did not accept this login. Sign in again with: {} login",
+                        called()
+                    ),
+                );
                 failed = true;
             }
             Err(error) => {
@@ -538,7 +558,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     // 6. See it work, on the person's own project. Enter is a yes here, so it is not asked on
     // the terminal of somebody whose program runs this.
     let is_asked_here = own_terminal().flatten().is_some();
-    if ready && !scripted && is_asked_here && in_checkout(root) {
+    if ready && !scripted && is_asked_here && checkout_of(root).is_some() {
         if let (Some(asker), Some(engine)) =
             (asker.as_mut(), Engine::connect(&settings, root).await)
         {
@@ -567,13 +587,13 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     } else if ready && !chosen.is_empty() {
         println!("Ready. Restart your agent, open a project and say: \"Run my tests with MachineStream.\"");
     } else if ready {
-        println!("Ready. Connect a client with `machinestream-mcp install <client>`, then say to your agent: \"Run my tests with MachineStream.\"");
+        println!("Ready. Connect a client with `{} install <client>`, then say to your agent: \"Run my tests with MachineStream.\"", called());
     } else if settings.signed_in() {
         println!(
             "Almost ready: remote checks are off. In your agent, say: \"Set up MachineStream.\""
         );
     } else {
-        println!("Almost ready: sign in with `machinestream-mcp login`, or say to your agent: \"Set up MachineStream.\"");
+        println!("Almost ready: sign in with `{} login`, or say to your agent: \"Set up MachineStream.\"", called());
     }
     i32::from(failed)
 }
@@ -661,12 +681,6 @@ async fn run_once(engine: &Arc<Engine>, command: &str) -> Option<Box<CheckResult
         }
         Ended::Stopped(_) => None,
     }
-}
-
-fn in_checkout(folder: &Path) -> bool {
-    folder
-        .ancestors()
-        .any(|ancestor| ancestor.join(".git").exists())
 }
 
 /// Sign in through the browser. The account's email when it could be read.

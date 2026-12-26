@@ -139,7 +139,7 @@ fn the_variables_of_the_shell_are_read_as_it_prints_them() {
 fn no_program_is_looked_for_where_an_agent_can_write() {
     let folder = tempfile::tempdir_in(dirs::home_dir().unwrap()).unwrap();
     let (project, tools) = (folder.path().join("project"), folder.path().join("tools"));
-    std::fs::create_dir_all(project.join(".git")).unwrap();
+    crate::checkouts::pretend_one(&project);
     std::fs::create_dir_all(project.join("bin")).unwrap();
     std::fs::create_dir_all(&tools).unwrap();
     std::os::unix::fs::symlink(project.join("bin"), folder.path().join("link")).unwrap();
@@ -185,6 +185,7 @@ fn settings_that_start_a_program_are_known() {
         assert!(!settings_start_nothing(text), "{text}");
     }
     let folder = tempfile::tempdir().unwrap();
+    crate::checkouts::pretend_one(folder.path());
     let git = folder.path().join(".git");
     std::fs::create_dir_all(git.join("worktrees/one")).unwrap();
     std::fs::write(git.join("config"), plain).unwrap();
@@ -197,11 +198,11 @@ fn settings_that_start_a_program_are_known() {
 fn a_repository_inside_the_checkout_is_another_one() {
     let folder = tempfile::tempdir().unwrap();
     let top = folder.path().join("project");
-    std::fs::create_dir_all(top.join(".git")).unwrap();
+    crate::checkouts::pretend_one(&top);
     std::fs::create_dir_all(top.join("web/src")).unwrap();
-    std::fs::create_dir_all(top.join("made/.git")).unwrap();
+    crate::checkouts::pretend_one(&top.join("made"));
     let other = folder.path().join("other");
-    std::fs::create_dir_all(other.join(".git")).unwrap();
+    crate::checkouts::pretend_one(&other);
     std::os::unix::fs::symlink(&other, top.join("link")).unwrap();
     for (session, is_one) in [("", true), ("web", true), ("made", false), ("link", false)] {
         let session = top.join(session);

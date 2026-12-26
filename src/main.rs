@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use machinestream_mcp::bisect;
@@ -15,6 +15,7 @@ use machinestream_mcp::ready;
 use machinestream_mcp::routing;
 use machinestream_mcp::server::{MachineStream, Roots};
 use machinestream_mcp::setup_cli;
+use machinestream_mcp::steady;
 use rmcp::ServiceExt;
 
 /// MCP server for MachineStream: remote builds, tests, lints and type checks for AI coding
@@ -76,7 +77,7 @@ enum Command {
         /// A folder inside the repository to run in.
         #[arg(long, value_name = "DIR")]
         cwd: Option<String>,
-        /// Stop the command after this many seconds.
+        /// Stop the command after this many seconds on MachineStream. One that runs here has no limit.
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: Option<u64>,
         /// Run on exactly the files of this commit, and leave the checkout as it is.
@@ -91,6 +92,10 @@ enum Command {
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
         fresh: bool,
+        /// Run it so many times on exactly the same files, and say how often it failed: for a test
+        /// that may be flaky. It ends with 0 when all of them passed.
+        #[arg(long, value_name = "TIMES", value_parser = clap::value_parser!(u64).range(2..=steady::MOST))]
+        times: Option<u64>,
         /// Do not run the command here when it is not run remotely (exit 75 instead).
         #[arg(long)]
         no_local: bool,
@@ -107,6 +112,9 @@ enum Command {
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
         fresh: bool,
+        /// Run it so many times on exactly the same files, and say how often it failed.
+        #[arg(long, value_name = "TIMES", conflicts_with = "taken", value_parser = clap::value_parser!(u64).range(2..=steady::MOST))]
+        times: Option<u64>,
         /// Say nothing beside the output of a command that ran.
         #[arg(long)]
         quiet: bool,
@@ -345,11 +353,27 @@ fn init_logging() {
     }
 }
 
-fn working_folder(roots: &[PathBuf]) -> PathBuf {
+/// Whether `folder` is that of the plugin that started this program, and not a project.
+fn is_the_plugins(folder: &Path) -> bool {
+    let plugin = std::env::var_os(config::ENV_PLUGIN_ROOT).map(PathBuf::from);
+    let plugin = plugin.and_then(|plugin| plugin.canonicalize().ok());
+    let folder = folder.canonicalize().ok();
+    plugin
+        .zip(folder)
+        .is_some_and(|(plugin, folder)| folder.starts_with(plugin))
+}
+
+/// The folder that somebody named for this process.
+fn named_folder(roots: &[PathBuf]) -> Option<PathBuf> {
+    let named = || std::env::var_os("MACHINESTREAM_ROOT").filter(|folder| !folder.is_empty());
     roots
         .first()
         .cloned()
-        .or_else(|| std::env::var_os("MACHINESTREAM_ROOT").map(PathBuf::from))
+        .or_else(|| named().map(PathBuf::from))
+}
+
+fn working_folder(roots: &[PathBuf]) -> PathBuf {
+    named_folder(roots)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -420,7 +444,11 @@ fn main() -> anyhow::Result<()> {
     let code = runtime.block_on(async move {
         Ok::<i32, anyhow::Error>(match cli.command {
             None => {
-                serve_stdio(root).await?;
+                serve_stdio(match named_folder(&cli.root) {
+                    Some(folder) => Roots::Named(folder),
+                    None => Roots::Started(Some(root).filter(|root| !is_the_plugins(root))),
+                })
+                .await?;
                 0
             }
             Some(Command::Setup {
@@ -455,6 +483,7 @@ fn main() -> anyhow::Result<()> {
                 with,
                 timeout_seconds,
                 fresh,
+                times,
                 no_local,
                 command,
             }) => {
@@ -467,6 +496,7 @@ fn main() -> anyhow::Result<()> {
                         with,
                         timeout_seconds,
                         fresh,
+                        times,
                         no_local,
                     },
                 )
@@ -479,6 +509,7 @@ fn main() -> anyhow::Result<()> {
             }) => routing::cli::status(&key, &join_command(&command)),
             Some(Command::Check {
                 fresh,
+                times,
                 quiet,
                 taken,
                 hold,
@@ -491,6 +522,7 @@ fn main() -> anyhow::Result<()> {
                     routing::cli::check(routing::cli::CheckArgs {
                         command,
                         fresh,
+                        times,
                         quiet,
                         taken,
                         hold,
@@ -605,8 +637,8 @@ fn main() -> anyhow::Result<()> {
     std::process::exit(code);
 }
 
-async fn serve_stdio(root: PathBuf) -> anyhow::Result<()> {
-    let server = MachineStream::new(Roots::Fixed(root));
+async fn serve_stdio(roots: Roots) -> anyhow::Result<()> {
+    let server = MachineStream::new(roots);
     server.prefetch().await;
     // It has its client's name now.
     let running = server.clone().serve(rmcp::transport::stdio()).await?;

@@ -158,7 +158,7 @@ async fn whether_it_failed_before_the_changes_is_said() {
     let mut client = McpClient::start(sandbox.command(&fake, Some(KEY))).await;
     let own = json!({"command": "fixture gate"});
     let on_head = json!({"command": "fixture gate", "commit": "HEAD"});
-    let hint = " To see whether it failed before your changes, run it with `commit: \"HEAD\"`: ";
+    let hint = " To see whether it failed before your changes, make the same call with `commit: \"HEAD\"`: ";
 
     let failed = client.call("check", own.clone()).await;
     assert!(text_of(&failed).contains(hint), "{failed}");
@@ -291,7 +291,7 @@ async fn a_new_test_goes_onto_a_commit_without_the_fix() {
         ),
     ] {
         let refused = client.call("check", asked).await;
-        assert_eq!(text_of(&refused), why);
+        assert_eq!(text_of(&refused).lines().next(), Some(why));
     }
     let asked = json!({"command": "fixture gate", "commit": "HEAD", "with": "src/none.rs"});
     let none = client.call("check", asked).await;
@@ -335,10 +335,9 @@ async fn an_agent_checks_a_commit_beside_its_work() {
         ),
     ] {
         let none = client.call(tool, asked).await;
-        assert_eq!(
-            text_of(&none),
-            format!("{tool} was not run: no commit is called v9.")
-        );
+        let text = text_of(&none);
+        let why = format!("{tool} was not run: no commit is called v9.");
+        assert_eq!(text.lines().next(), Some(why.as_str()));
     }
     client.stop().await;
 }
@@ -758,7 +757,7 @@ async fn an_agent_finds_the_commit_that_broke_it() {
         client.instructions
     );
     // It is pointed to where it helps: the checkout holds nothing that is not committed.
-    let hint = " The checkout is as it was committed: if this passed once, `bisect` finds";
+    let hint = " The checkout is as it was committed: if this passed once, `bisect` with ";
     let own = json!({"command": "fixture gate"});
     let failed = client.call("check", own.clone()).await;
     assert!(text_of(&failed).contains(hint), "{failed}");

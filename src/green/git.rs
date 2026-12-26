@@ -14,6 +14,8 @@ use mcp_client::checkout_snapshot::EMPTY_TREE;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
+use crate::checkouts;
+
 /// Paths handed to one git command at most, and their characters together.
 const PATHS_PER_CALL: usize = 200;
 const CHARS_PER_CALL: usize = 16_000;
@@ -55,6 +57,9 @@ pub struct Head {
     /// `None` before the first commit.
     #[serde(default)]
     pub commit: Option<String>,
+    /// When the checkout was made (RFC 3339). Older versions did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<String>,
 }
 
 impl Head {
@@ -76,6 +81,9 @@ impl Head {
         Self {
             branch: line(branch),
             commit: line(commit),
+            made: checkouts::top_of(root)
+                .and_then(|top| checkouts::made_at(&top))
+                .map(|made| super::index::stamp(made.into())),
         }
     }
 }
@@ -119,6 +127,14 @@ pub struct About {
 pub struct Repo {
     pub root: PathBuf,
     objects: PathBuf,
+}
+
+/// Whether git ignores `folder` in the checkout it lies in.
+pub async fn ignores(folder: &Path) -> bool {
+    // This command takes no paths by the letter, and a dot is one either way.
+    let env = [("GIT_LITERAL_PATHSPECS", OsString::from("0"))];
+    let asked = run(folder, &env, None, &["check-ignore", "-q", "."]);
+    asked.await.is_ok()
 }
 
 /// Run git in `dir`. The repository's hooks, file monitor and split index stay out of it.

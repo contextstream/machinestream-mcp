@@ -98,10 +98,8 @@ async fn an_agent_sees_what_changed_and_goes_back_and_forth() {
         .call("restore_last_green", json!({"state": "0000000000"}))
         .await;
     assert_eq!(wrong["isError"], true);
-    assert_eq!(
-        text_of(&wrong),
-        "restore_last_green did not go back: no state 0000000000 is kept for this checkout."
-    );
+    let why = "restore_last_green did not go back: no state 0000000000 is kept for this checkout.";
+    assert_eq!(text_of(&wrong).lines().next(), Some(why));
     client.stop().await;
 }
 
@@ -404,7 +402,7 @@ async fn an_agent_and_a_person_read_what_passed_on_a_commit() {
     ] {
         let refused = client.call("proof", arguments).await;
         assert_eq!(refused["isError"], true);
-        assert_eq!(text_of(&refused), why);
+        assert_eq!(text_of(&refused).lines().next(), Some(why));
     }
     // For a script, not knowing is another thing than no.
     let unknown = cli(&sandbox, &fake, None, &["proof", "nowhere"]).await;

@@ -24,7 +24,7 @@ use super::shelf::{indexes, shelf_for, Files, Shelf};
 use super::{no_copy, GreenStore, COPY_LIMITS};
 use crate::for_others::for_others;
 use crate::format::{age_text, seconds_text};
-use crate::status::{has_known_ids, one_line, OTHER_IDS};
+use crate::status::one_line;
 
 /// How long ago a command may have passed on other files and still be worth a word.
 const LATELY_HOURS: i64 = 24;
@@ -132,9 +132,6 @@ impl GreenStore {
             .await
             .map_err(no_copy)?;
         let root = start.root().to_path_buf();
-        if !has_known_ids(&root).await {
-            return Err(OTHER_IDS.to_string());
-        }
         let repo = Repo::open(&root).await?;
         let commit = repo.commit(commit.unwrap_or("HEAD")).await?;
         let head = Head::read(folder).await;
@@ -254,7 +251,7 @@ impl Work<'_> {
     /// made of them. A branch is often made just before the commit.
     fn has(&self, state: &State) -> bool {
         let stood_on = state.head.commit.as_ref();
-        self.line.holds(&state.head, state.clean)
+        self.line.state(state)
             || self.now == Some(state.tree.as_str())
             || stood_on.is_some_and(|commit| self.commit.parents.contains(commit))
     }

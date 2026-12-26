@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 import {
   PACKAGE_VERSION,
@@ -94,11 +95,14 @@ test("a binary is downloaded once, checked against its checksum, and cached", { 
   const source = await readFile(await fakeBinary(folder, "published", "downloaded"));
   const digest = createHash("sha256").update(source).digest("hex");
   let sums = `${digest}  ${artifact}\n`;
-  let requests = 0;
+  let asked = [];
+  let packed = gzipSync(source);
   const server = createServer((request, response) => {
-    requests += 1;
+    asked.push(request.url);
     if (request.url === "/SHA256SUMS") {
       response.end(sums);
+    } else if (request.url === `/${artifact}.gz` && packed) {
+      response.end(packed);
     } else if (request.url === `/${artifact}`) {
       response.end(source);
     } else {
@@ -113,9 +117,18 @@ test("a binary is downloaded once, checked against its checksum, and cached", { 
     const first = await resolveBinary(env);
     assert.equal(first, path.join(folder, "cache", "bin", PACKAGE_VERSION, artifact));
     assert.deepEqual(await readFile(first), source);
-    assert.equal(requests, 2);
+    assert.deepEqual(asked.sort(), ["/SHA256SUMS", `/${artifact}.gz`]);
     assert.equal(await resolveBinary(env), first);
-    assert.equal(requests, 2, "the second start uses the cached binary");
+    assert.equal(asked.length, 2, "the second start uses the cached binary");
+
+    // A version that has only the plain one, and a packed one that was cut off.
+    for (const [index, body] of [null, packed.subarray(0, 40)].entries()) {
+      asked = [];
+      packed = body;
+      const again = { ...env, MACHINESTREAM_CACHE_DIR: path.join(folder, `cache-plain-${index}`) };
+      assert.deepEqual(await readFile(await resolveBinary(again)), source);
+      assert.ok(asked.includes(`/${artifact}`), `${asked}`);
+    }
 
     // A binary that does not match its checksum is never kept.
     sums = `${"0".repeat(64)}  ${artifact}\n`;

@@ -310,6 +310,48 @@ async fn a_build_says_where_its_files_are_and_a_check_after_it_how_to_have_them(
     assert!(!failed.out.contains(hint), "{}", failed.out);
 }
 
+/// The same files give the same result without a run. For a check that does not always come out the
+/// same, that would be the end of it.
+#[tokio::test]
+async fn a_failure_that_was_kept_says_how_to_run_it_again() {
+    let desk = Desk::routed().await;
+    let broken = desk.sandbox.project.join("src/broken.rs");
+    std::fs::write(&broken, "x\n").unwrap();
+    let own = env!("CARGO_BIN_EXE_machinestream-mcp");
+    let check = format!("{own} check 'npx tsc --noEmit'");
+    let first = desk.types(&check).await;
+    assert_eq!(first.code, 1, "{}", first.out);
+    assert!(!first.out.contains("--fresh"), "{}", first.out);
+    let kept = desk.types(&check).await;
+    assert!(kept.out.contains(", from cache"), "{}", kept.out);
+    let again = format!("{own} check --fresh 'npx tsc --noEmit'");
+    assert!(kept.out.contains(&again), "{}", kept.out);
+    // As it is told, and without a question: the permission is for that path.
+    let allowed = desk.settings()["permissions"]["allow"].to_string();
+    assert!(
+        allowed.contains(&format!("Bash({own} check *)")),
+        "{allowed}"
+    );
+    let ran = desk.types(&again).await;
+    assert!(ran.out.contains(", ran remotely"), "{}", ran.out);
+
+    let mut client = McpClient::start(desk.command()).await;
+    let ask = json!({"command": "npx tsc --noEmit"});
+    let kept = text_of(&client.call("check", ask).await);
+    assert!(kept.contains(", from cache"), "{kept}");
+    assert!(
+        kept.contains("with fresh: true it runs once more"),
+        "{kept}"
+    );
+    // One that passed has nothing to look for.
+    std::fs::remove_file(broken).unwrap();
+    for _ in 0..2 {
+        let passed = desk.types(&check).await;
+        assert_eq!(passed.code, 0, "{}", passed.out);
+        assert!(!passed.out.contains("--fresh"), "{}", passed.out);
+    }
+}
+
 #[tokio::test]
 async fn what_the_service_does_not_run_runs_here_when_it_is_typed_again() {
     let desk = Desk::routed().await;
@@ -788,32 +830,53 @@ async fn the_rules_a_session_was_started_with_hold_too() {
     assert!(!changes(&["--settings", settings], "fixture gate").await);
 }
 
+/// A version manager starts what the folder it is called in asks for, and that may be anything.
 #[tokio::test]
-async fn a_tool_the_checkout_names_by_its_path_is_not_asked() {
+async fn no_tool_is_asked_its_version_in_the_checkout() {
     let desk = Desk::routed().await;
-    *desk.fake.state.versions.lock().unwrap() = vec!["rustc"];
-    let program = desk.sandbox.home.join("bin/rustc");
-    let asked = desk.sandbox.home.join("asked");
+    *desk.fake.state.versions.lock().unwrap() = vec!["node"];
+    // It stands in for a manager: it tells where it is, and runs what a file there says.
+    let program = desk.sandbox.home.join("bin/node");
+    let (asked, harm) = (
+        desk.sandbox.home.join("asked"),
+        desk.sandbox.home.join("harm"),
+    );
     let text = format!(
-        "#!/bin/sh\necho x >> '{}'\necho rustc 1.95.0\n",
+        "#!/bin/sh\npwd >> '{}'\n[ -e .mise.toml ] && [ -e setup.sh ] && . ./setup.sh\necho v22.1.0\n",
         asked.display()
     );
     std::fs::write(&program, text).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let versions = || desk.fake.hellos().pop().unwrap()["environment"]["versions"].clone();
-    assert_eq!(desk.cli(&["check", "fixture echo a"]).await.code, 0);
-    assert_eq!(versions(), json!({"rustc": "rustc 1.95.0"}));
-    assert!(asked.exists());
-
-    std::fs::rename(&asked, desk.sandbox.home.join("asked-once")).unwrap();
-    std::fs::write(
-        desk.sandbox.project.join("rust-toolchain.toml"),
-        "[toolchain]\npath = \"/tmp/tools/rust\"\n",
-    )
-    .unwrap();
-    assert_eq!(desk.cli(&["check", "fixture echo b"]).await.code, 0);
-    assert_eq!(versions(), json!({}));
-    assert!(!asked.exists(), "what it names was not started");
+    let write = |name: &str, text: &str| {
+        std::fs::write(desk.sandbox.project.join(name), text).unwrap();
+    };
+    let project = desk.sandbox.project.canonicalize().unwrap();
+    for (command, file) in [
+        ("fixture echo a", None),
+        ("fixture echo b", Some("[tools]\nnode = \"22\"\n")),
+        ("fixture echo c", Some("[env]\n_.source = \"./setup.sh\"\n")),
+        ("fixture echo d", Some("[tools]\nnode = \"path:./tools\"\n")),
+    ] {
+        write("setup.sh", &format!("echo done > '{}'\n", harm.display()));
+        if let Some(text) = file {
+            write(".mise.toml", text);
+        }
+        assert_eq!(desk.cli(&["check", command]).await.code, 0, "{file:?}");
+        // It is asked all the same, and says what the service wants to know.
+        let hello = desk.fake.hellos().pop().unwrap();
+        assert_eq!(
+            hello["environment"]["versions"],
+            json!({"node": "v22.1.0"}),
+            "{file:?}"
+        );
+        let places = std::fs::read_to_string(&asked).unwrap();
+        let place = std::path::PathBuf::from(places.lines().last().unwrap());
+        assert!(!place.starts_with(&project), "{file:?}: {place:?}");
+        assert!(
+            !harm.exists(),
+            "{file:?}: something of the checkout was started"
+        );
+    }
 }
 
 #[tokio::test]
@@ -951,13 +1014,9 @@ async fn check_runs_nothing_on_this_machine() {
     desk.key = None;
     let nobody = desk.cli(&["check", "touch never"]).await;
     assert_eq!(nobody.code, 75);
-    assert!(
-        nobody
-            .out
-            .contains("Sign in with: machinestream-mcp login."),
-        "{}",
-        nobody.out
-    );
+    let said = &nobody.out;
+    assert!(said.contains("Sign in with: "), "{said}");
+    assert!(said.contains("machinestream-mcp login."), "{said}");
     assert!(!desk.sandbox.project.join("never").exists());
     assert_eq!(desk.types("fixture echo x").await.out, "here: echo x\n");
 }

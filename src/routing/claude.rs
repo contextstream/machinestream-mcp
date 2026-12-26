@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::rules::{self, Rules};
 use super::settings::{parse, Entries, Entry, SettingsFile, State};
 use super::{Changed, Machine, Memory, Session, Stays, Switch};
-use crate::config::Settings;
+use crate::config::{self, Settings};
 use crate::ready;
 
 /// What stands in its settings: a hook that changes a line, and two that nobody waits for.
@@ -57,6 +57,16 @@ pub fn file() -> Option<SettingsFile> {
 }
 
 impl SettingsFile {
+    /// Whether Claude Code has the MachineStream plugin, which brings this server along.
+    pub fn has_our_plugin(&self) -> bool {
+        let text = self.text().ok().flatten().unwrap_or_default();
+        let settings: Value = serde_json::from_str(rules::without_mark(&text)).unwrap_or_default();
+        let plugins = settings["enabledPlugins"].as_object();
+        plugins.into_iter().flatten().any(|(name, on)| {
+            name.split('@').next() == Some(crate::install::ENTRY_NAME) && on == &Value::Bool(true)
+        })
+    }
+
     /// Whether the ContextStream MCP's own hook hands checks over here.
     pub fn contextstream_does_it(&self) -> bool {
         let text = self.text().ok().flatten().unwrap_or_default();
@@ -114,7 +124,7 @@ pub fn lets_checks_go(project: &Path) -> bool {
     let rules = rules_for(project);
     rules.let_tool_go(crate::engine::CHECK_TOOL)
         || (on()
-            && std::env::current_exe()
+            && config::own_program()
                 .is_ok_and(|program| rules.let_checks_go(&super::shell_word(&program))))
 }
 
@@ -156,7 +166,7 @@ fn before(call: &Value, line: &str, cwd: &Path) -> Option<String> {
         return None;
     }
     let machine = Machine::read(&Settings::resolve())?;
-    let program = super::shell_word(&std::env::current_exe().ok()?);
+    let program = super::shell_word(&config::own_program().ok()?);
     let project = std::env::var_os("CLAUDE_PROJECT_DIR").map_or_else(|| cwd.into(), PathBuf::from);
     let outside = call["tool_input"]["dangerouslyDisableSandbox"] == true;
     let rules = || {

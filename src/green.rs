@@ -35,7 +35,7 @@ mod swap;
 pub(crate) mod tests;
 
 pub use compare::{Change, Left, What};
-pub use git::{About, Blob, Commit, Head, Repo, Way};
+pub use git::{ignores, About, Blob, Commit, Head, Repo, Way};
 pub use index::{without_tail, Ask, Beside, Choice, Failing, Seen, State};
 pub use proof::{proof_markdown, proof_schema, proof_structured, proof_text, Elsewhere, Proof};
 pub use say::{
@@ -245,8 +245,8 @@ impl GreenStore {
                     at: now.clone(),
                     run_id: run.run_id.to_string(),
                     head: Head {
-                        branch: None,
                         commit: Some(at.commit.id.clone()),
+                        ..Head::default()
                     },
                     clean: at.with.is_empty(),
                     beside: Some(run.beside.clone()),
@@ -456,7 +456,7 @@ impl GreenStore {
         let open = self.open(folder).await?;
         let state = open
             .index
-            .to_undo(&open.now.target_tree)
+            .to_undo(&open.now.target_tree, &open.line)
             .ok_or("there is no restore to undo in this checkout")?;
         let choice = open.index.choice(state, &[]);
         open.put_back(folder, choice, true).await

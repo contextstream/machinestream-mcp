@@ -521,10 +521,11 @@ async fn it_is_turned_on_and_off_for_each_client_that_is_there() {
     let shown = desk.cli(&["routing"]).await;
     assert!(shown.contains("On: Claude Code"), "{shown}");
     assert!(shown.contains("Off: Codex"), "{shown}");
-    assert!(
-        shown.contains("Turn it on with: machinestream-mcp routing on codex"),
-        "{shown}"
-    );
+    // By its path, since its name is not on the PATH here.
+    let turn_on = "/machinestream-mcp routing on codex";
+    let line = shown.lines().last().unwrap().trim();
+    assert!(line.starts_with("Turn it on with: /"), "{shown}");
+    assert!(line.ends_with(turn_on), "{shown}");
 }
 
 /// `routing` and `routing why` say what becomes of a line in the client that is there.

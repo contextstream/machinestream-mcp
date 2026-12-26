@@ -14,6 +14,7 @@ use mcp_client::frames::env_name_forwardable;
 use super::line::{self, is_assignment};
 use super::packages::{self, Package, Script};
 use super::Why;
+use crate::checkouts;
 use crate::own_programs;
 
 /// Options that keep a check running until somebody stops it, or open a window for somebody.
@@ -596,7 +597,7 @@ fn is_a_workspace(folder: &Path) -> bool {
     let holds = |folder: &Path, file: &str, sign: &str| {
         std::fs::read_to_string(folder.join(file)).is_ok_and(|text| text.contains(sign))
     };
-    let top = own_programs::checkout_of(folder).unwrap_or(folder);
+    let top = checkouts::checkout_of(folder).unwrap_or(folder);
     folder
         .ancestors()
         .take_while(|one| one.starts_with(top))
@@ -1004,7 +1005,7 @@ fn of_places(words: &[&str], folder: Option<&Path>) -> Option<Why> {
             return path.starts_with('/') && !path.starts_with("/dev/") && Path::new(path).exists();
         };
         let full = plain_path(&folder.join(path));
-        let inside = own_programs::checkout_of(folder).is_some_and(|root| full.starts_with(root));
+        let inside = checkouts::checkout_of(folder).is_some_and(|root| full.starts_with(root));
         let names_a_place = path.starts_with('/') || path.split('/').any(|part| part == "..");
         names_a_place && !inside && !full.starts_with("/dev") && full.exists()
     };

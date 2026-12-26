@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::check::{CheckResult, Place};
 use crate::green::{last_passed_text, Reader};
+use crate::install::called;
 
 /// Lines of output shown when the caller does not say.
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 200;
@@ -206,6 +207,26 @@ pub fn before_the_changes(result: &CheckResult) -> Option<String> {
     }
 }
 
+/// `text` as one word of a shell.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Whether `result` is a failure that was kept from an earlier run. Somebody who makes the same
+/// call again may want to see whether it always comes out so.
+fn is_a_kept_failure(result: &CheckResult) -> bool {
+    result.cached && result.passed() == Some(false) && result.was_stopped().is_none()
+}
+
+/// What to type to have such a failure of `command` run once more. `program` is this one, as the
+/// shell calls it.
+pub fn how_to_run_it_again(result: &CheckResult, program: &str, command: &str) -> Option<String> {
+    let again = format!("{program} check --fresh {}", quoted(command));
+    is_a_kept_failure(result).then(|| {
+        format!("That is the result kept for these files. To see whether it always comes out so: {again}")
+    })
+}
+
 /// What to type when `command`, run in the folder `cwd` with a time limit, fails on what is
 /// committed.
 pub fn how_to_find_the_commit(
@@ -217,7 +238,7 @@ pub fn how_to_find_the_commit(
         let is_plain = |c: char| c.is_ascii_alphanumeric() || plain.contains(c);
         match text.chars().all(is_plain) {
             true => text.to_string(),
-            false => format!("'{}'", text.replace('\'', "'\\''")),
+            false => quoted(text),
         }
     };
     let cwd = cwd.map(|cwd| format!("--cwd {} ", as_typed(cwd, "_-./")));
@@ -225,7 +246,7 @@ pub fn how_to_find_the_commit(
     let options = [cwd, limit].map(Option::unwrap_or_default).concat();
     // Words are put together again, and what the shell would read is not.
     let command = as_typed(command, " _-./:=@%+,");
-    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: machinestream-mcp bisect {options}{command}")
+    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: {} bisect {options}{command}", called())
 }
 
 /// How many output lines to show for `result` when the caller asked for `asked`.
@@ -343,13 +364,17 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
             let nobody_knows = result.last_passed.is_none() && result.on_last_commit.is_none();
             let was_stopped = result.was_stopped().is_some();
             if result.fails_as_committed() && !was_stopped {
-                next.push_str(" The checkout is as it was committed: if this passed once, `bisect` finds the commit that broke it.");
+                next.push_str(" The checkout is as it was committed: if this passed once, `bisect` with the same `cwd` finds the commit that broke it.");
             } else if result.place == Place::Remote
+                && result.passed() == Some(false)
                 && result.at.is_none()
                 && nobody_knows
                 && !was_stopped
             {
-                next.push_str(" To see whether it failed before your changes, run it with `commit: \"HEAD\"`: nothing has to be stashed.");
+                next.push_str(" To see whether it failed before your changes, make the same call with `commit: \"HEAD\"`: nothing has to be stashed.");
+            }
+            if is_a_kept_failure(result) {
+                next.push_str(" This is the result kept for these exact files: with fresh: true it runs once more, for a check that may not always come out so.");
             }
             lines.push(String::new());
             lines.push(next);
@@ -428,6 +453,7 @@ pub fn check_output_schema() -> Value {
                 "changed_count": {"type": "integer"}
             }}, {"type": "null"}], "description": "For a command that failed: when it last passed in this checkout, and what is different since."},
             "on_last_commit": {"anyOf": [{"type": "object", "properties": {"passed": {"type": "boolean"}, "run_id": {"type": "string"}, "nothing": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "What was not there yet, so that nothing was checked: a new test, for example."}, "otherwise": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "How it failed there, when that was another failure."}}}, {"type": "null"}], "description": "For a command that failed with changes in the checkout: how it came out on the last commit without them. Null when that is not known: `commit: \"HEAD\"` tells it."},
+            "repeated": crate::steady::schema(),
             "billing": {
                 "type": "object",
                 "properties": {

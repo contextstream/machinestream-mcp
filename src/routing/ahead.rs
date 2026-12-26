@@ -187,7 +187,7 @@ pub(super) fn run_with(
 /// watches its input, which this process holds open for as long as it is there.
 fn run_one(step: &Step, key: &str, shell: &Shell) -> Result<i32, Option<String>> {
     let slip = Slip::at(key).map_err(|_| None)?;
-    let program = std::env::current_exe().map_err(|_| None)?;
+    let program = crate::config::own_program().map_err(|_| None)?;
     let mut command = match shell {
         Shell::Login(shell) => {
             let mut command = Command::new(shell);

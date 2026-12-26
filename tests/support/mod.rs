@@ -11,6 +11,8 @@
 //! - `fixture fail`: prints a compiler-style error and exits 101, with one extracted failure.
 //! - `fixture build`: a build that passes; its files stay with the service.
 //! - `fixture gate`: exits 1 when a changed file has `broken` in its name, else 0.
+//! - `fixture dice <letters>`: each run comes out as the next letter says: `p` passes, `f` fails one
+//!   test, `g` that one and another, `x` is declined. The last letter stands for all that follow.
 //! - `fixture refuse`, or any command holding `#refuse`: the stream declines it (exit 75).
 //! - `fixture break`: prints some output, then drops the connection.
 //! - `fixture credits`: the API answers that the account is out of credits.
@@ -712,6 +714,33 @@ where
                 "ran_seconds": 0.2, "cache": "miss", "engine": "build"}));
             send_frame(&mut sink, b'J', &frame).await;
         }
+        Some("dice") => {
+            let letters: Vec<char> = words[2].chars().collect();
+            let earlier = {
+                let hellos = state.hellos.lock().unwrap();
+                let is_it = |hello: &&Value| hello["command"] == command.as_str();
+                hellos.iter().filter(is_it).count() - 1
+            };
+            let letter = letters[earlier.min(letters.len() - 1)];
+            if letter == 'x' {
+                let frame = result(json!({"ran": false, "exit": 75, "reason": "no more dice"}));
+                send_frame(&mut sink, b'J', &frame).await;
+                return true;
+            }
+            let failed: &[&str] = match letter {
+                'f' => &["rounds to the cent"],
+                'g' => &["rounds to the cent", "sorts the basket"],
+                _ => &[],
+            };
+            let mut said = "TAP version 13\nok 1 - adds taxes\n".to_string();
+            for (at, name) in failed.iter().enumerate() {
+                said.push_str(&format!("not ok {} - {name}\n", at + 2));
+            }
+            send_frame(&mut sink, b'O', said.as_bytes()).await;
+            let frame = json!({"ran": true, "exit": i32::from(!failed.is_empty()),
+                "seconds": 1.2, "ran_seconds": 1.0, "cache": "miss"});
+            send_frame(&mut sink, b'J', &result(frame)).await;
+        }
         Some("gate") if is_one_of(&state.empty_trees) => {
             let said = b"error: no test target named `gate` in default-run packages\n";
             send_frame(&mut sink, b'O', said).await;
@@ -980,6 +1009,8 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("MACHINESTREAM_API_URL", &fake.api_url)
             .env("MACHINESTREAM_UPDATE_CHECK", "off")
+            // The tests read results as programs do. What an agent gets has its own test.
+            .env("MACHINESTREAM_STRUCTURED", "on")
             .current_dir(&self.project)
             .kill_on_drop(true);
         if let Some(key) = key {
@@ -999,6 +1030,11 @@ pub struct McpClient {
     pub notifications: Vec<Value>,
     /// What the server told the client about itself.
     pub instructions: String,
+    pub capabilities: Value,
+    /// The folders this client lists when it is asked for them. Without any it does not answer.
+    pub folders: Vec<PathBuf>,
+    /// How long it takes for the next answer to such a question.
+    pub thinks: Duration,
 }
 
 impl McpClient {
@@ -1008,12 +1044,20 @@ impl McpClient {
     }
 
     pub async fn start_with(command: tokio::process::Command, capabilities: Value) -> Self {
+        Self::start_as("fixture-client", command, capabilities).await
+    }
+
+    pub async fn start_as(
+        name: &str,
+        command: tokio::process::Command,
+        capabilities: Value,
+    ) -> Self {
         let mut client = Self::spawn(command).await;
         let initialized = client
             .request(
                 "initialize",
                 json!({"protocolVersion": "2025-06-18", "capabilities": capabilities,
-                    "clientInfo": {"name": "fixture-client", "version": "0"}}),
+                    "clientInfo": {"name": name, "version": "0"}}),
             )
             .await;
         assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
@@ -1021,6 +1065,7 @@ impl McpClient {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        client.capabilities = initialized["result"]["capabilities"].clone();
         client.notify("notifications/initialized", json!({})).await;
         client
     }
@@ -1053,6 +1098,9 @@ impl McpClient {
             inbox,
             next_id: 0,
             instructions: String::new(),
+            capabilities: Value::Null,
+            folders: Vec::new(),
+            thinks: Duration::ZERO,
             notifications: Vec::new(),
         }
     }
@@ -1094,14 +1142,31 @@ impl McpClient {
             {
                 return Some(message);
             }
-            // A request from the server (roots, elicitation) is answered as unsupported.
-            if let (Some(server_id), Some(_)) = (message.get("id"), message.get("method")) {
-                let refusal = json!({"jsonrpc": "2.0", "id": server_id,
-                    "error": {"code": -32601, "message": "not supported by the fixture client"}});
-                self.send(refusal).await;
+            // A request from the server is answered as unsupported, but for the folders it asks
+            // for, when there are some.
+            if let (Some(server_id), Some(method)) = (message.get("id"), message.get("method")) {
+                let answer = if method == "roots/list" && !self.folders.is_empty() {
+                    tokio::time::sleep(std::mem::take(&mut self.thinks)).await;
+                    json!({"jsonrpc": "2.0", "id": server_id, "result": self.listed()})
+                } else {
+                    json!({"jsonrpc": "2.0", "id": server_id,
+                        "error": {"code": -32601, "message": "not supported by the fixture client"}})
+                };
+                self.send(answer).await;
             }
             self.notifications.push(message);
         }
+    }
+
+    /// Its folders, as the protocol lists them.
+    pub fn listed(&self) -> Value {
+        let url = |folder: &PathBuf| format!("file://{}", folder.display());
+        let roots: Vec<Value> = self
+            .folders
+            .iter()
+            .map(|folder| json!({"uri": url(folder)}))
+            .collect();
+        json!({"roots": roots})
     }
 
     pub async fn request(&mut self, method: &str, params: Value) -> Value {

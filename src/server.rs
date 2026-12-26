@@ -29,10 +29,13 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::bisect;
 use crate::catalog::{self, Catalog};
 use crate::check::{self, CheckEvent, CheckResult, CheckSpec, Place, RunOptions};
+use crate::checkouts::{self, Here, Known, Said, Unplaced};
+use crate::client_folders::Asking;
 use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
 use crate::green::{self, Ask, GreenStore, Reader};
+use crate::install;
 use crate::newer;
 use crate::on_commit::At;
 use crate::ready;
@@ -40,6 +43,7 @@ use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
+use crate::steady;
 
 pub const SERVER_NAME: &str = "machinestream";
 pub const SERVER_TITLE: &str = "MachineStream";
@@ -77,18 +81,40 @@ pub fn instructions(last_green: bool, sends_checks: bool) -> String {
 /// How a session's working folder is chosen.
 #[derive(Debug, Clone)]
 pub enum Roots {
-    /// One folder for the whole process (stdio).
-    Fixed(PathBuf),
+    /// One session (stdio), whose client started this process in this folder. `None`: in a folder
+    /// that has nothing to do with it, as some clients do with the server of a plugin.
+    Started(Option<PathBuf>),
+    /// One session (stdio), about the folder that somebody named for it.
+    Named(PathBuf),
     /// Folders HTTP sessions may work in; the first is the default.
     Allowed(Vec<PathBuf>),
 }
 
+impl Roots {
+    /// Whether this process serves the one session that started it.
+    fn is_local(&self) -> bool {
+        !matches!(self, Self::Allowed(_))
+    }
+
+    /// The folder of that session, as far as it is known from the start.
+    fn own(&self) -> Option<&Path> {
+        match self {
+            Self::Started(folder) => folder.as_deref(),
+            Self::Named(folder) => Some(folder),
+            Self::Allowed(_) => None,
+        }
+    }
+}
+
 pub struct Core {
     roots: Roots,
+    /// What was known of a session when this server started.
+    start: Known,
+    /// The folders that the client of this process said since.
+    before: Mutex<Vec<PathBuf>>,
     login: Arc<Login>,
-    /// The folder the client named as its workspace, asked once when the process's own
-    /// folder is not a checkout.
-    client_root: tokio::sync::OnceCell<Option<PathBuf>>,
+    /// How the client of this process answers when it is asked for its folders.
+    asking: Asking,
     catalog: Arc<Catalog>,
     engines: tokio::sync::Mutex<HashMap<String, Arc<Engine>>>,
     /// The client of the newest request, for announcing a changed tool list.
@@ -137,19 +163,61 @@ fn object(value: Value) -> Arc<JsonObject> {
     }
 }
 
+/// `cwd` of a tool that runs a command.
+const CWD: &str = "The folder to run in, by its absolute path: the one you work in, or one below it. The files of its checkout are the ones that count.";
+
+/// `cwd` of a tool that is about a checkout as a whole.
+const CHECKOUT: &str =
+    "The absolute path of the folder you work in. The answer is about the checkout it belongs to.";
+
+/// Behind either of them, where somebody named a folder for this server.
+const HAS_A_DEFAULT: &str =
+    " Default: the folder this server was set up for. A relative path starts there.";
+
+/// Whether a call of `name` has to say its folder. The others hold for the whole machine.
+fn is_about_a_checkout(name: &str) -> bool {
+    !matches!(name, STATUS | SETUP | RUN_OUTPUT)
+}
+
+/// Have every call of `tool` say its folder, or tell what goes for one that does not.
+fn ask_for_the_folder(tool: &mut Tool, is_required: bool) {
+    let mut schema = (*tool.input_schema).clone();
+    // A tool that the account brings along may not know of it.
+    let known = schema.entry("properties").or_insert_with(|| json!({}));
+    let Some(known) = known.as_object_mut() else {
+        return;
+    };
+    let folder = known
+        .entry("cwd")
+        .or_insert_with(|| json!({"type": "string", "maxLength": 1000, "description": CHECKOUT}));
+    if !is_required {
+        if let Some(Value::String(text)) = folder.get_mut("description") {
+            text.push_str(HAS_A_DEFAULT);
+        }
+    } else if let Some(required) = schema
+        .entry("required")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
+        required.push(json!("cwd"));
+    }
+    tool.input_schema = Arc::new(schema);
+}
+
 fn check_tool_definition() -> Tool {
     Tool::new(
-        "check",
+        CHECK,
         "Run one build, test, lint or type-check command remotely on MachineStream, against the exact state of this checkout (committed, uncommitted and untracked files), and get back the command's own exit code and output. Use it instead of the shell for commands such as `cargo test`, `npx tsc --noEmit`, `pytest` or `go vet ./...`. Do not use it for commands that deploy, publish, change files, start a server or need secrets: run those yourself. If the result says the command was not run remotely, run it locally as written (that is a routing answer, not a failure). The same command on unchanged files returns the saved result at no cost. To run several commands at once, use `check_parallel`.",
         object(json!({
             "type": "object",
             "properties": {
                 "command": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "The command, as you would type it in a shell from the working folder (or from `cwd`). Example: `cargo test -p api`."},
-                "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder. Defaults to the working folder."},
+                "cwd": {"type": "string", "maxLength": 1000, "description": CWD},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop the command after this many seconds."},
                 "commit": {"type": "string", "maxLength": 250, "description": "Run on exactly the files of this commit (an id, a branch or a tag) instead of the checkout's. The checkout is not touched. Good for another branch, a pull request that was fetched, or a commit without the changes on top of it."},
                 "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "With `commit`: files or folders of the checkout that go onto the commit as they are now, named from the folder the command runs in. To see whether a new test catches the bug, run it on `HEAD` with only the test's file: it has to fail there."},
                 "fresh": {"type": "boolean", "description": "Run again even if the same command already ran on exactly these files (bypasses the result cache)."},
+                "times": {"type": "integer", "minimum": 2, "maximum": steady::MOST, "description": "Run it so many times on exactly the same files, one after another, and say how often it failed and which tests. For a test that may be flaky, and to see whether a repair of one holds. Each run costs what a check does, so make the command as narrow as it goes."},
                 "max_output_lines": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "How many of the last output lines to return. Default: 200 for a failing command, 30 for a passing one. The full output is always saved; read more with `run_output`."}
             },
             "required": ["command"],
@@ -169,7 +237,7 @@ fn check_tool_definition() -> Tool {
 
 fn check_parallel_tool_definition() -> Tool {
     Tool::new(
-        "check_parallel",
+        CHECK_PARALLEL,
         "Run 2 to 8 build, test, lint or type-check commands at the same time on MachineStream, all against one snapshot of this checkout, and get one result per command with failures first. Use it to verify a change in one call (for example lint, types and tests together) instead of running the commands one after another. The same rules as `check` apply: no commands that deploy, publish, change files, start a server or need secrets, and a command that comes back as not run remotely should be run locally. For a single command, use `check`.",
         object(json!({
             "type": "object",
@@ -181,12 +249,13 @@ fn check_parallel_tool_definition() -> Tool {
                         "type": "object",
                         "properties": {
                             "command": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "The command, as you would type it in a shell."},
-                            "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder."}
+                            "cwd": {"type": "string", "maxLength": 1000, "description": "A folder to run this one in, when it is another one: relative to the call's `cwd`, or an absolute path."}
                         },
                         "required": ["command"],
                         "additionalProperties": false
                     }
                 },
+                "cwd": {"type": "string", "maxLength": 1000, "description": CWD},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Stop each command after this many seconds."},
                 "commit": {"type": "string", "maxLength": 250, "description": "Run on exactly the files of this commit (an id, a branch or a tag) instead of the checkout's. The checkout is not touched."},
                 "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "With `commit`: files or folders of the checkout that go onto the commit as they are now, a new test for example."},
@@ -210,9 +279,13 @@ fn check_parallel_tool_definition() -> Tool {
 
 fn status_tool_definition() -> Tool {
     Tool::new(
-        "status",
+        STATUS,
         "Report whether remote checks are ready here and what they cost: the signed-in account, whether remote checks and the extra languages are on, the credit balance and the price, the languages the account can run, whether this folder is a git checkout a snapshot can be taken of, and the last five runs. When something is missing it names the exact next step. Read-only and free. Use it before a first check, or when a check was not run remotely and you want to know why. It runs nothing: use `check` for that.",
-        object(json!({"type": "object", "properties": {}, "additionalProperties": false})),
+        object(json!({
+            "type": "object",
+            "properties": {"cwd": {"type": "string", "maxLength": 1000, "description": CHECKOUT}},
+            "additionalProperties": false
+        })),
     )
     .with_title("Readiness and cost")
     .with_annotations(
@@ -226,13 +299,14 @@ fn status_tool_definition() -> Tool {
 
 fn setup_tool_definition() -> Tool {
     Tool::new(
-        "setup",
+        SETUP,
         "Do the next missing step toward a working remote check. Safe to call again at any time. Not signed in: starts a browser sign-in and returns the link and code to give the user. Signed in with remote checks off: says what turning them on means (they are billed in Context Credits by run time), with the price and the balance, and turns them on only when called with `enable_remote_checks: true` after the user agreed. Already set up: says so and suggests a first check. It never turns anything on or spends credits without the explicit argument. Use it when `status` or a check result says something is missing. To only look, use `status`.",
         object(json!({
             "type": "object",
             "properties": {
                 "enable_remote_checks": {"type": "boolean", "description": "Turn remote checks on for the account. Pass true only after the user agreed to the price."},
-                "enable_more_languages": {"type": "boolean", "description": "Also turn on the extra languages (for example Java, .NET, Ruby, PHP, C and C++). Pass true only after the user agreed."}
+                "enable_more_languages": {"type": "boolean", "description": "Also turn on the extra languages (for example Java, .NET, Ruby, PHP, C and C++). Pass true only after the user agreed."},
+                "cwd": {"type": "string", "maxLength": 1000, "description": CHECKOUT}
             },
             "additionalProperties": false
         })),
@@ -249,7 +323,7 @@ fn setup_tool_definition() -> Tool {
 
 fn run_output_tool_definition() -> Tool {
     Tool::new(
-        "run_output",
+        RUN_OUTPUT,
         "Read the saved output of an earlier check without running it again. Use it when a result was truncated, to search a long log with `grep`, or to look at an earlier run. Defaults to the latest run. Read-only, local and free. It cannot run a command: use `check` for that.",
         object(json!({
             "type": "object",
@@ -297,6 +371,7 @@ fn last_green_tool_definition() -> Tool {
                 "diff": {"type": "boolean", "description": "Also return what changed, as a patch from that state to the files as they are now."},
                 "state": {"type": "string", "maxLength": 64, "description": "Look at this kept state instead, by its id (from a check result or from `older`)."},
                 "command": {"type": "string", "maxLength": 2000, "description": "Look at the last state this command passed on, written exactly as it was run."},
+                "cwd": {"type": "string", "maxLength": 1000, "description": CHECKOUT},
                 "max_lines": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "The most lines of the patch to return. Default 200."}
             },
             "additionalProperties": false
@@ -321,7 +396,8 @@ fn restore_last_green_tool_definition() -> Tool {
             "properties": {
                 "state": {"type": "string", "maxLength": 64, "description": "Go back to this kept state instead, by its id (from `last_green`)."},
                 "command": {"type": "string", "maxLength": 2000, "description": "Go back to the last state this command passed on, written exactly as it was run."},
-                "undo": {"type": "boolean", "description": "Bring back the files the last restore replaced."}
+                "undo": {"type": "boolean", "description": "Bring back the files the last restore replaced."},
+                "cwd": {"type": "string", "maxLength": 1000, "description": CHECKOUT}
             },
             "additionalProperties": false
         })),
@@ -344,7 +420,8 @@ fn proof_tool_definition() -> Tool {
         object(json!({
             "type": "object",
             "properties": {
-                "commit": {"type": "string", "maxLength": 250, "description": "The commit: an id, a branch or a tag. Default: the one that is checked out."}
+                "commit": {"type": "string", "maxLength": 250, "description": "The commit: an id, a branch or a tag. Default: the one that is checked out."},
+                "cwd": {"type": "string", "maxLength": 1000, "description": CHECKOUT}
             },
             "additionalProperties": false
         })),
@@ -367,7 +444,7 @@ fn bisect_tool_definition() -> Tool {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "The command that fails, as you would type it in a shell. The narrower the better: one test file finds the same commit faster than the whole suite."},
-                "cwd": {"type": "string", "maxLength": 500, "description": "A folder inside the repository to run in, relative to the working folder."},
+                "cwd": {"type": "string", "maxLength": 1000, "description": CWD},
                 "good": {"type": "string", "maxLength": 250, "description": "A commit it passed on (an id, a branch or a tag), such as the last release. Default: one is looked for, further back each time."},
                 "bad": {"type": "string", "maxLength": 250, "description": "A commit it fails on. Default: the one that is checked out."},
                 "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "Files or folders of the checkout that go onto each commit as they are now, named from the folder the command runs in: a test that was changed, for example. A new file that the command names goes by itself, and so do tests that are not committed, when the check does not fail without them."},
@@ -388,6 +465,11 @@ fn bisect_tool_definition() -> Tool {
     .with_raw_output_schema(object(bisect::schema()))
 }
 
+const CHECK: &str = "check";
+const CHECK_PARALLEL: &str = "check_parallel";
+const STATUS: &str = "status";
+const SETUP: &str = "setup";
+const RUN_OUTPUT: &str = "run_output";
 const BISECT: &str = "bisect";
 const LAST_GREEN: &str = "last_green";
 const RESTORE_LAST_GREEN: &str = "restore_last_green";
@@ -408,6 +490,157 @@ pub fn builtin_tools() -> Vec<Tool> {
         proof_tool_definition(),
         bisect_tool_definition(),
     ]
+}
+
+/// Put the folders that a call of `name` names in the form its tool takes them. The call is about
+/// the folder that comes back, and the `cwd` that is left in `args` starts there. `None`: nobody
+/// said which folder, and the tool has an answer all the same.
+fn placed(known: &Known, name: &str, args: &mut JsonObject) -> Result<Option<Here>, Unplaced> {
+    let cwd = arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty());
+    match name {
+        CHECK_PARALLEL => placed_together(known, cwd, args).map(Some),
+        LAST_GREEN | RESTORE_LAST_GREEN | PROOF => {
+            args.remove("cwd");
+            known.here(cwd.as_deref(), true).map(Some)
+        }
+        STATUS | SETUP => {
+            args.remove("cwd");
+            match cwd {
+                Some(cwd) => {
+                    let here = known.here(Some(&cwd), true)?;
+                    Ok(Some(here.itself()))
+                }
+                None if name == STATUS => known.of_the_session().map(Some),
+                // What it does is for the account.
+                None => or_none(known.of_the_session()),
+            }
+        }
+        // By its id a run is found wherever it was.
+        RUN_OUTPUT if args.contains_key("run_id") => Ok(None),
+        RUN_OUTPUT => or_none(known.of_the_session()),
+        _ => {
+            let here = known.here(cwd.as_deref(), name != BISECT && is_of_now(args))?;
+            put_cwd(args, here.cwd.clone());
+            Ok(Some(here))
+        }
+    }
+}
+
+/// The folder `here`, for a tool that does without one.
+fn or_none(here: Result<Here, Unplaced>) -> Result<Option<Here>, Unplaced> {
+    match here {
+        Err(Unplaced::No(_)) => Ok(None),
+        here => here.map(Some),
+    }
+}
+
+/// Whether a call is about the files as they are, and not about a commit: that one may have
+/// folders that are not there now.
+fn is_of_now(args: &JsonObject) -> bool {
+    args.get("commit").is_none_or(Value::is_null)
+}
+
+/// [`placed`] for several commands, which all run on one snapshot. `cwd` is the call's own.
+fn placed_together(
+    known: &Known,
+    cwd: Option<String>,
+    args: &mut JsonObject,
+) -> Result<Here, Unplaced> {
+    let is_of_now = is_of_now(args);
+    let mut together: Option<Here> = None;
+    let mut add = |folder: Option<&str>| -> Result<Option<String>, Unplaced> {
+        let here = known.here(folder, is_of_now)?;
+        let first = together.get_or_insert_with(|| here.clone());
+        if first.root != here.root {
+            let (one, other) = (first.root.display(), here.root.display());
+            return Err(Unplaced::No(format!(
+                "the commands of one call run on one snapshot, and these are in different checkouts ({one} and {other}). Make a call for each"
+            )));
+        }
+        Ok(here.cwd)
+    };
+    // The files that go onto a commit are named from there.
+    let own = match &cwd {
+        Some(cwd) => add(Some(cwd))?,
+        None => None,
+    };
+    let checks = args.get_mut("checks").and_then(Value::as_array_mut);
+    for check in checks.into_iter().flatten() {
+        if check.is_string() {
+            *check = json!({"command": check.take()});
+        }
+        let Some(check) = check.as_object_mut() else {
+            continue;
+        };
+        let its = arg_string(check, "cwd")?.filter(|its| !its.trim().is_empty());
+        let full = match (&cwd, its) {
+            (Some(cwd), Some(its)) if !checkouts::is_absolute(&its) => Some(format!("{cwd}/{its}")),
+            (cwd, its) => its.or_else(|| cwd.clone()),
+        };
+        put_cwd(check, add(full.as_deref())?);
+    }
+    put_cwd(args, own);
+    // Without a command the tool says what it lacks.
+    together.map_or_else(|| known.here(None, is_of_now), Ok)
+}
+
+fn put_cwd(args: &mut JsonObject, cwd: Option<String>) {
+    match cwd {
+        Some(cwd) => args.insert("cwd".to_string(), Value::String(cwd)),
+        None => args.remove("cwd"),
+    };
+}
+
+/// Where a result says what it costs, for a program between this server and a client. No model
+/// gets to see it.
+pub const BILLING_META: &str = "io.machinestream/billing";
+
+/// What the call costs, by the structured form of its result.
+fn costs(structured: &Value) -> Option<Value> {
+    let one = |check: &Value| check.get("billing").cloned();
+    let several = || {
+        let checks: Vec<Value> = structured
+            .get("checks")?
+            .as_array()?
+            .iter()
+            .filter_map(one)
+            .collect();
+        let sum = structured.pointer("/summary/credits_estimated");
+        Some(json!({"credits_estimated": sum, "checks": checks}))
+    };
+    one(structured).or_else(several)
+}
+
+/// What the agent reads: the text. Claude Code, Codex and VS Code show their model the JSON of a
+/// result alone where it has some, and then nothing of the output of a failed check gets there.
+fn text_alone(mut result: CallToolResult) -> CallToolResult {
+    if let Some(structured) = result.structured_content.take() {
+        if result.content.is_empty() {
+            result.content = vec![ContentBlock::text(structured.to_string())];
+        }
+    }
+    result
+}
+
+/// Name the checkout a result is about, in its second line. A first line that ends in a colon
+/// belongs to what comes after it, and then the name goes to the end.
+fn name_checkout(result: &mut CallToolResult, folder: &Path) {
+    if let Some(Value::Object(structured)) = &mut result.structured_content {
+        let name = folder.to_string_lossy();
+        structured.entry("checkout").or_insert_with(|| json!(name));
+    }
+    let texts = result.content.iter_mut().find_map(|block| match block {
+        ContentBlock::Text(text) => Some(&mut text.text),
+        _ => None,
+    });
+    if let Some(text) = texts {
+        let first = text.lines().next().unwrap_or_default();
+        let at = match first.ends_with(':') {
+            true => text.trim_end().len(),
+            false => first.len(),
+        };
+        text.insert_str(at, &format!("\nCheckout: {}", folder.display()));
+    }
 }
 
 /// Read a string argument.
@@ -477,6 +710,8 @@ pub struct CheckArguments {
     pub commit: Option<String>,
     pub with: Vec<String>,
     pub fresh: bool,
+    /// Run it so many times, to see whether it always comes out the same.
+    pub times: Option<u64>,
     pub max_output_lines: Option<usize>,
 }
 
@@ -490,6 +725,7 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
             "commit",
             "with",
             "fresh",
+            "times",
             "max_output_lines",
         ],
     )?;
@@ -503,6 +739,7 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
         commit,
         with,
         fresh: arg_bool(args, "fresh")?.unwrap_or(false),
+        times: arg_integer(args, "times", 1, steady::MOST)?.filter(|times| *times > 1),
         max_output_lines: arg_integer(args, "max_output_lines", 0, 2000)?.map(|n| n as usize),
     })
 }
@@ -511,6 +748,8 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
 #[derive(Debug, PartialEq)]
 pub struct ParallelArguments {
     pub specs: Vec<CheckSpec>,
+    /// The call's own folder. Those of the commands stand with them.
+    pub cwd: Option<String>,
     pub timeout_seconds: Option<u64>,
     pub commit: Option<String>,
     pub with: Vec<String>,
@@ -523,6 +762,7 @@ pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, 
         args,
         &[
             "checks",
+            "cwd",
             "timeout_seconds",
             "commit",
             "with",
@@ -565,6 +805,7 @@ pub fn parse_parallel_arguments(args: &JsonObject) -> Result<ParallelArguments, 
     }
     Ok(ParallelArguments {
         specs,
+        cwd: arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty()),
         timeout_seconds: arg_integer(args, "timeout_seconds", 1, 3600)?,
         commit,
         with,
@@ -801,19 +1042,39 @@ fn ran_there(engine: &Engine, result: &CheckResult, took: Option<f64>) {
     routing::ran_there(&folder, &result.command, took, result.cached, built);
 }
 
-/// Whether `folder` is inside a git checkout (a `.git` in it or above it).
-fn in_git_checkout(folder: &Path) -> bool {
-    folder
-        .ancestors()
-        .any(|ancestor| ancestor.join(".git").exists())
+fn is_claude_code(client: &str) -> bool {
+    client.contains("claude-code")
+}
+
+fn locked<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The folder that an HTTP request is for.
+fn folder_by_header(allowed: &[PathBuf], extensions: &Extensions) -> Result<PathBuf, McpError> {
+    let parts = extensions.get::<axum::http::request::Parts>();
+    let header = parts.and_then(|parts| parts.headers.get(ROOT_HEADER));
+    let asked = header.and_then(|value| value.to_str().ok()).map(str::trim);
+    crate::http::resolve_root(allowed, asked.filter(|asked| !asked.is_empty()))
+        .map_err(|reason| McpError::invalid_params(format!("X-MachineStream-Root {reason}"), None))
 }
 
 impl MachineStream {
-    pub fn new(roots: Roots) -> Self {
+    pub fn new(mut roots: Roots) -> Self {
+        if let Roots::Allowed(allowed) = &mut roots {
+            *allowed = allowed.drain(..).map(checkouts::whole).collect();
+        }
+        let mut start = Known::new(roots.own().map(Path::to_path_buf));
+        start.is_named = !matches!(roots, Roots::Started(_));
+        if let Roots::Allowed(allowed) = &roots {
+            start.within = Some(allowed.clone());
+        }
         Self {
             core: Arc::new(Core {
                 roots,
-                client_root: tokio::sync::OnceCell::new(),
+                start,
+                before: Mutex::new(Vec::new()),
+                asking: Asking::default(),
                 login: Login::new(),
                 catalog: Catalog::new(),
                 engines: tokio::sync::Mutex::new(HashMap::new()),
@@ -825,7 +1086,7 @@ impl MachineStream {
 
     /// Start reading the catalog, so the first `tools/list` finds it ready.
     pub async fn prefetch(&self) {
-        if let Roots::Fixed(root) = &self.core.roots {
+        if let Some(root) = self.core.start.started.as_deref() {
             let settings = Settings::resolve();
             if let Some(engine) = self.engine_for(&settings, root).await {
                 self.core
@@ -837,12 +1098,11 @@ impl MachineStream {
 
     /// Have the machine ready for the first check of the session that starts now ([`ready`]).
     pub fn get_ready(&self, client: Option<&str>) {
-        let Roots::Fixed(root) = &self.core.roots else {
+        let Some(root) = self.core.start.started.as_deref() else {
             return;
         };
-        let in_claude_code =
-            self.is_claude_codes_own() || client.is_some_and(|name| name.contains("claude-code"));
-        let (server, root) = (self.clone(), root.clone());
+        let in_claude_code = self.is_claude_codes_own() || client.is_some_and(is_claude_code);
+        let (server, root) = (self.clone(), root.to_path_buf());
         tokio::spawn(async move {
             tokio::time::sleep(ready::A_SESSION).await;
             let may_go = || !in_claude_code || routing::claude::lets_checks_go(&root);
@@ -876,24 +1136,82 @@ impl MachineStream {
 
     /// Whether Claude Code on this machine started this server for itself.
     fn is_claude_codes_own(&self) -> bool {
-        matches!(self.core.roots, Roots::Fixed(_)) && routing::claude::started_us()
+        self.core.roots.is_local() && routing::claude::started_us()
     }
 
     /// Where the files of passing checks are kept. Nowhere over HTTP: several accounts may
     /// share a folder there, and none is to put another state of its files in place.
     fn green(&self) -> Option<GreenStore> {
+        let is_local = self.core.roots.is_local();
+        is_local.then(GreenStore::enabled).flatten()
+    }
+
+    /// Whether the client's model has to say the folder with each call: always, unless somebody
+    /// named one for this server. An agent of Claude Code may have a worktree of its own even then.
+    fn asks_for_the_folder(&self, context: &RequestContext<RoleServer>) -> bool {
+        let is_claude_code = |client: Implementation| is_claude_code(&client.name);
         match self.core.roots {
-            Roots::Fixed(_) => GreenStore::enabled(),
-            Roots::Allowed(_) => None,
+            Roots::Started(_) => true,
+            Roots::Named(_) => context.client_info().is_some_and(is_claude_code),
+            Roots::Allowed(_) => false,
+        }
+    }
+
+    /// The folder a call is about, and its arguments as its tool takes them from there. `Err`: what
+    /// the call is answered with instead.
+    async fn place(
+        &self,
+        request: &CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Result<(JsonObject, Option<Here>), CallToolResponse>, McpError> {
+        let name = request.name.as_ref();
+        let mut known = self.core.start.clone();
+        if let Roots::Allowed(allowed) = &self.core.roots {
+            known.started = Some(folder_by_header(allowed, &context.extensions)?);
+        } else {
+            let codex = checkouts::said_by_codex(&context.meta);
+            known.said = codex.map_or_else(|| self.core.asking.said(request, context), Said::From);
+        }
+        let client = context.client_info();
+        known.is_claude_code = client.is_some_and(|client| is_claude_code(&client.name));
+        loop {
+            let folders = match &known.said {
+                Said::From(folder) => std::slice::from_ref(folder),
+                Said::Has(folders) => folders,
+                _ => &[],
+            };
+            {
+                let mut before = locked(&self.core.before);
+                let is_new = |folder: &&PathBuf| !before.contains(folder);
+                let new: Vec<PathBuf> = folders.iter().filter(is_new).cloned().collect();
+                before.extend(new);
+                known.before.clone_from(&before);
+            }
+            let mut args = request.arguments.clone().unwrap_or_default();
+            match placed(&known, name, &mut args) {
+                Ok(here) => return Ok(Ok((args, here))),
+                Err(Unplaced::No(why)) => {
+                    return Ok(Err(tool_error(format!("{name} did nothing: {why}.")).into()))
+                }
+                Err(Unplaced::Ask) => match self.core.asking.ask(context).await {
+                    Ok(said) => known.said = said,
+                    Err(question) => return Ok(Err(question.into())),
+                },
+            }
         }
     }
 
     /// Who this request is for: the key of an HTTP request's `Authorization` header, else
     /// the process's own; and the folder it works in.
-    async fn scope(
+    async fn scope(&self, extensions: &Extensions) -> Result<Scope, McpError> {
+        self.scope_in(extensions, None).await
+    }
+
+    /// [`Self::scope`] for a call that is about the folder `here`.
+    async fn scope_in(
         &self,
         extensions: &Extensions,
-        peer: &Peer<RoleServer>,
+        here: Option<PathBuf>,
     ) -> Result<Scope, McpError> {
         let parts = extensions.get::<axum::http::request::Parts>();
         let base = Settings::resolve();
@@ -917,15 +1235,16 @@ impl MachineStream {
                     Some(key) => base.with_request_key(key.to_string()),
                     None => base,
                 };
-                let root = crate::http::resolve_root(allowed, header(ROOT_HEADER))
-                    .map_err(|reason| McpError::invalid_params(reason, None))?;
+                let root = match here {
+                    Some(here) => here,
+                    None => folder_by_header(allowed, extensions)?,
+                };
                 (settings, root, true)
             }
-            (Roots::Fixed(root), _) => {
-                let root = match in_git_checkout(root) {
-                    true => root.clone(),
-                    false => self.client_root(peer).await.unwrap_or_else(|| root.clone()),
-                };
+            (Roots::Started(_) | Roots::Named(_), _) => {
+                let own = || self.core.start.started.clone();
+                // Nobody said where the session is, so this is for what holds anywhere.
+                let root = here.or_else(own).unwrap_or_else(|| PathBuf::from("."));
                 (base, root, false)
             }
         };
@@ -949,34 +1268,6 @@ impl MachineStream {
             store,
             green: self.green(),
         })
-    }
-
-    /// The first folder the client lists as a root, when it lists any. Asked once, and only
-    /// of a client that says it has roots (older protocol revisions; the newest has no
-    /// server-to-client requests, and marks roots as deprecated).
-    #[allow(deprecated)]
-    async fn client_root(&self, peer: &Peer<RoleServer>) -> Option<PathBuf> {
-        self.core
-            .client_root
-            .get_or_init(|| async {
-                let lists_roots = peer
-                    .peer_info()
-                    .is_some_and(|info| info.capabilities.roots.is_some());
-                if !lists_roots {
-                    return None;
-                }
-                let listed = tokio::time::timeout(Duration::from_secs(3), peer.list_roots())
-                    .await
-                    .ok()?
-                    .ok()?;
-                listed
-                    .roots
-                    .iter()
-                    .filter_map(|root| url::Url::parse(&root.uri).ok()?.to_file_path().ok())
-                    .find(|path| path.is_dir())
-            })
-            .await
-            .clone()
     }
 
     /// Read the catalog now and tell the client when the tools it was last shown changed.
@@ -1080,6 +1371,12 @@ impl MachineStream {
             short_lived: false,
             sessions: !scope.http,
         };
+        if let Some(times) = arguments.times {
+            let (spec, most) = (&arguments.spec, arguments.max_output_lines);
+            return self
+                .check_again_and_again(&engine, &scope, spec, options, times, most, context)
+                .await;
+        }
         let specs = [arguments.spec];
         let Some(mut results) = self
             .run_with_progress(&engine, &scope.store, &specs, &options, context)
@@ -1098,6 +1395,59 @@ impl MachineStream {
         )
     }
 
+    /// `check` with `times`: whether the command always comes out the same.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_again_and_again(
+        &self,
+        engine: &Arc<Engine>,
+        scope: &Scope,
+        spec: &CheckSpec,
+        options: RunOptions,
+        times: u64,
+        max_output_lines: Option<usize>,
+        context: &RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let (events, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let forwarder = context
+            .meta
+            .get_progress_token()
+            .map(|token| tokio::spawn(forward_progress(context.peer.clone(), token, 1, inbox)));
+        let hears = |message: String| {
+            let _ = events.send(CheckEvent::Notice { index: 0, message });
+        };
+        let is_of_the_checkout = options.at.is_none();
+        let stop = mcp_client::frames::Stop::never();
+        let runs = steady::run(engine, &scope.store, spec, options, times, &hears, stop);
+        let done = tokio::select! {
+            done = runs => Some(done),
+            // Dropping them stops the one that is under way.
+            () = context.ct.cancelled() => None,
+        };
+        if let Some(forwarder) = forwarder {
+            forwarder.abort();
+        }
+        match done {
+            None => tool_error("check was cancelled before all of its runs were made."),
+            Some(Err(turned_away)) => {
+                let rendered = format::render_check(&turned_away, max_output_lines);
+                let structured = format::structured_check(&turned_away, rendered.truncated);
+                structured_result(rendered.text, structured)
+            }
+            Some(Ok(report)) => {
+                let last = report.runs.last();
+                if let Some(last) = last.filter(|_| is_of_the_checkout && !scope.http) {
+                    ran_there(engine, last, last.wall_seconds);
+                }
+                let mut structured = report
+                    .stands_for_it()
+                    .map_or_else(|| json!({}), |run| format::structured_check(run, false));
+                structured["repeated"] = report.structured();
+                structured["billing"] = json!(report.billing());
+                structured_result(report.text(max_output_lines, true), structured)
+            }
+        }
+    }
+
     async fn tool_check_parallel(
         &self,
         scope: Scope,
@@ -1109,8 +1459,8 @@ impl MachineStream {
             Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
         };
         let started = Instant::now();
-        let name = arguments.commit.as_deref();
-        let at = match commit_named(&scope, None, name, &arguments.with).await {
+        let (cwd, name) = (arguments.cwd.as_deref(), arguments.commit.as_deref());
+        let at = match commit_named(&scope, cwd, name, &arguments.with).await {
             Ok(at) => at,
             Err(error) => return tool_error(format!("check_parallel was not run: {error}.")),
         };
@@ -1175,6 +1525,7 @@ impl MachineStream {
         status.newer = newer;
         if self.is_claude_codes_own() {
             status.sends_checks = routing::claude::sends_checks();
+            status.is_there_twice = install::is_there_twice();
         }
         if !scope.http && status.ready() {
             routing::ready_again();
@@ -1223,7 +1574,9 @@ impl MachineStream {
                         Some(email) => format!("Signed in as {email}."),
                         None => "Signed in.".to_string(),
                     });
-                    scope = match self.scope(&context.extensions, &context.peer).await {
+                    let here = Some(scope.root.clone());
+                    let again = self.scope_in(&context.extensions, here);
+                    scope = match again.await {
                         Ok(scope) => scope,
                         Err(error) => return tool_error(error.message.to_string()),
                     };
@@ -1269,9 +1622,9 @@ impl MachineStream {
                 status: 401 | 403, ..
             }) => {
                 return structured_result(
-                    "The service did not accept this credential. Run `machinestream-mcp login` in a terminal (or correct MACHINESTREAM_API_KEY), then call setup again.",
+                    format!("The service did not accept this credential. Run `{} login` in a terminal (or correct MACHINESTREAM_API_KEY), then call setup again.", install::called()),
                     json!({"ready": false, "state": "credential_rejected", "signed_in": false,
-                        "next_step": "Run machinestream-mcp login, then call setup again."}),
+                        "next_step": format!("Run {} login, then call setup again.", install::called())}),
                 )
             }
             Err(error) => {
@@ -1399,7 +1752,7 @@ impl MachineStream {
         }
         if checks.more_engines != Some(true) && !extra_names.is_empty() {
             lines.push(format!(
-                "Extra languages are off ({}). Call setup with enable_more_languages: true to add them.",
+                "Extra languages are off ({}). When the user wants them, call setup with enable_more_languages: true.",
                 extra_names.join(", ")
             ));
         }
@@ -1495,7 +1848,8 @@ impl MachineStream {
         }
     }
 
-    fn tool_run_output(&self, store: &RunStore, args: JsonObject) -> CallToolResult {
+    fn tool_run_output(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
+        let store = &scope.store;
         let (run_id, query) = match parse_output_arguments(&args) {
             Ok(parsed) => parsed,
             Err(error) => return tool_error(format!("run_output read nothing: {error}.")),
@@ -1509,17 +1863,24 @@ impl MachineStream {
                     ))
                 }
             },
-            None => match store.latest_with_output() {
+            None => match store.latest_with_output(checkouts::top_of(&scope.root).as_deref()) {
                 Some(record) => record,
                 None => {
                     return tool_error(
-                        "There is no saved run with output yet. Run check first.",
+                        "There is no saved run of this session with output yet. Run check first, or name a run by its run_id: status lists them.",
                     )
                 }
             },
         };
+        // The runs of every project are kept together.
+        let named = |mut result: CallToolResult| {
+            if !record.checkout.is_empty() {
+                name_checkout(&mut result, Path::new(&record.checkout));
+            }
+            result
+        };
         let Some(text) = store.read_log(&record.id) else {
-            return structured_result(
+            return named(structured_result(
                 format!(
                     "Run {} ({}: {}) has no saved output.",
                     record.id,
@@ -1528,7 +1889,7 @@ impl MachineStream {
                 ),
                 json!({"run_id": record.id, "command": record.command, "result": record.result_word(),
                     "total_lines": 0, "shown_lines": 0, "matches": null, "truncated": false}),
-            );
+            ));
         };
         let selection = format::select_lines(&text, &query);
         let shown = selection.lines.iter().flatten().count();
@@ -1551,12 +1912,12 @@ impl MachineStream {
         }
         let body = format::render_selection(&selection);
         let log_path = store.log_path(&record.id);
-        structured_result(
-            if body.is_empty() {
-                header
-            } else {
-                format!("{header}\n{body}")
-            },
+        let mut text = format!("{header}\nAll of it is in {}", log_path.display());
+        if !body.is_empty() {
+            text.push_str(&format!("\n{body}"));
+        }
+        named(structured_result(
+            text,
             json!({
                 "run_id": record.id,
                 "command": record.command,
@@ -1567,7 +1928,7 @@ impl MachineStream {
                 "truncated": selection.truncated,
                 "log_path": log_path.to_string_lossy(),
             }),
-        )
+        ))
     }
 
     async fn tool_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
@@ -1659,7 +2020,13 @@ impl MachineStream {
         }
     }
 
-    async fn tool_restore_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
+    /// `folder` is the one that was named, in the checkout of `scope`.
+    async fn tool_restore_last_green(
+        &self,
+        scope: &Scope,
+        args: JsonObject,
+        folder: &Path,
+    ) -> CallToolResult {
         let ask = match parse_restore_arguments(&args) {
             Ok(ask) => ask,
             Err(error) => {
@@ -1669,6 +2036,13 @@ impl MachineStream {
         let Some(store) = &scope.green else {
             return tool_error(green_is_off(scope));
         };
+        // It may be a copy of the checkout, for an agent to work in, and then that one is meant.
+        if green::ignores(folder).await {
+            return tool_error(format!(
+                "restore_last_green changed nothing: git ignores {}, so its files are none of the checkout. Call it again with a `cwd` that belongs to the checkout, when that is the one to change.",
+                folder.display()
+            ));
+        }
         // In a task of its own: a client that stops waiting does not stop it halfway.
         let (store, root) = (store.clone(), scope.root.clone());
         let done = tokio::spawn(async move {
@@ -1692,7 +2066,7 @@ impl MachineStream {
         &self,
         scope: Scope,
         name: &str,
-        args: JsonObject,
+        mut args: JsonObject,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let unknown = || {
@@ -1710,6 +2084,10 @@ impl MachineStream {
         let Some(tool) = engine.catalog_tool(name).await else {
             return Err(unknown());
         };
+        // One that does not know of a folder runs at the top of the checkout.
+        if tool.input_schema.pointer("/properties/cwd").is_none() {
+            args.remove("cwd");
+        }
         let channel = Arc::new(crate::peer::ProgressChannel::new(context.peer.clone()));
         let token = context
             .meta
@@ -1753,6 +2131,10 @@ impl ServerHandler for MachineStream {
                 .enable_tool_list_changed()
                 .enable_resources()
                 .enable_prompts()
+                .enable_experimental_with(std::collections::BTreeMap::from([(
+                    checkouts::CODEX_SAYS_WHERE.to_string(),
+                    JsonObject::new(),
+                )]))
                 .build(),
         )
         .with_server_info(
@@ -1774,7 +2156,7 @@ impl ServerHandler for MachineStream {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         self.remember_peer(&context.peer);
-        let scope = self.scope(&context.extensions, &context.peer).await?;
+        let scope = self.scope(&context.extensions).await?;
         let mut tools = builtin_tools();
         if scope.green.is_none() {
             tools.retain(|tool| !OF_KEPT_STATES.contains(&tool.name.as_ref()));
@@ -1799,6 +2181,24 @@ impl ServerHandler for MachineStream {
             .last_listed
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(listed);
+        let is_required = self.asks_for_the_folder(&context);
+        tools
+            .iter_mut()
+            .filter(|tool| is_about_a_checkout(&tool.name))
+            .for_each(|tool| ask_for_the_folder(tool, is_required));
+        for tool in &mut tools {
+            let names_one = is_about_a_checkout(&tool.name) || tool.name == RUN_OUTPUT;
+            match &mut tool.output_schema {
+                // A tool that names a form for its result has to give it.
+                form if !config::structured_results() => *form = None,
+                Some(form) if names_one => {
+                    let known = Arc::make_mut(form).entry("properties");
+                    known.or_insert_with(|| json!({}))["checkout"] = json!({
+                        "type": "string", "description": "The top folder of the checkout it is about."});
+                }
+                _ => {}
+            }
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -1808,17 +2208,31 @@ impl ServerHandler for MachineStream {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         self.remember_peer(&context.peer);
-        let scope = self.scope(&context.extensions, &context.peer).await?;
-        let args = request.arguments.unwrap_or_default();
+        let (args, here) = match self.place(&request, &context).await? {
+            Ok(placed) => placed,
+            Err(answer) => return Ok(answer),
+        };
+        let name = request.name.as_ref();
+        let checkout = here
+            .as_ref()
+            .filter(|_| is_about_a_checkout(name) || name == STATUS);
+        let checkout = checkout.and_then(|here| checkouts::checkout_of(&here.root));
+        let checkout = checkout.map(Path::to_path_buf);
+        let folder = here.as_ref().map(|here| here.clone().itself().root);
+        let here = here.map(|here| here.root);
+        let scope = self.scope_in(&context.extensions, here).await?;
         let started = Instant::now();
-        let result = match request.name.as_ref() {
-            "check" => self.tool_check(scope, args, &context).await,
-            "check_parallel" => self.tool_check_parallel(scope, args, &context).await,
-            "status" => self.tool_status(scope, args).await,
-            "setup" => self.tool_setup(scope, args, &context).await,
-            "run_output" => self.tool_run_output(&scope.store, args),
+        let mut result = match name {
+            CHECK => self.tool_check(scope, args, &context).await,
+            CHECK_PARALLEL => self.tool_check_parallel(scope, args, &context).await,
+            STATUS => self.tool_status(scope, args).await,
+            SETUP => self.tool_setup(scope, args, &context).await,
+            RUN_OUTPUT => self.tool_run_output(&scope, args),
             LAST_GREEN => self.tool_last_green(&scope, args).await,
-            RESTORE_LAST_GREEN => self.tool_restore_last_green(&scope, args).await,
+            RESTORE_LAST_GREEN => {
+                let folder = folder.unwrap_or_else(|| scope.root.clone());
+                self.tool_restore_last_green(&scope, args, &folder).await
+            }
             PROOF => self.tool_proof(&scope, args).await,
             BISECT => self.tool_bisect(&scope, args, &context).await,
             other => self.tool_catalog(scope, other, args, &context).await?,
@@ -1829,6 +2243,16 @@ impl ServerHandler for MachineStream {
             is_error = result.is_error.unwrap_or(false),
             "tool call"
         );
+        if let Some(checkout) = checkout {
+            name_checkout(&mut result, &checkout);
+        }
+        if let Some(costs) = result.structured_content.as_ref().and_then(costs) {
+            let meta = result.meta.get_or_insert_default();
+            meta.insert(BILLING_META.to_string(), costs);
+        }
+        if !config::structured_results() {
+            result = text_alone(result);
+        }
         Ok(result.into())
     }
 
@@ -1842,7 +2266,7 @@ impl ServerHandler for MachineStream {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let now = chrono::Utc::now();
-        let scope = self.scope(&context.extensions, &context.peer).await?;
+        let scope = self.scope(&context.extensions).await?;
         let store = &scope.store;
         let resources = store
             .list()
@@ -1898,7 +2322,7 @@ impl ServerHandler for MachineStream {
             .uri
             .strip_prefix(RUN_URI_PREFIX)
             .ok_or_else(not_found)?;
-        let scope = self.scope(&context.extensions, &context.peer).await?;
+        let scope = self.scope(&context.extensions).await?;
         let mut text = scope.store.read_log(id).ok_or_else(not_found)?;
         if text.len() > MAX_RESOURCE_BYTES {
             let mut cut = text.len() - MAX_RESOURCE_BYTES;
@@ -2255,6 +2679,35 @@ mod tests {
             let error = parse_output_arguments(&args(bad.clone())).unwrap_err();
             assert!(error.contains(why), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn a_result_names_its_checkout_where_it_does_not_tear_a_list_apart() {
+        let named = |text: &str| {
+            let mut result = text_result(text);
+            name_checkout(&mut result, Path::new("/x/shop"));
+            serde_json::to_value(&result).unwrap()["content"][0]["text"].clone()
+        };
+        assert_eq!(named("Passed."), "Passed.\nCheckout: /x/shop");
+        assert_eq!(
+            named("Passed.\nRun 1.\n"),
+            "Passed.\nCheckout: /x/shop\nRun 1.\n"
+        );
+        assert_eq!(
+            named("Passed on it:\n  `npm test`\n"),
+            "Passed on it:\n  `npm test`\nCheckout: /x/shop\n"
+        );
+    }
+
+    #[test]
+    fn an_agent_gets_the_json_only_where_there_is_no_text() {
+        let result = text_alone(structured_result("Passed.", json!({"passed": true})));
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.content.len(), 1);
+        let mut bare = structured_result("", json!({"passed": true}));
+        bare.content.clear();
+        let value = serde_json::to_value(text_alone(bare)).unwrap();
+        assert_eq!(value["content"][0]["text"], r#"{"passed":true}"#);
     }
 
     #[test]

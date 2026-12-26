@@ -919,6 +919,64 @@ async fn a_linked_worktree_has_states_of_its_own() {
     assert_eq!(project.read("src/lib.rs"), "good\n");
 }
 
+/// Agents make worktrees, remove them, and make new ones by the same name.
+#[tokio::test]
+async fn a_new_worktree_has_nothing_of_the_one_that_was_there_before() {
+    for version_that_noted_when in [true, false] {
+        a_new_worktree(version_that_noted_when).await;
+    }
+}
+
+async fn a_new_worktree(version_that_noted_when: bool) {
+    let mut project = Project::new();
+    let other = project.dir.path().join("other");
+    let add = |project: &Project| {
+        let path = other.to_str().unwrap();
+        project.git(&["worktree", "add", "-q", "-b", "fix", path]);
+    };
+    let main = project.root.clone();
+    add(&project);
+    project.root = other.clone();
+    project.check("cargo test", 0).await;
+    let as_committed = project.look().await.choice.unwrap().state.tree;
+    project.write("src/one.rs", "thrown away\n");
+    project.check("cargo test", 0).await;
+    project.write("src/one.rs", "broken\n");
+    project.restore().await;
+    let mut index = project.index();
+    assert!(index.states.len() > 2);
+    if !version_that_noted_when {
+        let heads = index.states.iter_mut().map(|state| &mut state.head);
+        let heads = heads.chain(index.seen.iter_mut().map(|seen| &mut seen.head));
+        heads.for_each(|head| assert!(head.made.take().is_some()));
+        project.shelf().save(&mut index).unwrap();
+    }
+
+    project.root = main;
+    project.git(&["worktree", "remove", "--force", other.to_str().unwrap()]);
+    project.git(&["branch", "-q", "-D", "fix"]);
+    add(&project);
+    project.root = other.clone();
+    let before = files_below(&project.root);
+    // What passed as it was committed still did, and nothing else is known of here.
+    let look = project.look().await;
+    assert_eq!(look.choice.unwrap().state.tree, as_committed);
+    assert!(look.current && look.older.is_empty(), "{:?}", look.older);
+    assert!(project.store.undo(&project.root).await.is_err());
+    let failed = project.check("cargo test", 1).await;
+    assert!(failed.is_none_or(|last| last.same_files), "{before:?}");
+    assert_eq!(files_below(&project.root), before);
+    // Whoever knows its name gets it back all the same.
+    let mut all = project.store.list(&project.root).await.unwrap();
+    all.retain(|choice| choice.state.tree != as_committed);
+    let ask = Ask {
+        state: Some(all[0].state.tree.clone()),
+        ..Ask::default()
+    };
+    project.store.restore(&project.root, &ask).await.unwrap();
+    assert!(project.has("src/one.rs"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_filter_that_fails_changes_nothing() {

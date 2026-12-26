@@ -30,7 +30,9 @@ src/
   main.rs        the command line
   server.rs      the MCP surface: tools, resources, the prompt, instructions
   check.rs       one or several commands against one snapshot; turned-away answers; local fallback
-  format.rs      result text and structured content; output bounding; run_output selection
+  checkouts.rs   which checkout a folder is in, and which one a call is about
+  client_folders.rs the folders a client has, asked when a call leaves it open
+  format.rs      result text and its structured form; output bounding; run_output selection
   runlog.rs      saved runs (output and record), pruning
   green.rs       the states that passed: keeping them, comparing with them, going back to one
   green/proof.rs what passed on exactly the files of a commit
@@ -39,7 +41,7 @@ src/
     compare.rs     what is different, and what may be done about each file
     swap.rs        putting files in place, all of them or none
     git.rs         the git commands this needs
-    say.rs         what it says, as text and as structured content
+    say.rs         what it says, as text and in its structured form
     proof.rs       what passed on exactly the files of a commit
   on_commit.rs   what a check of a commit runs on, and what of the checkout goes along
   bisect.rs      the search for the commit that broke a check: what is asked, and what goes along
@@ -64,7 +66,7 @@ src/
     cli.rs         the commands `check` and `routing`
   billing.rs     the credit estimate and the usage log
   status.rs      the readiness report
-  own_programs.rs programs a checkout brings along, which a check does not start
+  own_programs.rs whether a checkout names a program of its own for a tool
   newer.rs       whether a newer version is out
   setup.rs       sign-in state and saving the login
   setup_cli.rs   the setup command: connect clients, sign in, show the price, ask before turning checks on
@@ -103,6 +105,24 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 The tree of step 7 is what git would call a commit of exactly these files, changed and new ones included. That is what `proof` rests on: it takes the tree of a commit and looks up the results on it, in every checkout of this machine, since the same tree is the same files anywhere. A check that passed before the commit was made counts for it, and one that was sent with other files does not. The files that a type check takes along and git ignores are no part of that tree: they are kept with the result, and named with it. What an older version noted says nothing of them, so a type check that it saw pass is not told, nor what was asked in the same call. A run may also find what earlier ones left on the service, as one in a person's checkout does, and no record says so. For the commit that is checked out, it also compares the files of the last day's passes with the commit's, and names what is different.
 
 Cancelling the MCP request drops the run's future, which closes its stream.
+
+## Which checkout a call is about
+
+A client starts this server once, in the folder a session starts in. The agent may move on after that, into a worktree where all its changes are, or be one of several that each have a worktree of their own. A check of the first folder would then pass for files that nobody changed, which is worse than no answer. So (`checkouts.rs`):
+
+**The call says it.** `cwd` is a required argument: the absolute path of the folder the agent works in. Its model knows that, because clients tell it, each agent of a session its own folder. Nobody else knows it for sure. Claude Code locks the worktree that it makes for an agent, but not one that a hook of the user made, nor that of an agent that goes on later, and the locks are those of the project the session was in then. Its calls carry nothing that tells an agent from its session.
+
+**In doubt nothing runs.** A client may let its model leave the argument out, or it is a relative path. Codex says beside each call where it comes from (`sandboxCwd`), to a server that lists `codex/sandbox-state-meta` among its experimental capabilities. In Claude Code, such a call is refused, and in other clients when the repository has more than one checkout, however it is kept: a bare one, a submodule, a git folder that lies apart. Otherwise it is about the folder the client has open, or the one this server was started in. A folder that somebody named for the server (`--root`) is meant for such calls, but not for those of Claude Code, whose agents may be elsewhere all the same. A server that is reached over HTTP has folders of its own, so there a call of Claude Code is only refused where the repository has more than one checkout.
+
+**Nothing falls back.** A folder that is not there is an error, wherever it was named: in the call, by the client, or because the one this server was started in is gone. A relative path that leads into another repository is judged as the absolute one is. And paths are compared where their links lead.
+
+**The result names the checkout**, in its second line, also when nothing came of it.
+
+A call reaches the repository the session was started in, and what lies in the folders that its client has, or had when an earlier call asked for them, since an agent may still be at work there. A folder is no way to the checkout around it: in a home folder under git, that would be every project. Other repositories are refused: whoever lets an agent use the tool in one project has said nothing of the others. To know those folders, the client is asked, when the answer decides something (`client_folders.rs`; the protocol calls them roots). In the newest protocol a server asks nothing by itself: the call is answered with the question (`input_required`), and the client makes it again with the answer. One that does not answer gets no further than the repository it started in. A client may also start the server of a plugin in the plugin's own folder, which is no project of anybody. Then the call alone decides.
+
+## What an agent reads
+
+A tool's result may carry JSON beside its text, and the protocol says that the JSON represents the result. Several clients take that by its word and give their model the JSON alone. What a failing check printed, what changed since it passed and what to do next is in the text. So the text is all there is, unless `MACHINESTREAM_STRUCTURED` asks for the JSON, which is for programs. The tools then name a schema too. Without the JSON they name none, because a client may refuse a result that does not keep to it.
 
 ## A check of a commit
 
@@ -171,6 +191,8 @@ A fourth random test runs lines so and compares them with the same lines as type
 
 **What is kept is what was checked.** A state that passed is the very snapshot the check was sent with, not a second look at the checkout after the run: somebody may have edited it meanwhile. It is the tree of the commit and the changed files on top of it, so it needs the commit but takes little room. The results of commands are matched word for word, without a `2>&1` or a `tail` at the end, which only shape what is shown. Nothing here knows what a command does, so a state counts as a way back only for the commands that passed on it.
 
+**A checkout is told from the one before it.** Agents make worktrees, remove them and make new ones by the same name, on a branch of the same name. The states that were kept in the first one are not offered in the second. Git writes a file once when it makes a worktree, and a disk knows since when a folder is there, so what was seen before that was seen in another checkout. What passed as it was committed still counts.
+
 **Going back cannot lose work.** The rule is that no file is overwritten or deleted unless a copy of its present content was kept first. So the checkout is snapshotted and kept before anything is touched; a file whose content on disk is not what that copy holds is left alone and named (a withheld file, one git ignores, a change git was told not to see); and a file written to in the last moment stops the whole restore. New files are made ready in a folder of their own, so a filter that fails or a full disk ends it before the checkout is touched, and then they change places with the old ones, all of them or none. Git's own index, refs, objects and stash are never written.
 
 **Every change can be undone, or it is not made.** An undo goes by what a snapshot shows. So the checkout is looked at once more when the files are in place, and a change the snapshot does not show is taken back: to a file from an old commit that looks like a credential, to one that is ignored now, to one git was told not to look at. When no snapshot can be taken any more, the whole restore is. And what looks different then, although it was not touched, was not recorded as it was, so an undo leaves it alone.
@@ -178,6 +200,8 @@ A fourth random test runs lines so and compares them with the same lines as type
 **The credit figure is an estimate.** It is the published price times the command time the service reports, rounded up per check. The account's ledger is the authority, and the field is named and flagged accordingly.
 
 **`tools/list` never waits on the network.** The catalog is read in the background and cached in memory and on disk; a listing answers with what is known and a change is announced with `notifications/tools/list_changed`.
+
+**The plugin follows a release.** It names a version and has the checksums of its programs, so it can only be written when that release is out, and is committed after it. Until then its users have the one before. Its starter is a shell script, so that nothing has to be installed first. It goes on with the program it has when a newer one cannot be fetched, and never goes back to an older one.
 
 **The login is the shared one.** The saved login lives where the ContextStream MCP keeps it, so signing in once covers both. The file is written with owner-only permissions, through a temporary file, never through a symlink, and keys this project does not know are preserved.
 

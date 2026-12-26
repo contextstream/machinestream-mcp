@@ -53,6 +53,12 @@ pub struct State {
 }
 
 impl State {
+    /// When its files were last known to be there.
+    fn newest(&self) -> &str {
+        let left = self.left_at.as_deref().unwrap_or_default();
+        left.max(&self.kept_at)
+    }
+
     /// The short id people and agents use.
     pub fn id(&self) -> &str {
         short(&self.tree)
@@ -240,7 +246,9 @@ pub struct Line {
 
 impl Line {
     pub async fn of(repo: &Repo, head: Head, index: &Index) -> Self {
-        let elsewhere = |then: &Head| then.branch.is_none() || then.branch != head.branch;
+        let elsewhere = |then: &Head| {
+            then.branch.is_none() || then.branch != head.branch || then.made != head.made
+        };
         let asked = index.states.iter().any(|state| elsewhere(&state.head))
             || index.seen.iter().any(|seen| elsewhere(&seen.head));
         let history = if asked && head.commit.is_some() {
@@ -255,19 +263,34 @@ impl Line {
     /// another name for the same commit. A commit in the history belongs to it too, with the
     /// changes on top of it only when there is no branch to go by: another branch's
     /// uncommitted work is not this one's.
-    pub fn holds(&self, then: &Head, clean: bool) -> bool {
-        let both_named = then.branch.is_some() && self.head.branch.is_some();
-        if both_named && then.branch == self.head.branch {
-            return true;
+    ///
+    /// Of a checkout that was here before this one, only what was committed belongs to it: the
+    /// rest went when that one was removed. `at` is when it was seen.
+    pub fn holds(&self, then: &Head, clean: bool, at: &str) -> bool {
+        let is_this_commit = then.commit.is_some() && then.commit == self.head.commit;
+        let is_known =
+            || (then.commit.as_ref()).is_some_and(|commit| self.history.contains(commit));
+        if !self.is_here(then, at) {
+            return clean && (is_this_commit || is_known());
         }
-        then.commit.as_ref().is_some_and(|commit| {
-            Some(commit) == self.head.commit.as_ref()
-                || ((clean || !both_named) && self.history.contains(commit))
-        })
+        let both_named = then.branch.is_some() && self.head.branch.is_some();
+        (both_named && then.branch == self.head.branch)
+            || is_this_commit
+            || ((clean || !both_named) && is_known())
     }
 
-    fn state(&self, state: &State) -> bool {
-        self.holds(&state.head, state.clean)
+    /// Whether what was seen at `then` was seen in this very checkout, as far as anybody knows.
+    /// Older versions did not note when theirs was made, but this one's is known.
+    fn is_here(&self, then: &Head, at: &str) -> bool {
+        match (&then.made, &self.head.made) {
+            (Some(then), Some(now)) => then == now,
+            (None, Some(now)) => at >= now.as_str(),
+            (_, None) => true,
+        }
+    }
+
+    pub fn state(&self, state: &State) -> bool {
+        self.holds(&state.head, state.clean, state.newest())
     }
 }
 
@@ -374,11 +397,12 @@ impl Index {
         self.states.extend(before);
     }
 
-    /// The files the last restore replaced, unless they are what is there `now`.
-    pub fn to_undo(&self, now: &str) -> Option<&State> {
+    /// The files the last restore replaced here, unless they are what is there `now`.
+    pub fn to_undo(&self, now: &str, line: &Line) -> Option<&State> {
         self.states
             .iter()
             .filter(|state| state.left_at.is_some() && state.tree != now)
+            .filter(|state| line.is_here(&state.head, state.newest()))
             .max_by(|a, b| a.left_at.cmp(&b.left_at))
     }
 
@@ -425,7 +449,7 @@ impl Index {
         self.seen
             .iter()
             .rev()
-            .filter(|seen| line.holds(&seen.head, seen.clean))
+            .filter(|seen| line.holds(&seen.head, seen.clean, &seen.at))
             .filter(|seen| known.insert(seen.what()))
             .filter(|seen| !seen.passed && seen.at >= since && able.contains(&seen.what()))
             .collect()

@@ -29,8 +29,8 @@ use super::ahead::{self, Ran, Shell, Step, Variables};
 use super::line;
 use super::settings::{Entries, Entry, SettingsFile, State};
 use super::{rules, Machine, Memory, Route, Stays, Switch, Why};
-use crate::config::Settings;
-use crate::own_programs::{self, checkout_of};
+use crate::checkouts::{checkout_of, main_checkout};
+use crate::config::{self, Settings};
 use crate::{ready, routing::purpose};
 
 /// What stands in its `hooks.json`. Checks take as long as they take, up to an hour.
@@ -136,7 +136,7 @@ pub fn answer(call: &str) -> Option<String> {
             }
         });
     }
-    let program = super::shell_word(&std::env::current_exe().ok()?);
+    let program = super::shell_word(&config::own_program().ok()?);
     let shell = match call["session_id"].as_str().and_then(variables_of) {
         Some(variables) => Shell::Known(without_own(variables, &session)),
         None => login_shell(&session).map_or(Shell::Own, Shell::Login),
@@ -366,8 +366,7 @@ fn git_starts_nothing(folder: &Path) -> bool {
         return false;
     };
     // A linked worktree has its settings in the main checkout's `.git`, and maybe some more.
-    let git =
-        own_programs::main_checkout(top).map_or_else(|| top.join(".git"), |main| main.join(".git"));
+    let git = main_checkout(top).map_or_else(|| top.join(".git"), |main| main.join(".git"));
     let mut files = vec![git.join("config"), git.join("config.worktree")];
     let linked = std::fs::read_dir(git.join("worktrees"))
         .into_iter()

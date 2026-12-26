@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use super::line::is_assignment;
-use crate::own_programs;
+use crate::checkouts;
 
 /// How many packages of a repository are read at most. In a larger one, what a script does is
 /// not known.
@@ -244,7 +244,7 @@ fn folders_named(name: &str, folder: &Path) -> Vec<PathBuf> {
 
 /// The folder at the top of a repository of many packages, from one inside it.
 fn top_of(folder: &Path) -> Option<PathBuf> {
-    let checkout = own_programs::checkout_of(folder).unwrap_or(folder);
+    let checkout = checkouts::checkout_of(folder).unwrap_or(folder);
     folder
         .ancestors()
         .take_while(|one| one.starts_with(checkout))
@@ -383,7 +383,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        crate::checkouts::pretend_one(dir.path());
         write("package.json", top);
         if let Some(pnpm) = pnpm {
             write("pnpm-workspace.yaml", pnpm);

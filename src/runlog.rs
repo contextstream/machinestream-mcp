@@ -32,6 +32,11 @@ pub struct RunRecord {
     pub cwd: String,
     #[serde(default)]
     pub repo: String,
+    /// The top folder of the checkout, and the process that made the run. Older ones say neither.
+    #[serde(default)]
+    pub checkout: String,
+    #[serde(default)]
+    pub process: u32,
     /// RFC 3339.
     pub started_at: String,
     pub ran: bool,
@@ -213,11 +218,15 @@ impl RunStore {
         self.get(id).filter(|run| !run.cached)?.seconds
     }
 
-    /// The newest run that has saved output.
-    pub fn latest_with_output(&self) -> Option<RunRecord> {
-        self.list()
-            .into_iter()
-            .find(|record| self.log_path(&record.id).is_file())
+    /// The newest run with saved output that this process made, or anybody in `checkout`. The
+    /// runs of the whole machine are kept here, and one of another project is no answer.
+    pub fn latest_with_output(&self, checkout: Option<&Path>) -> Option<RunRecord> {
+        let there = checkout.map(|checkout| checkout.to_string_lossy());
+        let is_ours = |run: &RunRecord| {
+            run.process == std::process::id() || there.as_deref() == Some(run.checkout.as_str())
+        };
+        let mut runs = self.list().into_iter().filter(is_ours);
+        runs.find(|run| self.log_path(&run.id).is_file())
     }
 
     /// A run's saved output, when it has some.
@@ -391,6 +400,8 @@ mod tests {
             command: "echo hello".into(),
             cwd: String::new(),
             repo: "example".into(),
+            checkout: "/home/x/example".into(),
+            process: 1,
             started_at: "2026-01-01T00:00:00Z".into(),
             ran: true,
             place: "remote".into(),
@@ -444,7 +455,15 @@ mod tests {
             "first line\nsecond line\n\nlast without newline"
         );
         assert_eq!(store.get(id).unwrap().command, "echo hello");
-        assert_eq!(store.latest_with_output().unwrap().id, id);
+        // Another project's run is the newest on this machine, and no answer here.
+        let there = Path::new("/home/x/example");
+        assert_eq!(store.latest_with_output(Some(there)).unwrap().id, id);
+        let elsewhere = Some(Path::new("/home/x/other"));
+        assert_eq!(store.latest_with_output(elsewhere), None);
+        let mut own = record(id);
+        own.process = std::process::id();
+        store.save(&own);
+        assert_eq!(store.latest_with_output(elsewhere).unwrap().id, id);
         assert!(store.read_log("../escape").is_none());
     }
 

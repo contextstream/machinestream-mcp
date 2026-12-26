@@ -126,7 +126,8 @@ async fn lists_its_own_tools_and_the_catalogs() {
     );
     assert_eq!(echo["title"], "Echo");
     assert_eq!(echo["annotations"]["readOnlyHint"], true);
-    assert_eq!(echo["inputSchema"]["required"], json!(["text"]));
+    // Nobody but this server asks for the folder: the account's tools run in one too.
+    assert_eq!(echo["inputSchema"]["required"], json!(["text", "cwd"]));
     let check = tools.iter().find(|tool| tool["name"] == "check").unwrap();
     assert_eq!(check["title"], "Run a check remotely");
     assert!(check["outputSchema"]["properties"]["billing"].is_object());
@@ -137,7 +138,7 @@ async fn lists_its_own_tools_and_the_catalogs() {
 async fn calls_a_catalog_tool_through_the_engine() {
     let (_fake, _sandbox, mut client) = signed_in().await;
     let result = client.call("echo", json!({"text": "hello there"})).await;
-    assert_eq!(text_of(&result), "echo: hello there");
+    assert_eq!(text_of(&result).lines().next(), Some("echo: hello there"));
     assert_eq!(result["structuredContent"]["echoed"], "hello there");
     assert_ne!(result["isError"], true);
 
@@ -425,8 +426,9 @@ async fn a_turned_away_check_says_to_run_it_locally() {
         lines[0],
         "Not run remotely: the fixture service declines this command."
     );
+    assert!(lines[1].starts_with("Checkout: "), "{text}");
     assert_eq!(
-        lines[1],
+        lines[2],
         "Run this command locally: fixture refuse (in the folder web)"
     );
 
@@ -456,8 +458,7 @@ async fn a_turned_away_check_says_to_run_it_locally() {
             json!({"command": "fixture echo x", "cwd": "../.."}),
         )
         .await;
-    assert_eq!(outside["structuredContent"]["ran"], false);
-    assert_eq!(outside["structuredContent"]["reason_code"], "invalid_cwd");
+    assert_eq!(outside["isError"], true, "{outside}");
     client.stop().await;
 }
 
@@ -473,8 +474,10 @@ async fn out_of_credits_is_a_routing_answer_with_the_way_to_add_credits() {
     assert_eq!(structured["reason_code"], "out_of_credits");
     assert_eq!(structured["run_locally"], "fixture credits");
     let text = text_of(&result);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].starts_with("Checkout: "), "{text}");
     assert!(
-        text.starts_with(
+        [&lines[..1], &lines[2..]].concat().join("\n").starts_with(
             "Not run remotely: Your account is out of Context Credits for remote checks.\n\
              Run this command locally: fixture credits\n\
              Add credits at "

@@ -29,7 +29,7 @@ mod packages;
 pub mod purpose;
 pub mod rules;
 pub mod settings;
-mod started;
+pub mod started;
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,8 @@ use std::time::{Duration, SystemTime};
 use mcp_client::check_routing::{self, Evidence, Outcome, Store};
 use mcp_client::command_hints::{self, Cache};
 
-use crate::config::Settings;
+use crate::checkouts;
+use crate::config::{self, Settings};
 use crate::engine::CHECK_TOOL;
 use line::{Check, Here, Takes, Told};
 use memory::{Memory, Side};
@@ -690,10 +691,7 @@ fn key_of_program(command: &str) -> String {
 }
 
 fn in_a_checkout(folder: &Path) -> bool {
-    folder.is_dir()
-        && folder
-            .ancestors()
-            .any(|ancestor| ancestor.join(".git").exists())
+    folder.is_dir() && checkouts::checkout_of(folder).is_some()
 }
 
 /// A word of a shell line that names `path`.
@@ -750,7 +748,7 @@ fn ask_in_the_background() {
 /// Start this program once more for one of the hidden `hook` calls that nobody waits for, in
 /// `folder`.
 fn in_the_background(call: &str, folder: Option<&Path>) {
-    let Ok(program) = std::env::current_exe() else {
+    let Ok(program) = config::own_program() else {
         return;
     };
     let mut command = std::process::Command::new(program);

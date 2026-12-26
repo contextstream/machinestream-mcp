@@ -11,19 +11,20 @@ use mcp_client::command_hints;
 
 use crate::bisect;
 use crate::check::{self, CheckEvent, CheckResult, CheckSpec, RunOptions};
+use crate::checkouts::checkout_of;
 use crate::config::{self, Settings};
 use crate::engine::{Engine, CHECK_TOOL};
 use crate::format;
 use crate::green::{self, Ask, GreenStore, Reader};
-use crate::install::{self, Client, Launch, Outcome};
+use crate::install::{self, called, Client, Launch, Outcome};
 use crate::newer;
 use crate::on_commit::At;
-use crate::own_programs::checkout_of;
 use crate::ready;
 use crate::routing::{self, cli::Typing};
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
+use crate::steady;
 
 /// The exit status of a command that was handed back and not run (`--no-local`).
 pub const EXIT_NOT_RUN: i32 = 75;
@@ -74,7 +75,7 @@ pub async fn login(no_browser: bool) -> i32 {
                 None => println!("Signed in."),
             }
             println!("The login is saved in {saved}.");
-            println!("Next: machinestream-mcp status");
+            println!("Next: {} status", called());
             0
         }
         LoginState::Failed(reason) => {
@@ -142,6 +143,8 @@ pub struct RunArgs {
     pub with: Vec<String>,
     pub timeout_seconds: Option<u64>,
     pub fresh: bool,
+    /// Run it so many times, to see whether it always comes out the same.
+    pub times: Option<u64>,
     pub no_local: bool,
 }
 
@@ -165,9 +168,10 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         },
     };
     let here = |reason: Option<&str>| {
-        if args.no_local || at.is_some() {
+        if args.no_local || args.times.is_some() || at.is_some() {
             let why = match &at {
                 Some(at) => format!("the checkout is not commit {}", at.commit.short()),
+                None if args.times.is_some() => "--times".to_string(),
                 None => "--no-local".to_string(),
             };
             let reason = reason.map(|reason| format!(" ({reason})"));
@@ -177,13 +181,21 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
             ));
             return EXIT_NOT_RUN;
         }
-        if let Some(reason) = reason {
-            say(&format!("running it here instead ({reason})"));
+        let limit = args.timeout_seconds.map(|limit| {
+            format!("the limit of {limit} s is for a run on MachineStream, so this one has none")
+        });
+        match (reason, limit) {
+            (Some(reason), Some(limit)) => {
+                say(&format!("running it here instead ({reason}); {limit}"))
+            }
+            (Some(reason), None) => say(&format!("running it here instead ({reason})")),
+            (None, Some(limit)) => say(&format!("running it here; {limit}")),
+            (None, None) => {}
         }
         run_here(&args.command, &local_folder(root, args.cwd.as_deref()))
     };
     let Some(engine) = Engine::connect(&settings, root).await else {
-        return here(Some("not signed in; run machinestream-mcp login"));
+        return here(Some(&format!("not signed in; run {} login", called())));
     };
     if !takes_command(&engine, &args.command).await {
         // Not a command remote checks take (or they are off): it runs as it always did.
@@ -200,6 +212,12 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         short_lived: true,
         sessions: true,
     };
+    if let Some(times) = args.times {
+        return match again_and_again(&engine, &spec, options, times).await {
+            Ok(status) => status,
+            Err(reason) => here(Some(&reason)),
+        };
+    }
     let started = Instant::now();
     let result = match run_there(&engine, spec, &options, Voice::Person, None).await {
         Ended::Done { result, .. } => result,
@@ -240,6 +258,53 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         say(next);
     }
     here(result.reason.as_deref())
+}
+
+/// Run a command so many times on the same files, with a line for each run and the report at the
+/// end. The status to end with, or why the service did not run it.
+pub(crate) async fn again_and_again(
+    engine: &Arc<Engine>,
+    spec: &CheckSpec,
+    options: RunOptions,
+    times: u64,
+) -> Result<i32, String> {
+    println!(
+        "Running `{}` {times} times on the same files.\n",
+        status::one_line(&spec.command, 120)
+    );
+    let hears = |line: String| println!("  {line}");
+    let store = RunStore::default();
+    let (stopper, stop) = mcp_client::frames::stop_switch();
+    let asked = asked_to_stop();
+    let runs = steady::run(engine, &store, spec, options, times, &hears, stop);
+    tokio::pin!(runs);
+    let mut status = None;
+    let done = tokio::select! {
+        done = &mut runs => done,
+        with = asked => {
+            status = Some(with);
+            stopper.stop();
+            match tokio::time::timeout(STOP_WAIT, &mut runs).await {
+                Ok(done) => done,
+                Err(_) => return Ok(with),
+            }
+        }
+    };
+    match done {
+        Ok(report) => {
+            println!("\n{}", report.text(None, false));
+            Ok(status.unwrap_or(report.exit_code()))
+        }
+        Err(_) if status.is_some() => Ok(status.unwrap_or(EXIT_NOT_RUN)),
+        Err(result) => {
+            if let Some(next) = &result.next_step {
+                say(next);
+            }
+            Err(result
+                .reason
+                .unwrap_or_else(|| "no reason was given".to_string()))
+        }
+    }
 }
 
 /// How long a stopped run is given to tell the service. On a call's own stream that takes no
@@ -471,14 +536,20 @@ async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<
         return match passed_any {
             true => Ok(()),
             false => Err(format!(
-                "no check passed in this checkout in the last day, so nobody knows which ones to run. Say one: machinestream-mcp run --commit {} -- npm test",
+                "no check passed in this checkout in the last day, so nobody knows which ones to run. Say one: {} run --commit {} -- npm test",
+                called(),
                 commit.short()
             )),
         };
     }
     let engine = Engine::connect(&Settings::resolve(), top).await;
-    let engine =
-        engine.ok_or("this machine is not signed in. Sign in with: machinestream-mcp login")?;
+    let signed_out = || {
+        format!(
+            "this machine is not signed in. Sign in with: {} login",
+            called()
+        )
+    };
+    let engine = engine.ok_or_else(signed_out)?;
     let named: Vec<String> = wanted
         .iter()
         .map(|one| format!("`{}`", status::one_line(&one.command, 80)))
@@ -537,7 +608,10 @@ async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<
 pub async fn bisect(root: &Path, ask: bisect::Ask, json: bool) -> i32 {
     const NOT_LOOKED_FOR: i32 = 2;
     let Some(engine) = Engine::connect(&Settings::resolve(), root).await else {
-        eprintln!("This machine is not signed in. Sign in with: machinestream-mcp login");
+        eprintln!(
+            "This machine is not signed in. Sign in with: {} login",
+            called()
+        );
         return NOT_LOOKED_FOR;
     };
     if !json {
@@ -804,8 +878,10 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         ),
         _ => line(
             false,
-            "credentials: none (run machinestream-mcp login, or set MACHINESTREAM_API_KEY)"
-                .to_string(),
+            format!(
+                "credentials: none (run {} login, or set MACHINESTREAM_API_KEY)",
+                called()
+            ),
         ),
     }
     println!("       API: {}", settings.api_url);
@@ -841,8 +917,10 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
                 status: 401 | 403, ..
             }) => line(
                 false,
-                "service: the credential was not accepted (run machinestream-mcp login)"
-                    .to_string(),
+                format!(
+                    "service: the credential was not accepted (run {} login)",
+                    called()
+                ),
             ),
             Err(error) => line(
                 false,
@@ -992,9 +1070,7 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
     let snapshot = CheckoutSnapshot::capture(root)
         .await
         .map_err(|error| error.to_string())?;
-    if !status::has_known_ids(&snapshot.root).await {
-        return Err(status::OTHER_IDS.to_string());
-    }
+
     let pack = snapshot
         .initial_pack()
         .await
@@ -1095,10 +1171,8 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
 
 /// `install <client>`: write, or print, the client's MCP configuration.
 pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool) -> i32 {
-    let base = match (npx, std::env::current_exe()) {
-        (false, Ok(binary)) if std::env::var_os(config::ENV_LAUNCHER).is_none() => {
-            Launch::binary(&binary)
-        }
+    let base = match (npx, config::own_program()) {
+        (false, Ok(binary)) if !config::started_by(config::NPX) => Launch::binary(&binary),
         _ => Launch::npx(),
     };
     let launch = install::launch_for(client, base, root);

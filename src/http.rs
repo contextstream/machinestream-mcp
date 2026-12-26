@@ -84,12 +84,13 @@ pub async fn serve(options: HttpOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The folder a request works in: the `X-MachineStream-Root` header when it names a folder
-/// inside an allowed root, else the first allowed root.
+/// The folder a request works in: the one that is `asked` for, in the `X-MachineStream-Root` header
+/// or as a call's `cwd`, when it is inside an allowed root, else the first allowed root. An error
+/// goes on behind the name of what asked.
 pub fn resolve_root(allowed: &[PathBuf], asked: Option<&str>) -> Result<PathBuf, String> {
     let default = allowed
         .first()
-        .ok_or_else(|| "this server has no working folder (start it with --root)".to_string())?;
+        .ok_or_else(|| "has no folder to work in: start this server with --root".to_string())?;
     let Some(asked) = asked else {
         return Ok(default.clone());
     };
@@ -101,9 +102,9 @@ pub fn resolve_root(allowed: &[PathBuf], asked: Option<&str>) -> Result<PathBuf,
     };
     // Resolved on disk, so `..` and symlinks cannot step outside an allowed root.
     let resolved = std::fs::canonicalize(&candidate)
-        .map_err(|_| format!("X-MachineStream-Root names no folder on this server: {asked}"))?;
+        .map_err(|_| format!("names no folder on this server: {asked}"))?;
     if !resolved.is_dir() {
-        return Err(format!("X-MachineStream-Root is not a folder: {asked}"));
+        return Err(format!("is not a folder: {asked}"));
     }
     let inside = allowed
         .iter()
@@ -112,7 +113,7 @@ pub fn resolve_root(allowed: &[PathBuf], asked: Option<&str>) -> Result<PathBuf,
         Ok(resolved)
     } else {
         Err(format!(
-            "X-MachineStream-Root is outside the folders this server allows: {asked}"
+            "is outside the folders this server allows: {asked}"
         ))
     }
 }

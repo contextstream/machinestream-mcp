@@ -15,6 +15,8 @@ test("the version is the same wherever it is written", () => {
     assert.equal(own?.[1], version, file);
   }
   assert.equal(json("mcpb/manifest.json").version, version);
+  // Gemini CLI takes the newest release's source as its extension, launcher and all.
+  assert.equal(json("gemini-extension.json").version, version);
   const server = json("server.json");
   assert.equal(server.version, version);
   assert.match(read("CHANGELOG.md"), new RegExp(`^## ${version.replaceAll(".", "\\.")}$`, "m"));

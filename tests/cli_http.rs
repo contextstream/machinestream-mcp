@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -105,6 +106,13 @@ async fn run_falls_back_to_this_machine_unless_told_not_to() {
         "{}",
         refused.stderr
     );
+    // Its time limit is one of the service, and somebody who set one gets to know that.
+    for command in ["fixture echo x #refuse", "echo not-a-check"] {
+        let limited = ["run", "--timeout-seconds", "30", "--", command];
+        let limited = run_cli(&sandbox, &fake, Some(KEY), &limited).await;
+        let says = "the limit of 30 s is for a run on MachineStream, so this one has none";
+        assert!(limited.stderr.contains(says), "{}", limited.stderr);
+    }
     let refused_held = run_cli(
         &sandbox,
         &fake,
@@ -139,13 +147,16 @@ async fn status_and_doctor_report_readiness() {
     let ready = run_cli(&sandbox, &fake, Some(KEY), &["status"]).await;
     let week = "Your last 7 days: 12 commands ran on MachineStream, 2 h 1 min in all. 3 more were answered from an earlier result: 1 min that did not run again.\n";
     assert!(ready.stdout.contains(week), "{}", ready.stdout);
-    let next = "ask your agent for a check, or run one yourself: machinestream-mcp check '";
-    assert!(ready.stdout.contains(next), "{}", ready.stdout);
+    let next = ready.stdout.lines().last().unwrap();
+    let asks = "Next: ask your agent for a check, or run one yourself: ";
+    assert!(next.starts_with(asks), "{next}");
+    assert!(next.contains("machinestream-mcp check '"), "{next}");
 
     let signed_out = run_cli(&sandbox, &fake, None, &["status"]).await;
     assert_eq!(signed_out.code, 1);
-    let next = "Next: machinestream-mcp setup\n";
-    assert!(signed_out.stdout.ends_with(next), "{}", signed_out.stdout);
+    let next = signed_out.stdout.lines().last().unwrap();
+    assert!(next.starts_with("Next: "), "{next}");
+    assert!(next.ends_with("machinestream-mcp setup"), "{next}");
 
     std::fs::write(sandbox.project.join(".env"), "TOKEN=fixture\n").unwrap();
     std::fs::write(sandbox.project.join("notes.txt"), "scratch\n").unwrap();
@@ -292,11 +303,21 @@ impl HttpServer {
         key: Option<&str>,
         env: &[(&str, &str)],
     ) -> Self {
+        Self::start_in(sandbox, fake, key, env, &sandbox.project).await
+    }
+
+    async fn start_in(
+        sandbox: &Sandbox,
+        fake: &Fake,
+        key: Option<&str>,
+        env: &[(&str, &str)],
+        root: &Path,
+    ) -> Self {
         let mut child = sandbox
             .command(fake, key)
             .envs(env.iter().copied())
             .args(["serve", "--http", "127.0.0.1:0", "--root"])
-            .arg(&sandbox.project)
+            .arg(root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -528,6 +549,23 @@ async fn http_serves_several_accounts_and_keeps_their_runs_apart() {
     assert!(fake.state.grants.lock().unwrap().is_empty());
 }
 
+/// `--root .` is what somebody types who is there.
+#[tokio::test]
+async fn http_takes_a_folder_as_it_is_typed() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let server = HttpServer::start_in(&sandbox, &fake, Some(KEY), &[], Path::new(".")).await;
+    let session = server.session(None).await;
+    let project = sandbox.project.canonicalize().unwrap();
+    for cwd in [None, Some("src".into()), Some(project.join("src"))] {
+        let ask = json!({"command": "fixture echo x", "cwd": cwd});
+        let ran = server.call(&session, None, None, "check", ask).await;
+        let result = &ran["result"]["structuredContent"];
+        assert_eq!(result["passed"], true, "{ran}");
+        assert_eq!(result["checkout"], project.to_str().unwrap(), "{ran}");
+    }
+}
+
 #[tokio::test]
 async fn http_keeps_sessions_inside_the_allowed_folders_and_never_runs_locally() {
     let fake = Fake::start().await;
@@ -561,6 +599,41 @@ async fn http_keeps_sessions_inside_the_allowed_folders_and_never_runs_locally()
             .await;
         assert_eq!(refused["error"]["code"], -32602, "{outside}: {refused}");
     }
+
+    // A call names its folder the same way, and gets no further.
+    let web = sandbox.project.join("web");
+    let named = json!({"command": "fixture echo x", "cwd": web});
+    let there = server.call(&session, None, None, "check", named).await;
+    let folder = &there["result"]["structuredContent"]["cwd"];
+    assert_eq!(folder, "web", "{there}");
+    let status = json!({"cwd": web});
+    let there = server.call(&session, None, None, "status", status).await;
+    let folder = &there["result"]["structuredContent"]["checkout"]["folder"];
+    assert!(folder.as_str().unwrap().ends_with("/web"), "{there}");
+    for (tool, arguments) in [
+        ("check", json!({"command": "fixture echo x", "cwd": "/etc"})),
+        ("last_green", json!({"cwd": sandbox.home})),
+    ] {
+        let refused = server.call(&session, None, None, tool, arguments).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("outside the folders"), "{text}");
+    }
+
+    // Several commands run in the folder of the call, and in those below it.
+    std::fs::create_dir(web.join("src")).unwrap();
+    let several = json!({"cwd": "web", "checks": [
+        "fixture echo x", {"command": "fixture echo y", "cwd": "src"}]});
+    let there = server
+        .call(&session, None, None, "check_parallel", several)
+        .await;
+    let checks = &there["result"]["structuredContent"]["checks"];
+    assert_eq!(checks[0]["cwd"], "web", "{there}");
+    assert_eq!(checks[1]["cwd"], "web/src", "{there}");
+    let text = there["result"]["content"][0]["text"].as_str().unwrap();
+    let project = sandbox.project.canonicalize().unwrap();
+    let checkout = format!("Checkout: {}", project.display());
+    assert!(text.contains(&checkout), "{text}");
 
     // Even with the local fallback switched on, a caller over HTTP never gets a command
     // run on the server's own machine.
@@ -801,6 +874,106 @@ async fn setup_yes_connects_every_client_found_and_enables_nothing() {
     );
 }
 
+/// The plugin brings the server along, and Claude Code would start both.
+#[tokio::test]
+async fn setup_leaves_claude_code_to_its_plugin() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let claude = sandbox.home.join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let plugins = |on: bool| {
+        let settings = json!({"enabledPlugins": {"machinestream@machinestream": on, "x@y": true}});
+        std::fs::write(claude.join("settings.json"), settings.to_string()).unwrap();
+    };
+    plugins(true);
+    let ran = run_setup(&sandbox, &fake, Some(KEY), &["--yes"], None).await;
+    let said = "[ok] Claude Code: connected by its MachineStream plugin";
+    assert!(ran.stdout.contains(said), "{}", ran.stdout);
+    let servers = sandbox.home.join(".claude.json");
+    assert!(!servers.exists(), "nothing was written");
+    // One that is turned off brings nothing.
+    plugins(false);
+    let ran = run_setup(&sandbox, &fake, Some(KEY), &["--yes"], None).await;
+    assert!(!ran.stdout.contains(said), "{}", ran.stdout);
+    assert_eq!(
+        entry_command(&servers),
+        env!("CARGO_BIN_EXE_machinestream-mcp")
+    );
+
+    // The other way round, the plugin's server says so.
+    let status = async |launcher: &str| {
+        let mut command = sandbox.command(&fake, Some(KEY));
+        command
+            .env("CLAUDECODE", "1")
+            .env("MACHINESTREAM_MCP_LAUNCHER", launcher);
+        let mut client = support::McpClient::start(command).await;
+        support::text_of(&client.call("status", json!({})).await)
+    };
+    let twice = "Claude Code starts this server twice";
+    assert!(status("plugin").await.contains(twice));
+    assert!(!status("npx").await.contains(twice));
+}
+
+/// What it tells somebody to type has to work where they type it.
+#[tokio::test]
+async fn a_command_is_named_by_its_path_where_its_name_would_not_be_found() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let own = env!("CARGO_BIN_EXE_machinestream-mcp");
+    let tools = sandbox.home.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let git = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = String::from_utf8(git.stdout).unwrap();
+    std::os::unix::fs::symlink(git.trim(), tools.join("git")).unwrap();
+    let next = async || {
+        let mut command = sandbox.command(&fake, None);
+        command.env("PATH", &tools).arg("status");
+        let output = command.output().await.unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        said.lines().last().unwrap_or_default().to_string()
+    };
+    assert_eq!(next().await, format!("Next: {own} setup"));
+    std::fs::write(tools.join("machinestream-mcp"), "").unwrap();
+    assert_eq!(next().await, "Next: machinestream-mcp setup");
+}
+
+/// An upgrade puts a new program in the place of the one a session still runs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_server_that_was_replaced_names_the_program_that_is_there_now() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
+    let program = sandbox.home.join("machinestream-mcp");
+    let put_there = || {
+        // Copied by another process: one that this one still has open for writing does not start.
+        let new = sandbox.home.join("new");
+        let copy = std::process::Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_machinestream-mcp"))
+            .arg(&new)
+            .status();
+        assert!(copy.unwrap().success());
+        std::fs::rename(new, &program).unwrap();
+    };
+    put_there();
+    let like = sandbox.command(&fake, Some(KEY));
+    let variables = like.as_std().get_envs();
+    let mut command = tokio::process::Command::new(&program);
+    command
+        .env_clear()
+        .envs(variables.filter_map(|(name, value)| Some((name, value?))))
+        .env("CLAUDECODE", "1")
+        .current_dir(&sandbox.project)
+        .kill_on_drop(true);
+    let mut client = support::McpClient::start(command).await;
+    put_there();
+    let said = support::text_of(&client.call("setup", json!({})).await);
+    assert!(said.contains("`~/machinestream-mcp routing on`"), "{said}");
+}
+
 #[tokio::test]
 async fn setup_with_flags_connects_named_clients_and_enables_on_request() {
     let fake = Fake::start().await;
@@ -862,13 +1035,9 @@ async fn setup_with_flags_connects_named_clients_and_enables_on_request() {
         "{}",
         skipped.stdout
     );
-    assert!(
-        skipped
-            .stdout
-            .contains("Almost ready: sign in with `machinestream-mcp login`"),
-        "{}",
-        skipped.stdout
-    );
+    let next = skipped.stdout.lines().last().unwrap();
+    assert!(next.starts_with("Almost ready: sign in with `"), "{next}");
+    assert!(next.contains("machinestream-mcp login`"), "{next}");
 }
 
 #[tokio::test]

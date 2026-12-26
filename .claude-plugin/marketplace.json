@@ -1,0 +1,15 @@
+{
+  "name": "machinestream",
+  "description": "MachineStream runs your agent's tests, type checks, linters and builds remotely.",
+  "owner": {
+    "name": "ContextStream"
+  },
+  "plugins": [
+    {
+      "name": "machinestream",
+      "source": "./plugins/machinestream",
+      "description": "Your agent's tests, type checks, linters and builds, run remotely on the exact state of your checkout.",
+      "category": "development"
+    }
+  ]
+}

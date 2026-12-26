@@ -14,9 +14,10 @@ const PROGRAM_PATH: &str = "/opt/bin/machinestream-mcp";
 impl Place {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for folder in ["project/.git", "project/web", "elsewhere", "bin", "home"] {
+        for folder in ["project/web", "elsewhere", "bin", "home"] {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
         }
+        crate::checkouts::pretend_one(&dir.path().join("project"));
         // Found on the PATH, and with a cache that is always warm for the engine.
         std::fs::write(dir.path().join("bin/pytest"), "").unwrap();
         let hints = Hints {
