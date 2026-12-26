@@ -53,6 +53,12 @@ pub struct State {
 }
 
 impl State {
+    /// When its files were last known to be there.
+    fn newest(&self) -> &str {
+        let left = self.left_at.as_deref().unwrap_or_default();
+        left.max(&self.kept_at)
+    }
+
     /// The short id people and agents use.
     pub fn id(&self) -> &str {
         short(&self.tree)
@@ -258,13 +264,13 @@ impl Line {
     /// changes on top of it only when there is no branch to go by: another branch's
     /// uncommitted work is not this one's.
     ///
-    /// Of a worktree that was here before this one, only what was committed belongs to it: the
-    /// rest went when that one was removed.
-    pub fn holds(&self, then: &Head, clean: bool) -> bool {
+    /// Of a checkout that was here before this one, only what was committed belongs to it: the
+    /// rest went when that one was removed. `at` is when it was seen.
+    pub fn holds(&self, then: &Head, clean: bool, at: &str) -> bool {
         let is_this_commit = then.commit.is_some() && then.commit == self.head.commit;
         let is_known =
             || (then.commit.as_ref()).is_some_and(|commit| self.history.contains(commit));
-        if !self.is_here(then) {
+        if !self.is_here(then, at) {
             return clean && (is_this_commit || is_known());
         }
         let both_named = then.branch.is_some() && self.head.branch.is_some();
@@ -273,13 +279,18 @@ impl Line {
             || ((clean || !both_named) && is_known())
     }
 
-    /// Whether what was seen at `then` was seen in this very checkout, as far as anybody said.
-    fn is_here(&self, then: &Head) -> bool {
-        then.made.is_none() || then.made == self.head.made
+    /// Whether what was seen at `then` was seen in this very checkout, as far as anybody knows.
+    /// Older versions did not note when theirs was made, but this one's is known.
+    fn is_here(&self, then: &Head, at: &str) -> bool {
+        match (&then.made, &self.head.made) {
+            (Some(then), Some(now)) => then == now,
+            (None, Some(now)) => at >= now.as_str(),
+            (_, None) => true,
+        }
     }
 
-    fn state(&self, state: &State) -> bool {
-        self.holds(&state.head, state.clean)
+    pub fn state(&self, state: &State) -> bool {
+        self.holds(&state.head, state.clean, state.newest())
     }
 }
 
@@ -391,7 +402,7 @@ impl Index {
         self.states
             .iter()
             .filter(|state| state.left_at.is_some() && state.tree != now)
-            .filter(|state| line.is_here(&state.head))
+            .filter(|state| line.is_here(&state.head, state.newest()))
             .max_by(|a, b| a.left_at.cmp(&b.left_at))
     }
 
@@ -438,7 +449,7 @@ impl Index {
         self.seen
             .iter()
             .rev()
-            .filter(|seen| line.holds(&seen.head, seen.clean))
+            .filter(|seen| line.holds(&seen.head, seen.clean, &seen.at))
             .filter(|seen| known.insert(seen.what()))
             .filter(|seen| !seen.passed && seen.at >= since && able.contains(&seen.what()))
             .collect()

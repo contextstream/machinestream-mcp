@@ -264,6 +264,10 @@ async fn a_session_is_followed_by_the_folder_its_client_lists() {
         let status = client.call("status", json!({})).await;
         assert_eq!(named(&status).as_deref(), top.to_str(), "{status}");
     }
+    client.folders = vec![main.join("gone")];
+    let status = client.call("status", json!({})).await;
+    let text = text_of(&status);
+    assert!(text.contains("there is no such folder"), "{text}");
     // Where the call says it, nobody has to be asked.
     let asked = |client: &McpClient| {
         let method = |note: &&Value| note["method"] == "roots/list";
@@ -275,9 +279,9 @@ async fn a_session_is_followed_by_the_folder_its_client_lists() {
     assert_eq!(asked(&client), before);
 }
 
-/// An editor lists what is open in it. The folder it started this server in is one of those.
+/// An editor lists what is open in it. The folder it started this server in may be one of those.
 #[tokio::test]
-async fn an_editor_with_several_folders_keeps_the_one_it_started_with() {
+async fn an_editor_with_several_folders_has_to_say_which() {
     let sandbox = Sandbox::new();
     let fake = Fake::start().await;
     let main = sandbox.project.canonicalize().unwrap();
@@ -285,11 +289,16 @@ async fn an_editor_with_several_folders_keeps_the_one_it_started_with() {
     let command = sandbox.command(&fake, Some(KEY));
     let mut client = McpClient::start_with(command, json!({"roots": {}})).await;
     client.folders = vec![other.clone(), main.clone()];
-    let result = client
-        .call("check", json!({"command": "fixture echo x"}))
-        .await;
-    assert_eq!(named(&result).as_deref(), main.to_str());
-    let result = client.call("check", echo(&other)).await;
+    let check = json!({"command": "fixture echo x"});
+    let unsaid = client.call("check", check.clone()).await;
+    let text = text_of(&unsaid);
+    assert!(text.contains("several folders open"), "{text}");
+    for folder in [&other, &main] {
+        let result = client.call("check", echo(folder)).await;
+        assert_eq!(named(&result).as_deref(), folder.to_str());
+    }
+    client.folders = vec![other.clone()];
+    let result = client.call("check", check).await;
     assert_eq!(named(&result).as_deref(), other.to_str());
 }
 
@@ -341,6 +350,22 @@ async fn a_call_is_answered_with_the_question_for_the_folder() {
     assert_eq!(result["result"]["resultType"], "complete", "{result}");
     let result = &result["result"];
     assert_eq!(named(result).as_deref(), other.to_str(), "{result}");
+    // Agents call at the same time, and each call gets its question answered.
+    let third = another(&main, "third");
+    let mut open = Vec::new();
+    for _ in 0..8 {
+        let asked = call(echo(&third), Value::Null);
+        open.push(client.begin("tools/call", asked).await);
+    }
+    for id in open {
+        // Another call may have been answered before this one.
+        let is_it = |message: &&Value| message["id"] == id && !message["result"].is_null();
+        let answer = match client.notifications.iter().find(is_it) {
+            Some(answer) => answer.clone(),
+            None => client.answer(id, Duration::from_secs(20)).await.unwrap(),
+        };
+        assert_eq!(answer["result"]["resultType"], "input_required", "{answer}");
+    }
     // It has said that it is there, so that needs no question any more.
     let result = client
         .request("tools/call", call(echo(&other), Value::Null))
@@ -351,6 +376,7 @@ async fn a_call_is_answered_with_the_question_for_the_folder() {
     let mut silent = start().await;
     let mut kinds = Vec::new();
     for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(2100)).await;
         let result = silent
             .request("tools/call", call(echo(&other), Value::Null))
             .await;
@@ -427,6 +453,14 @@ async fn going_back_changes_the_checkout_that_is_named_and_no_other() {
         }
     }
     assert_eq!(now(), broken);
+    // Nor does a copy that git ignores, which is what an agent may work in.
+    let copy = desk.main.join(".claude/copy");
+    std::fs::create_dir(&copy).unwrap();
+    let refused = json!({"cwd": copy});
+    let refused = client.call("restore_last_green", refused).await;
+    let text = text_of(&refused);
+    assert!(text.contains("changed nothing: git ignores"), "{text}");
+    assert_eq!(now(), broken);
     let look = client.call("last_green", json!({"cwd": desk.aside})).await;
     let changed = &look["structuredContent"]["changed"][0]["path"];
     assert_eq!(changed, "src/lib.rs", "{look}");
@@ -490,6 +524,18 @@ async fn what_goes_onto_a_commit_is_named_from_the_folder_of_the_call() {
     let several = call(json!({"checks": ["fixture echo y", "fixture echo z"]}));
     client.call("check_parallel", several).await;
     assert_eq!(desk.checked(), files);
+    // Agents know a file by its whole path, as they do the folder.
+    let whole = api.join("new.txt");
+    let whole = call(json!({"command": "fixture echo z", "with": [whole]}));
+    client.call("check", whole).await;
+    assert_eq!(desk.checked(), files);
+    let elsewhere = desk.main.with_file_name("new.txt");
+    let elsewhere = call(json!({"command": "fixture echo z", "with": [elsewhere]}));
+    let refused = client.call("check", elsewhere).await;
+    assert!(
+        text_of(&refused).contains("is no file of this repository"),
+        "{refused}"
+    );
 }
 
 /// Whoever lets an agent use the tool in one project does it for that one.

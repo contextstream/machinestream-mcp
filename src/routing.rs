@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime};
 use mcp_client::check_routing::{self, Evidence, Outcome, Store};
 use mcp_client::command_hints::{self, Cache};
 
+use crate::checkouts;
 use crate::config::{self, Settings};
 use crate::engine::CHECK_TOOL;
 use line::{Check, Here, Takes, Told};
@@ -655,10 +656,7 @@ fn key_of_program(command: &str) -> String {
 }
 
 fn in_a_checkout(folder: &Path) -> bool {
-    folder.is_dir()
-        && folder
-            .ancestors()
-            .any(|ancestor| ancestor.join(".git").exists())
+    folder.is_dir() && checkouts::checkout_of(folder).is_some()
 }
 
 /// A word of a shell line that names `path`.

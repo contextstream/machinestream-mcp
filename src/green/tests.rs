@@ -922,6 +922,12 @@ async fn a_linked_worktree_has_states_of_its_own() {
 /// Agents make worktrees, remove them, and make new ones by the same name.
 #[tokio::test]
 async fn a_new_worktree_has_nothing_of_the_one_that_was_there_before() {
+    for version_that_noted_when in [true, false] {
+        a_new_worktree(version_that_noted_when).await;
+    }
+}
+
+async fn a_new_worktree(version_that_noted_when: bool) {
     let mut project = Project::new();
     let other = project.dir.path().join("other");
     let add = |project: &Project| {
@@ -937,7 +943,14 @@ async fn a_new_worktree_has_nothing_of_the_one_that_was_there_before() {
     project.check("cargo test", 0).await;
     project.write("src/one.rs", "broken\n");
     project.restore().await;
-    assert!(project.index().states.len() > 2);
+    let mut index = project.index();
+    assert!(index.states.len() > 2);
+    if !version_that_noted_when {
+        let heads = index.states.iter_mut().map(|state| &mut state.head);
+        let heads = heads.chain(index.seen.iter_mut().map(|seen| &mut seen.head));
+        heads.for_each(|head| assert!(head.made.take().is_some()));
+        project.shelf().save(&mut index).unwrap();
+    }
 
     project.root = main;
     project.git(&["worktree", "remove", "--force", other.to_str().unwrap()]);

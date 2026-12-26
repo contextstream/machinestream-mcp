@@ -249,8 +249,8 @@ pub fn look_text(look: &Look, reader: Reader, now: DateTime<Utc>, max_lines: usi
     }
     lines.push(
         match (reader, look.patch.is_some()) {
-            (Reader::Agent, false) => "Next: call last_green with diff: true and look for the cause in the changes. To go back, which undoes them all, ask the user, then call restore_last_green.".to_string(),
-            (Reader::Agent, true) => "Next: look for the cause in these changes and fix it. To go back instead, which undoes them all, ask the user, then call restore_last_green.".to_string(),
+            (Reader::Agent, false) => "Next: call last_green with diff: true and the same `cwd`, and look for the cause in the changes. To go back, which undoes them all, ask the user, then call restore_last_green with that `cwd`.".to_string(),
+            (Reader::Agent, true) => "Next: look for the cause in these changes and fix it. To go back instead, which undoes them all, ask the user, then call restore_last_green with the same `cwd`.".to_string(),
             (Reader::Person, false) => format!("See the changes: {0} last-green diff\nGo back:         {0} last-green restore", called()),
             (Reader::Person, true) => format!("Go back: {} last-green restore", called()),
         },
@@ -366,7 +366,7 @@ pub fn restored_text(done: &Restored, reader: Reader, now: DateTime<Utc>) -> Str
     );
     lines.push(match reader {
         Reader::Agent => format!(
-            "What was there before is kept as state {before}. To undo, call restore_last_green with undo: true."
+            "What was there before is kept as state {before}. To undo, call restore_last_green with undo: true and the same `cwd`."
         ),
         Reader::Person => format!(
             "What was there before is kept as state {before}. Undo: {} last-green undo",
@@ -416,7 +416,7 @@ pub fn look_structured(look: &Look, max_lines: usize) -> Value {
     let next = match (&look.choice, look.current) {
         (None, _) => "Run a check: a state is kept each time a remote one passes.",
         (_, true) => "Nothing to put back.",
-        _ => "Look for the cause in what changed. To go back instead, which undoes it all, ask the user, then call restore_last_green.",
+        _ => "Look for the cause in what changed. To go back instead, which undoes it all, ask the user, then call restore_last_green with the same `cwd`.",
     };
     json!({
         "found": look.choice.is_some(),

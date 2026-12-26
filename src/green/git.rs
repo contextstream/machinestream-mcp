@@ -57,7 +57,7 @@ pub struct Head {
     /// `None` before the first commit.
     #[serde(default)]
     pub commit: Option<String>,
-    /// When the worktree was made, for one that is linked. Older versions did not say.
+    /// When the checkout was made (RFC 3339). Older versions did not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<String>,
 }
@@ -81,7 +81,9 @@ impl Head {
         Self {
             branch: line(branch),
             commit: line(commit),
-            made: checkouts::top_of(root).and_then(|top| checkouts::made_at(&top)),
+            made: checkouts::top_of(root)
+                .and_then(|top| checkouts::made_at(&top))
+                .map(|made| super::index::stamp(made.into())),
         }
     }
 }
@@ -125,6 +127,14 @@ pub struct About {
 pub struct Repo {
     pub root: PathBuf,
     objects: PathBuf,
+}
+
+/// Whether git ignores `folder` in the checkout it lies in.
+pub async fn ignores(folder: &Path) -> bool {
+    // This command takes no paths by the letter, and a dot is one either way.
+    let env = [("GIT_LITERAL_PATHSPECS", OsString::from("0"))];
+    let asked = run(folder, &env, None, &["check-ignore", "-q", "."]);
+    asked.await.is_ok()
 }
 
 /// Run git in `dir`. The repository's hooks, file monitor and split index stay out of it.

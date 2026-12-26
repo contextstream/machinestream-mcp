@@ -383,7 +383,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        crate::checkouts::pretend_one(dir.path());
         write("package.json", top);
         if let Some(pnpm) = pnpm {
             write("pnpm-workspace.yaml", pnpm);

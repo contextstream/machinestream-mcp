@@ -6,8 +6,8 @@
 #![allow(deprecated)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use rmcp::model::{
     CallToolRequestParams, InputRequest, InputRequiredResult, ListRootsRequest, ListRootsResult,
@@ -20,18 +20,40 @@ use crate::checkouts::Said;
 /// How long a client has to answer.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-/// So many questions in a row may stay without an answer, where a question takes the place of a
-/// call's result. A client that cannot answer must not lose all its calls to them.
-const TRIES: u32 = 3;
+/// So many questions may stay without an answer, where a question takes the place of a call's
+/// result. A client that cannot answer must not lose all its calls to them.
+const TRIES: usize = 3;
 
 /// The name under which a call brings the answer.
 const FOLDERS: &str = "folders";
 
 /// How the one client of this process answers.
 #[derive(Debug, Default)]
-pub struct Asking {
-    /// The questions since its last answer.
-    open: AtomicU32,
+pub struct Asking(Mutex<Asked>);
+
+#[derive(Debug, Default)]
+struct Asked {
+    /// When each question was asked, for as long as there was no answer to any.
+    open: Vec<Instant>,
+    answers: bool,
+}
+
+impl Asked {
+    /// Whether to answer a call with the question. Many calls may come at once, and none of them
+    /// can bring its answer before it was asked.
+    fn may_ask(&mut self, now: Instant) -> bool {
+        let is_late = |asked: &&Instant| now.duration_since(**asked) >= PATIENCE;
+        if self.answers || self.open.iter().filter(is_late).count() >= TRIES {
+            return self.answers;
+        }
+        self.open.push(now);
+        true
+    }
+
+    fn is_answered(&mut self) {
+        self.answers = true;
+        self.open.clear();
+    }
 }
 
 impl Asking {
@@ -49,7 +71,7 @@ impl Asking {
         let Some(given) = given.and_then(|given| given.get(FOLDERS)) else {
             return Said::NotYet;
         };
-        self.open.store(0, Ordering::Relaxed);
+        self.asked().is_answered();
         let listed = serde_json::from_value::<ListRootsResult>(given.clone());
         listed.map_or(Said::NoAnswer, |listed| Said::Has(paths(&listed)))
     }
@@ -62,7 +84,7 @@ impl Asking {
         // From this version on a server asks nothing by itself: it answers a call with a question.
         let version = context.protocol_version();
         if version.is_some_and(|version| version >= ProtocolVersion::V_2026_07_28) {
-            if self.open.fetch_add(1, Ordering::Relaxed) >= TRIES {
+            if !self.asked().may_ask(Instant::now()) {
                 return Ok(Said::NoAnswer);
             }
             let question = InputRequest::ListRoots(ListRootsRequest::default());
@@ -74,6 +96,10 @@ impl Asking {
             Ok(Ok(listed)) => Said::Has(paths(&listed)),
             _ => Said::NoAnswer,
         })
+    }
+
+    fn asked(&self) -> MutexGuard<'_, Asked> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -89,6 +115,28 @@ fn paths(listed: &ListRootsResult) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_calls_at_once_are_all_asked() {
+        let (mut asked, start) = (Asked::default(), Instant::now());
+        for call in 0..20 {
+            assert!(asked.may_ask(start + Duration::from_millis(call)));
+        }
+        // None of them got an answer.
+        assert!(!asked.may_ask(start + 2 * PATIENCE));
+        asked.is_answered();
+        assert!((0..20).all(|_| asked.may_ask(start + 3 * PATIENCE)));
+        assert!(asked.may_ask(start + 100 * PATIENCE));
+    }
+
+    #[test]
+    fn a_client_that_never_answers_is_left_alone() {
+        let (mut asked, start) = (Asked::default(), Instant::now());
+        let after = |calls: u32| start + 2 * calls * PATIENCE;
+        assert!((0..TRIES as u32).all(|call| asked.may_ask(after(call))));
+        assert!(!asked.may_ask(after(TRIES as u32)));
+        assert!(!asked.may_ask(after(100)));
+    }
 
     #[test]
     fn a_folder_elsewhere_is_not_taken_for_none() {

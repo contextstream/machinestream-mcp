@@ -141,6 +141,7 @@ mod tests {
     fn checkouts() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let (main, linked) = (dir.path().join("main"), dir.path().join("linked"));
+        crate::checkouts::pretend_one(&main);
         let common = main.join(".git");
         std::fs::create_dir_all(common.join("worktrees/linked")).unwrap();
         std::fs::create_dir_all(main.join("web")).unwrap();

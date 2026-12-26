@@ -251,7 +251,7 @@ impl Work<'_> {
     /// made of them. A branch is often made just before the commit.
     fn has(&self, state: &State) -> bool {
         let stood_on = state.head.commit.as_ref();
-        self.line.holds(&state.head, state.clean)
+        self.line.state(state)
             || self.now == Some(state.tree.as_str())
             || stood_on.is_some_and(|commit| self.commit.parents.contains(commit))
     }

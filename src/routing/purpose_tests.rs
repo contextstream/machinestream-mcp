@@ -144,7 +144,7 @@ fn a_check_that_asks_what_was_before_stays() {
 fn a_check_about_something_outside_the_checkout_stays() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
-    std::fs::create_dir_all(project.join(".git")).unwrap();
+    crate::checkouts::pretend_one(&project);
     std::fs::create_dir_all(project.join("web/src")).unwrap();
     std::fs::write(project.join("web/a.test.mjs"), "").unwrap();
     std::fs::write(dir.path().join("scratch.test.mjs"), "").unwrap();
@@ -611,7 +611,7 @@ fn a_script_of_another_package_is_read_too() {
         }
         std::fs::write(path, package.to_string()).unwrap();
     };
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    crate::checkouts::pretend_one(dir.path());
     write(
         "package.json",
         serde_json::json!({

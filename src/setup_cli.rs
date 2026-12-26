@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::check::{CheckResult, CheckSpec, RunOptions};
+use crate::checkouts::checkout_of;
 use crate::cli::{run_there, Ended, Voice};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
@@ -282,7 +283,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
             failed = true;
             continue;
         };
-        let launch = if *client == Client::ClaudeDesktop && !in_checkout(root) {
+        let launch = if *client == Client::ClaudeDesktop && checkout_of(root).is_none() {
             // No project folder to point at: the entry is written without one.
             Launch::binary(binary)
         } else {
@@ -326,7 +327,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
         if let Some(why) = install::passed_over(*client) {
             step(false, &format!("{}: {why}", client.label()));
         }
-        if *client == Client::ClaudeDesktop && !in_checkout(root) {
+        if *client == Client::ClaudeDesktop && checkout_of(root).is_none() {
             println!("       Claude Desktop needs to know your project: run `{} install claude-desktop` inside it.", called());
         }
     }
@@ -537,7 +538,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     // 6. See it work, on the person's own project. Enter is a yes here, so it is not asked on
     // the terminal of somebody whose program runs this.
     let is_asked_here = own_terminal().flatten().is_some();
-    if ready && !scripted && is_asked_here && in_checkout(root) {
+    if ready && !scripted && is_asked_here && checkout_of(root).is_some() {
         if let (Some(asker), Some(engine)) =
             (asker.as_mut(), Engine::connect(&settings, root).await)
         {
@@ -651,12 +652,6 @@ async fn run_once(engine: &Arc<Engine>, command: &str) -> Option<Box<CheckResult
         }
         Ended::Stopped(_) => None,
     }
-}
-
-fn in_checkout(folder: &Path) -> bool {
-    folder
-        .ancestors()
-        .any(|ancestor| ancestor.join(".git").exists())
 }
 
 /// Sign in through the browser. The account's email when it could be read.

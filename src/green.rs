@@ -35,7 +35,7 @@ mod swap;
 pub(crate) mod tests;
 
 pub use compare::{Change, Left, What};
-pub use git::{About, Blob, Commit, Head, Repo, Way};
+pub use git::{ignores, About, Blob, Commit, Head, Repo, Way};
 pub use index::{without_tail, Ask, Beside, Choice, Failing, Seen, State};
 pub use proof::{proof_markdown, proof_schema, proof_structured, proof_text, Elsewhere, Proof};
 pub use say::{

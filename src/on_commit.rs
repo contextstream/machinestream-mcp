@@ -60,7 +60,8 @@ impl At {
 }
 
 /// `paths` from the top of the repository. They are named from the folder that the command runs
-/// in, `cwd` below `root`. One that is not there may be named from `root`, or from the top.
+/// in, `cwd` below `root`, or by their absolute path. One that is not there may be named from
+/// `root`, or from the top.
 pub fn from_the_top(
     root: &Path,
     cwd: Option<&str>,
@@ -70,6 +71,9 @@ pub fn from_the_top(
     let here = folder_of(root);
     let folders = [resolve_cwd(&here, cwd)?, here, String::new()];
     let whole = |path: &String| {
+        if let Some(path) = crate::checkouts::below(top, path) {
+            return Ok(path);
+        }
         let places = folders.iter();
         let places = places.filter_map(|folder| resolve_cwd(folder, Some(path)).ok());
         let places: Vec<String> = places.filter(|path| !path.is_empty()).collect();

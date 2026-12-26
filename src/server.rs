@@ -503,20 +503,32 @@ fn placed(known: &Known, name: &str, args: &mut JsonObject) -> Result<Option<Her
         }
         STATUS | SETUP => {
             args.remove("cwd");
-            match (&cwd, known.here_as_far_as_known()) {
-                (Some(cwd), _) => known.here(Some(cwd), true).map(|here| Some(here.itself())),
-                (None, Ok(None)) if name == STATUS => known.here(None, true).map(Some),
-                (None, here) => here,
+            match cwd {
+                Some(cwd) => {
+                    let here = known.here(Some(&cwd), true)?;
+                    Ok(Some(here.itself()))
+                }
+                None if name == STATUS => known.of_the_session().map(Some),
+                // What it does is for the account.
+                None => or_none(known.of_the_session()),
             }
         }
         // By its id a run is found wherever it was.
         RUN_OUTPUT if args.contains_key("run_id") => Ok(None),
-        RUN_OUTPUT => known.here_as_far_as_known(),
+        RUN_OUTPUT => or_none(known.of_the_session()),
         _ => {
             let here = known.here(cwd.as_deref(), name != BISECT && is_of_now(args))?;
             put_cwd(args, here.cwd.clone());
             Ok(Some(here))
         }
+    }
+}
+
+/// The folder `here`, for a tool that does without one.
+fn or_none(here: Result<Here, Unplaced>) -> Result<Option<Here>, Unplaced> {
+    match here {
+        Err(Unplaced::No(_)) => Ok(None),
+        here => here.map(Some),
     }
 }
 
@@ -1042,7 +1054,10 @@ fn folder_by_header(allowed: &[PathBuf], extensions: &Extensions) -> Result<Path
 }
 
 impl MachineStream {
-    pub fn new(roots: Roots) -> Self {
+    pub fn new(mut roots: Roots) -> Self {
+        if let Roots::Allowed(allowed) = &mut roots {
+            *allowed = allowed.drain(..).map(checkouts::whole).collect();
+        }
         let mut start = Known::new(roots.own().map(Path::to_path_buf));
         start.is_named = !matches!(roots, Roots::Started(_));
         if let Roots::Allowed(allowed) = &roots {
@@ -1150,10 +1165,9 @@ impl MachineStream {
         } else {
             let codex = checkouts::said_by_codex(&context.meta);
             known.said = codex.map_or_else(|| self.core.asking.said(request, context), Said::From);
-            // Claude Code lists the folder it is in at the moment.
-            let client = context.client_info();
-            known.is_claude_code = client.is_some_and(|client| is_claude_code(&client.name));
         }
+        let client = context.client_info();
+        known.is_claude_code = client.is_some_and(|client| is_claude_code(&client.name));
         loop {
             let folders = match &known.said {
                 Said::From(folder) => std::slice::from_ref(folder),
@@ -1941,7 +1955,13 @@ impl MachineStream {
         }
     }
 
-    async fn tool_restore_last_green(&self, scope: &Scope, args: JsonObject) -> CallToolResult {
+    /// `folder` is the one that was named, in the checkout of `scope`.
+    async fn tool_restore_last_green(
+        &self,
+        scope: &Scope,
+        args: JsonObject,
+        folder: &Path,
+    ) -> CallToolResult {
         let ask = match parse_restore_arguments(&args) {
             Ok(ask) => ask,
             Err(error) => {
@@ -1951,6 +1971,13 @@ impl MachineStream {
         let Some(store) = &scope.green else {
             return tool_error(green_is_off(scope));
         };
+        // It may be a copy of the checkout, for an agent to work in, and then that one is meant.
+        if green::ignores(folder).await {
+            return tool_error(format!(
+                "restore_last_green changed nothing: git ignores {}, so its files are none of the checkout. Call it again with a `cwd` that belongs to the checkout, when that is the one to change.",
+                folder.display()
+            ));
+        }
         // In a task of its own: a client that stops waiting does not stop it halfway.
         let (store, root) = (store.clone(), scope.root.clone());
         let done = tokio::spawn(async move {
@@ -2126,6 +2153,7 @@ impl ServerHandler for MachineStream {
             .filter(|_| is_about_a_checkout(name) || name == STATUS);
         let checkout = checkout.and_then(|here| checkouts::checkout_of(&here.root));
         let checkout = checkout.map(Path::to_path_buf);
+        let folder = here.as_ref().map(|here| here.clone().itself().root);
         let here = here.map(|here| here.root);
         let scope = self.scope_in(&context.extensions, here).await?;
         let started = Instant::now();
@@ -2136,7 +2164,10 @@ impl ServerHandler for MachineStream {
             SETUP => self.tool_setup(scope, args, &context).await,
             RUN_OUTPUT => self.tool_run_output(&scope, args),
             LAST_GREEN => self.tool_last_green(&scope, args).await,
-            RESTORE_LAST_GREEN => self.tool_restore_last_green(&scope, args).await,
+            RESTORE_LAST_GREEN => {
+                let folder = folder.unwrap_or_else(|| scope.root.clone());
+                self.tool_restore_last_green(&scope, args, &folder).await
+            }
             PROOF => self.tool_proof(&scope, args).await,
             BISECT => self.tool_bisect(&scope, args, &context).await,
             other => self.tool_catalog(scope, other, args, &context).await?,

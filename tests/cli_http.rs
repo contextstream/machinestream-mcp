@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -302,11 +303,21 @@ impl HttpServer {
         key: Option<&str>,
         env: &[(&str, &str)],
     ) -> Self {
+        Self::start_in(sandbox, fake, key, env, &sandbox.project).await
+    }
+
+    async fn start_in(
+        sandbox: &Sandbox,
+        fake: &Fake,
+        key: Option<&str>,
+        env: &[(&str, &str)],
+        root: &Path,
+    ) -> Self {
         let mut child = sandbox
             .command(fake, key)
             .envs(env.iter().copied())
             .args(["serve", "--http", "127.0.0.1:0", "--root"])
-            .arg(&sandbox.project)
+            .arg(root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -536,6 +547,23 @@ async fn http_serves_several_accounts_and_keeps_their_runs_apart() {
     );
     // What lets a check skip the API is kept on disk, so it is not for other people's accounts.
     assert!(fake.state.grants.lock().unwrap().is_empty());
+}
+
+/// `--root .` is what somebody types who is there.
+#[tokio::test]
+async fn http_takes_a_folder_as_it_is_typed() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let server = HttpServer::start_in(&sandbox, &fake, Some(KEY), &[], Path::new(".")).await;
+    let session = server.session(None).await;
+    let project = sandbox.project.canonicalize().unwrap();
+    for cwd in [None, Some("src".into()), Some(project.join("src"))] {
+        let ask = json!({"command": "fixture echo x", "cwd": cwd});
+        let ran = server.call(&session, None, None, "check", ask).await;
+        let result = &ran["result"]["structuredContent"];
+        assert_eq!(result["passed"], true, "{ran}");
+        assert_eq!(result["checkout"], project.to_str().unwrap(), "{ran}");
+    }
 }
 
 #[tokio::test]

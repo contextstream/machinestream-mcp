@@ -84,7 +84,7 @@ mod tests {
         let top = dir.path().join("project");
         let inside = top.join("crates/api");
         std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir(top.join(".git")).unwrap();
+        crate::checkouts::pretend_one(&top);
         (dir, top, inside)
     }
 

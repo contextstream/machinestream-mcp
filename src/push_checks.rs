@@ -500,6 +500,7 @@ mod tests {
 
     fn file(passing: &[Passing]) -> String {
         let dir = tempfile::tempdir().unwrap();
+        crate::checkouts::pretend_one(dir.path());
         std::fs::create_dir_all(dir.path().join("web/src")).unwrap();
         std::fs::write(dir.path().join("web/src/a.test.ts"), "").unwrap();
         std::fs::write(dir.path().join("tsconfig.build.json"), "").unwrap();
