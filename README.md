@@ -55,6 +55,10 @@ irm https://machinestream.io/install.ps1 | iex
 
 Select your editor, sign in and review the price before enabling remote checks. Restart your client. Already using [ContextStream MCP](#machinestream-mcp-or-contextstream-mcp)? It includes remote checks and uses the same login and credits.
 
+**Using Kiro?** With Git and Node.js 20 or newer installed, add the local server and ask Kiro to run `setup`. The link uses the versioned GitHub release and leaves tool approvals with you.
+
+[![Add to Kiro](https://kiro.dev/images/add-to-kiro.svg)](https://kiro.dev/launch/mcp/add?name=machinestream&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--ignore-scripts%22%2C%22https%3A%2F%2Fgithub.com%2Fcontextstream%2Fmachinestream-mcp%2Freleases%2Fdownload%2Fv0.7.0%2Fcontextstream-machinestream-mcp-0.7.0-registry.tgz%22%5D%2C%22disabled%22%3Afalse%2C%22autoApprove%22%3A%5B%5D%7D)
+
 **Using Cline CLI?** Install the binary first. If Cline has no MachineStream entry yet, add it with `cline mcp add machinestream -- machinestream-mcp`. If the install directory is outside your PATH, substitute the full path printed by the installer. Check that the server is enabled before your first request.
 
 **Prefer a plugin?** In Claude Code on macOS or Linux, type `/plugin install machinestream --marketplace contextstream/machinestream-mcp`, run `/reload-plugins`, then ask “Set up MachineStream.” See [Codex, Copilot CLI and Gemini CLI](#as-a-plugin) for their commands.
@@ -637,6 +641,8 @@ The key is never printed. Logs and error messages show a short fingerprint of it
 `serve --http` is the same server over Streamable HTTP, for container platforms and cloud agents. Each request carries its account's key in `Authorization: Bearer`, so one process can serve several accounts; the folder a session works in comes from the `--root` allowlist. [docs/marketplaces.md](docs/marketplaces.md) describes the ways to offer it and what each needs.
 
 ## FAQ
+
+**Where can I get help?** See [supported commands](https://machinestream.io/docs/support), contact [ContextStream support](https://contextstream.io/contact) or review the [privacy policy](https://contextstream.io/privacy). Report security issues [privately](SECURITY.md).
 
 **Do I need an account?** Yes. Signing up on MachineStream enables remote checks. With an existing ContextStream account, `setup` asks before enabling them.
 
