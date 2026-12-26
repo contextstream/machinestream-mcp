@@ -400,11 +400,14 @@ impl Proof {
                     format!("Put the Markdown into the pull request's description.{about}")
                 }
                 Reader::Person => {
-                    let which = if self.is_head { "" } else { self.id() };
-                    let command = format!("machinestream-mcp proof {which} --markdown");
+                    let which = if self.is_head {
+                        String::new()
+                    } else {
+                        format!(" {}", self.id())
+                    };
                     format!(
-                        "Put it into the pull request.{about} The Markdown alone: {}",
-                        command.replace("  ", " ")
+                        "Put it into the pull request.{about} The Markdown alone: {} proof{which} --markdown",
+                        crate::install::called()
                     )
                 }
             };
@@ -419,7 +422,7 @@ impl Proof {
         let id = self.id();
         match reader {
             Reader::Agent => format!("Run the checks on exactly this commit: `check` or `check_parallel` with `commit: \"{id}\"`. The checkout stays as it is."),
-            Reader::Person => format!("machinestream-mcp proof {id} --run  (runs on exactly this commit what passed in your checkout in the last day)"),
+            Reader::Person => format!("{} proof {id} --run  (runs on exactly this commit what passed in your checkout in the last day)", crate::install::called()),
         }
     }
 }

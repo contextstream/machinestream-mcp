@@ -261,7 +261,11 @@ impl Status {
 
     /// For a person: what to type.
     fn next_command(&self) -> String {
-        let setup = format!("{} setup", called());
+        let setup = if config::plugin_copy() {
+            "ask your agent to set up MachineStream".to_string()
+        } else {
+            format!("{} setup", called())
+        };
         match &self.account {
             Account::SignedOut => setup,
             Account::Rejected => format!("sign in again with {setup}"),
@@ -463,7 +467,7 @@ impl Status {
             lines.push(newer::sentence(version));
         }
         if self.is_there_twice {
-            lines.push("Claude Code starts this server twice: for its MachineStream plugin, and for an entry of its own. The user takes the entry out with: claude mcp remove machinestream --scope user".to_string());
+            lines.push("Claude Code has both the MachineStream plugin and a standalone server entry. Check the scope with `claude mcp get machinestream` before removing the duplicate or disabling the plugin.".to_string());
         }
         lines.push(format!("Next: {}", self.next_step()));
         lines.join("\n")

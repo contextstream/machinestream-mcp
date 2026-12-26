@@ -1460,7 +1460,7 @@ impl MachineStream {
         status.newer = newer;
         if self.is_claude_codes_own() {
             status.sends_checks = routing::claude::sends_checks();
-            status.is_there_twice = install::is_there_twice();
+            status.is_there_twice = install::is_there_twice(&scope.root);
         }
         if !scope.http && status.ready() {
             routing::ready_again();

@@ -527,7 +527,10 @@ async fn what_goes_onto_a_commit_is_named_from_the_folder_of_the_call() {
     // Agents know a file by its whole path, as they do the folder.
     let whole = api.join("new.txt");
     let whole = call(json!({"command": "fixture echo z", "with": [whole]}));
-    client.call("check", whole).await;
+    let before = desk.fake.hellos().len();
+    let ran = client.call("check", whole).await;
+    assert_eq!(ran["structuredContent"]["passed"], true, "{ran}");
+    assert_eq!(desk.fake.hellos().len(), before + 1, "{ran}");
     assert_eq!(desk.checked(), files);
     let elsewhere = desk.main.with_file_name("new.txt");
     let elsewhere = call(json!({"command": "fixture echo z", "with": [elsewhere]}));

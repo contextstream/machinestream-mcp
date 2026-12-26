@@ -178,6 +178,15 @@ test("install.sh installs, upgrades on a rerun, and keeps nothing that fails its
   }
 });
 
+test("install.sh reports a missing downloader before the quiet download", { skip: !unix }, () => {
+  const result = spawnSync("/bin/sh", [installSh], {
+    env: { HOME: "/home/someone", PATH: "/nonexistent", MACHINESTREAM_OS: "Linux", MACHINESTREAM_ARCH: "x86_64" },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /curl or wget is needed/);
+});
+
 test("install.sh says so when the release cannot be reached", { skip: !unix }, async () => {
   const work = await mkdtemp(path.join(tmpdir(), "ms-install-"));
   const result = spawnSync("sh", [installSh], {

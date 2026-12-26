@@ -85,13 +85,33 @@ impl SettingsFile {
     }
 
     /// Whether Claude Code has the MachineStream plugin, which brings this server along.
-    pub fn has_our_plugin(&self) -> bool {
-        let text = self.text().ok().flatten().unwrap_or_default();
-        let settings: Value = serde_json::from_str(rules::without_mark(&text)).unwrap_or_default();
-        let plugins = settings["enabledPlugins"].as_object();
-        plugins.into_iter().flatten().any(|(name, on)| {
-            name.split('@').next() == Some(crate::install::ENTRY_NAME) && on == &Value::Bool(true)
+    pub fn has_our_plugin(&self, folder: &Path) -> bool {
+        // The plugin starts a shell script. Windows needs the standalone server.
+        if cfg!(windows) {
+            return false;
+        }
+        let top = crate::checkouts::checkout_of(folder).unwrap_or(folder);
+        let project = top.join(".claude");
+        // A local or shared project setting, including an explicit false, wins.
+        [
+            project.join("settings.local.json"),
+            project.join("settings.json"),
+            self.path.clone(),
+        ]
+        .into_iter()
+        .find_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            let settings = parse(rules::without_mark(&text)).ok()?.to_serde_value()?;
+            settings["enabledPlugins"]
+                .as_object()?
+                .iter()
+                .find_map(|(name, on)| {
+                    (name.split('@').next() == Some(crate::install::ENTRY_NAME))
+                        .then(|| on.as_bool())
+                        .flatten()
+                })
         })
+        .unwrap_or(false)
     }
 
     /// Whether the ContextStream MCP's own hook hands checks over here.

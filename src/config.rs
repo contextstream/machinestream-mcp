@@ -53,6 +53,19 @@ fn what_is_there_now(path: PathBuf) -> PathBuf {
     }
 }
 
+/// A plugin can be removed at any time. Never register its copy with another
+/// client or write its path to a hook, even when run directly from a terminal.
+pub fn plugin_copy() -> bool {
+    started_by(PLUGIN)
+        || own_program().is_ok_and(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("machinestream-mcp-plugin-"))
+        })
+}
+
+pub const PLUGIN_INSTALL: &str = "This copy belongs to a plugin. Ask your agent to set up MachineStream. To connect other clients or turn on automatic checks, use the standalone installer at https://machinestream.io/docs.";
+
 /// The engine reads these two itself.
 const ENGINE_DEVICE_PORTAL: &str = "CONTEXTSTREAM_DEVICE_PORTAL";
 

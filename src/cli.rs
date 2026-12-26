@@ -114,6 +114,7 @@ pub async fn status(root: &Path, json: bool) -> i32 {
     );
     status.newer = newer;
     status.reader = Reader::Person;
+    status.is_there_twice = install::is_there_twice(root);
     status.sends_checks = routing::claude::sends_checks();
     if status.ready() {
         routing::ready_again();
@@ -1090,6 +1091,10 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
 
 /// `install <client>`: write, or print, the client's MCP configuration.
 pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool) -> i32 {
+    if config::plugin_copy() {
+        eprintln!("{}", config::PLUGIN_INSTALL);
+        return 1;
+    }
     let base = match (npx, config::own_program()) {
         (false, Ok(binary)) if !config::started_by(config::NPX) => Launch::binary(&binary),
         _ => Launch::npx(),

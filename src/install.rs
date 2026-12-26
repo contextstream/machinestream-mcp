@@ -281,11 +281,6 @@ pub fn detected(client: Client, folders: &Folders, on_path: &dyn Fn(&str) -> boo
 pub fn called() -> &'static str {
     static CALLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CALLED.get_or_init(|| {
-        // The npm launcher is in other packages as well, which start it without npx.
-        let is_npx = std::env::var_os("npm_command").is_some_and(|command| command == "exec");
-        if is_npx && config::started_by(config::NPX) {
-            return format!("npx -y {NPM_PACKAGE}");
-        }
         // Under another name it is a test, and on Windows a path in quotes is no command.
         let is_it = |path: &PathBuf| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -308,15 +303,27 @@ fn typed(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// Whether Claude Code has this server twice: from the plugin that started this program, and as an
-/// entry among its own servers.
-pub fn is_there_twice() -> bool {
-    let by_the_plugin = config::started_by(config::PLUGIN) && claude::started_us();
-    let servers = || -> Option<Value> {
-        let text = std::fs::read_to_string(Folders::here().claude).ok()?;
-        serde_json::from_str(&text).ok()
+/// Look for a standalone entry alongside the plugin in each Claude Code scope.
+/// Only inspect local settings for a local client.
+pub fn is_there_twice(folder: &Path) -> bool {
+    let enabled = claude::SettingsFile::of_user().is_some_and(|file| file.has_our_plugin(folder));
+    if !(enabled || config::started_by(config::PLUGIN) && claude::started_us()) {
+        return false;
+    }
+    let top = crate::checkouts::checkout_of(folder).unwrap_or(folder);
+    let read = |path| -> Value {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
     };
-    by_the_plugin && servers().is_some_and(|servers| servers["mcpServers"][ENTRY_NAME].is_object())
+    let has_entry = |config: &Value| config["mcpServers"][ENTRY_NAME].is_object();
+    let user = read(Folders::here().claude);
+    has_entry(&user)
+        || has_entry(&read(top.join(".mcp.json")))
+        || [folder, top]
+            .iter()
+            .any(|path| has_entry(&user["projects"][path.to_string_lossy().as_ref()]))
 }
 
 /// Whether a command called `name` is in one of the PATH's folders.

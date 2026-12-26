@@ -4,8 +4,7 @@
 
 - **A check is about the checkout your agent works in.** The tools went on in the folder that the session had started in. After Claude Code had moved into a worktree (`EnterWorktree`) or to another folder (`/cd`), or when an agent had a worktree of its own, `check` could say "passed" for files that nobody had changed. Now each call names its folder, the absolute path as `cwd`, which any agent knows of itself. In doubt nothing runs, and the answer asks for it: always in Claude Code, and elsewhere when the repository has more than one checkout. A folder that is not there, or is of another project, is refused and never replaced. Each of these results names its checkout. The checks that Claude Code types were right before, because they run where they are typed.
 - **Your agent reads what a tool says.** Claude Code, Codex and VS Code show their model only the JSON of a result where it has some. So the output of a failing check, what changed since it last passed and what to do next did not get there, and it took another call to read them. Results are text alone now. `MACHINESTREAM_STRUCTURED=on` brings the JSON back for programs.
-- **It installs from inside your agent.** In Claude Code that takes one line: `/plugin install machinestream --marketplace contextstream/machinestream-mcp`. This repository is a marketplace for the plugins of Claude Code, Codex and Copilot CLI now, and an extension of Gemini CLI. The plugin brings the server and three skills: `setup`, `verify-changes` and `what-broke-it`. The README has the line for each client.
-- The download is less than half as large, about 10 MB. The programs of a release also come packed, and the install scripts, the npm launcher and the plugin take those.
+- The download is less than half as large, about 10 MB. The programs of a release also come packed, and the install scripts and npm launcher use those.
 - A new worktree or clone is not offered the states that passed in an earlier one in the same place. They were told as changes since, and `restore_last_green` would have put files there that had been thrown away.
 - `run_output` without a run reads the newest one of this session or its checkout, and says which that is. It took the newest of the whole machine, which could be another project's.
 - `check_parallel` takes the files of `with` from the folder that the call names, as `check` does. And both take them by their absolute path too.
@@ -13,7 +12,6 @@
 - A file whose ends of lines git changes when you commit it goes along as git would commit it. So a check that passed before the commit counts for the commit, and `proof` finds it.
 - A failure that comes from the cache says how to run the check once more on the same files, for one that does not always come out so: `fresh: true`, or `machinestream-mcp check --fresh 'npm test'`.
 - Where a message names a command for you to type, it works where you are: with the path of the program when its name is not on your `PATH`, also right after an upgrade.
-- `setup` leaves Claude Code alone when its plugin brings the server already, and `status` says so when Claude Code starts it twice.
 - `machinestream-mcp run --timeout-seconds` says so when the command runs on your machine, where that limit does not count. And the saved result of a check that passed no longer says how to find out since when it fails.
 - The code shared with the ContextStream MCP server is now that of its 1.0.216.
 

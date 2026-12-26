@@ -383,6 +383,10 @@ impl HttpServer {
     }
 
     async fn session(&self, key: Option<&str>) -> String {
+        self.session_as(key, "fixture-http").await
+    }
+
+    async fn session_as(&self, key: Option<&str>, client: &str) -> String {
         let (session, answer) = self
             .post(
                 None,
@@ -390,7 +394,7 @@ impl HttpServer {
                 None,
                 json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                     "protocolVersion": "2025-06-18", "capabilities": {},
-                    "clientInfo": {"name": "fixture-http", "version": "0"}}}),
+                    "clientInfo": {"name": client, "version": "0"}}}),
             )
             .await;
         assert_eq!(
@@ -547,6 +551,41 @@ async fn http_serves_several_accounts_and_keeps_their_runs_apart() {
     );
     // What lets a check skip the API is kept on disk, so it is not for other people's accounts.
     assert!(fake.state.grants.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn http_asks_claude_code_which_worktree_before_running_a_check() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    support::git(
+        &sandbox.project,
+        &["worktree", "add", "-q", "-b", "other", "../other"],
+    );
+    let server = HttpServer::start(&sandbox, &fake, Some(KEY)).await;
+    let session = server.session_as(None, "claude-code").await;
+    let ask = json!({"command": "fixture echo here"});
+    let refused = server
+        .call(&session, None, None, "check", ask.clone())
+        .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        support::text_of(&refused["result"]).contains("more than one checkout"),
+        "{refused}"
+    );
+    assert!(fake.hellos().is_empty());
+
+    let project = sandbox.project.canonicalize().unwrap();
+    let mut named = ask.clone();
+    named["cwd"] = json!(project);
+    let ran = server.call(&session, None, None, "check", named).await;
+    assert_eq!(
+        ran["result"]["structuredContent"]["checkout"],
+        json!(project),
+        "{ran}"
+    );
+    let other = server.session(None).await;
+    let ran = server.call(&other, None, None, "check", ask).await;
+    assert_eq!(ran["result"]["structuredContent"]["passed"], true, "{ran}");
 }
 
 /// `--root .` is what somebody types who is there.
@@ -909,9 +948,91 @@ async fn setup_leaves_claude_code_to_its_plugin() {
         let mut client = support::McpClient::start(command).await;
         support::text_of(&client.call("status", json!({})).await)
     };
-    let twice = "Claude Code starts this server twice";
+    let twice = "Claude Code has both";
     assert!(status("plugin").await.contains(twice));
     assert!(!status("npx").await.contains(twice));
+}
+
+#[tokio::test]
+async fn plugin_settings_and_duplicate_entries_are_scoped_to_the_checkout() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let top = sandbox.project.canonicalize().unwrap();
+    let shared = top.join(".claude");
+    std::fs::create_dir_all(&shared).unwrap();
+    let write = |file: &str, on| {
+        let settings = json!({"enabledPlugins": {"machinestream@machinestream": on}});
+        std::fs::write(shared.join(file), settings.to_string()).unwrap();
+    };
+    write("settings.json", true);
+    let args = ["--client", "claude-code", "--skip-login"];
+    let ran = run_setup(&sandbox, &fake, None, &args, None).await;
+    assert!(
+        ran.stdout.contains("connected by its MachineStream plugin"),
+        "{}",
+        ran.stdout
+    );
+    let user = sandbox.home.join(".claude.json");
+    assert!(!user.exists());
+    write("settings.local.json", false);
+    let ran = run_setup(&sandbox, &fake, None, &args, None).await;
+    assert!(!ran.stdout.contains("connected by its MachineStream plugin"));
+    assert!(user.exists());
+    let twice = async || {
+        let ran = run_cli(&sandbox, &fake, Some(KEY), &["status"]).await;
+        ran.stdout.contains("Claude Code has both")
+    };
+    assert!(!twice().await);
+    write("settings.local.json", true);
+    assert!(twice().await);
+    let entry = json!({"mcpServers":{"machinestream":{"command":"machinestream-mcp"}}});
+    let local = json!({"projects":{(top.to_str().unwrap()):entry}});
+    std::fs::write(&user, local.to_string()).unwrap();
+    assert!(twice().await);
+    std::fs::write(&user, "{}").unwrap();
+    assert!(!twice().await);
+    std::fs::write(top.join(".mcp.json"), entry.to_string()).unwrap();
+    assert!(twice().await);
+    let mut command = sandbox.command(&fake, Some(KEY));
+    command.env("CLAUDECODE", "1");
+    let mut client = support::McpClient::start(command).await;
+    assert!(
+        support::text_of(&client.call("status", json!({})).await).contains("Claude Code has both")
+    );
+}
+
+#[tokio::test]
+async fn a_plugin_never_writes_its_own_path_to_settings_or_hooks() {
+    let fake = Fake::start().await;
+    let sandbox = Sandbox::new();
+    let file = sandbox
+        .home
+        .join("machinestream-mcp-plugin-linux-x64-0.7.0");
+    std::fs::copy(env!("CARGO_BIN_EXE_machinestream-mcp"), &file).unwrap();
+    for args in [
+        &["setup", "--yes", "--skip-login"][..],
+        &["install", "cursor"],
+        &["routing", "on"],
+    ] {
+        let mut command = sandbox.command(&fake, None);
+        command.env("MACHINESTREAM_MCP_LAUNCHER", "plugin");
+        let direct = tokio::process::Command::new(&file)
+            .env_clear()
+            .env("HOME", &sandbox.home)
+            .current_dir(&sandbox.project)
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        for out in [direct, command.args(args).output().await.unwrap()] {
+            assert!(!out.status.success(), "{out:?}");
+            let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+            assert!(said.contains("standalone installer"), "{said}");
+        }
+    }
+    assert!(!sandbox.home.join(".claude/settings.json").exists());
+    assert!(!sandbox.home.join(".cursor/mcp.json").exists());
+    assert!(!sandbox.project.join(".cursor/mcp.json").exists());
 }
 
 /// What it tells somebody to type has to work where they type it.

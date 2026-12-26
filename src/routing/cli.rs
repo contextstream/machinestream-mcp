@@ -444,6 +444,9 @@ pub fn possible() -> Result<PathBuf, String> {
     if cfg!(windows) {
         return Err("Claude Code on Windows cannot hand checks over by itself yet. Your agent can call the check tool.".into());
     }
+    if config::plugin_copy() {
+        return Err(config::PLUGIN_INSTALL.into());
+    }
     if config::started_by(config::NPX) {
         return Err("This program was started by npx, from a place that changes with every version. Install it first: curl -fsSL https://machinestream.io/install.sh | sh".into());
     }

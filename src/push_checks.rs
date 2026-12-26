@@ -68,7 +68,10 @@ pub async fn run(folder: &Path, write: bool) -> i32 {
         || crate::setup_cli::confirm(&format!("Write this to {}?", path.display()))
             .unwrap_or(false);
     if !agreed {
-        println!("Nothing was written. Write it with: machinestream-mcp push-checks --write");
+        println!(
+            "Nothing was written. Write it with: {} push-checks --write",
+            crate::install::called()
+        );
         return 0;
     }
     // Another one may have come up while somebody was thinking.

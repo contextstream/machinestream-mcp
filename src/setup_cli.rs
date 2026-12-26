@@ -215,6 +215,10 @@ fn step(ok: bool, text: &str) {
 
 /// Run the setup. Returns the process's exit status.
 pub async fn run(root: &Path, args: SetupArgs) -> i32 {
+    if config::plugin_copy() {
+        eprintln!("{}", config::PLUGIN_INSTALL);
+        return 1;
+    }
     let folders = install::Folders::here();
     let home = &folders.home;
     let mut asker = terminal();
@@ -266,7 +270,7 @@ pub async fn run(root: &Path, args: SetupArgs) -> i32 {
     // 2. Connect them to this binary, by its own path.
     let mut failed = false;
     let binary = config::own_program().ok();
-    let has_plugin = SettingsFile::of_user().is_some_and(|file| file.has_our_plugin());
+    let has_plugin = SettingsFile::of_user().is_some_and(|file| file.has_our_plugin(root));
     for client in &chosen {
         if *client == Client::ClaudeCode && has_plugin {
             step(true, "Claude Code: connected by its MachineStream plugin");
