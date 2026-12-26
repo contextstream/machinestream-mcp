@@ -562,6 +562,26 @@ async fn http_keeps_sessions_inside_the_allowed_folders_and_never_runs_locally()
         assert_eq!(refused["error"]["code"], -32602, "{outside}: {refused}");
     }
 
+    // A call names its folder the same way, and gets no further.
+    let web = sandbox.project.join("web");
+    let named = json!({"command": "fixture echo x", "cwd": web});
+    let there = server.call(&session, None, None, "check", named).await;
+    let folder = &there["result"]["structuredContent"]["cwd"];
+    assert_eq!(folder, "web", "{there}");
+    let status = json!({"cwd": web});
+    let there = server.call(&session, None, None, "status", status).await;
+    let folder = &there["result"]["structuredContent"]["checkout"]["folder"];
+    assert!(folder.as_str().unwrap().ends_with("/web"), "{there}");
+    for (tool, arguments) in [
+        ("check", json!({"command": "fixture echo x", "cwd": "/etc"})),
+        ("last_green", json!({"cwd": sandbox.home})),
+    ] {
+        let refused = server.call(&session, None, None, tool, arguments).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("outside the folders"), "{text}");
+    }
+
     // Even with the local fallback switched on, a caller over HTTP never gets a command
     // run on the server's own machine.
     let refused = server

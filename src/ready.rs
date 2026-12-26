@@ -18,9 +18,9 @@ use mcp_client::check_routing::{checkout_key, Store, EVIDENCE_MAX_AGE};
 use mcp_client::command_hints;
 use mcp_tools::domains::hosted_tools;
 
+use crate::checkouts::{checkout_of, main_checkout};
 use crate::engine::Engine;
 use crate::format::age_text;
-use crate::own_programs::{checkout_of, main_checkout};
 use crate::routing::memory::{self, Memory};
 use crate::routing::{self, Switch};
 

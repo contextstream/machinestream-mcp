@@ -66,7 +66,7 @@ pub fn from_the_top(
     cwd: Option<&str>,
     paths: &[String],
 ) -> Result<Vec<String>, String> {
-    let top = crate::own_programs::checkout_of(root).unwrap_or(root);
+    let top = crate::checkouts::checkout_of(root).unwrap_or(root);
     let here = folder_of(root);
     let folders = [resolve_cwd(&here, cwd)?, here, String::new()];
     let whole = |path: &String| {
@@ -88,7 +88,7 @@ pub fn from_the_top(
 
 /// The folder `root` from the top of its repository.
 pub fn folder_of(root: &Path) -> String {
-    let top = crate::own_programs::checkout_of(root).unwrap_or(root);
+    let top = crate::checkouts::checkout_of(root).unwrap_or(root);
     let folder = root.strip_prefix(top).unwrap_or(Path::new(""));
     folder.to_string_lossy().replace('\\', "/")
 }

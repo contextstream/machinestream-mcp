@@ -966,6 +966,8 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("MACHINESTREAM_API_URL", &fake.api_url)
             .env("MACHINESTREAM_UPDATE_CHECK", "off")
+            // The tests read results as programs do. What an agent gets has its own test.
+            .env("MACHINESTREAM_STRUCTURED", "on")
             .current_dir(&self.project)
             .kill_on_drop(true);
         if let Some(key) = key {
@@ -985,6 +987,9 @@ pub struct McpClient {
     pub notifications: Vec<Value>,
     /// What the server told the client about itself.
     pub instructions: String,
+    pub capabilities: Value,
+    /// The folders this client lists when it is asked for them. Without any it does not answer.
+    pub folders: Vec<PathBuf>,
 }
 
 impl McpClient {
@@ -994,12 +999,20 @@ impl McpClient {
     }
 
     pub async fn start_with(command: tokio::process::Command, capabilities: Value) -> Self {
+        Self::start_as("fixture-client", command, capabilities).await
+    }
+
+    pub async fn start_as(
+        name: &str,
+        command: tokio::process::Command,
+        capabilities: Value,
+    ) -> Self {
         let mut client = Self::spawn(command).await;
         let initialized = client
             .request(
                 "initialize",
                 json!({"protocolVersion": "2025-06-18", "capabilities": capabilities,
-                    "clientInfo": {"name": "fixture-client", "version": "0"}}),
+                    "clientInfo": {"name": name, "version": "0"}}),
             )
             .await;
         assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
@@ -1007,6 +1020,7 @@ impl McpClient {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        client.capabilities = initialized["result"]["capabilities"].clone();
         client.notify("notifications/initialized", json!({})).await;
         client
     }
@@ -1039,6 +1053,8 @@ impl McpClient {
             inbox,
             next_id: 0,
             instructions: String::new(),
+            capabilities: Value::Null,
+            folders: Vec::new(),
             notifications: Vec::new(),
         }
     }
@@ -1080,14 +1096,30 @@ impl McpClient {
             {
                 return Some(message);
             }
-            // A request from the server (roots, elicitation) is answered as unsupported.
-            if let (Some(server_id), Some(_)) = (message.get("id"), message.get("method")) {
-                let refusal = json!({"jsonrpc": "2.0", "id": server_id,
-                    "error": {"code": -32601, "message": "not supported by the fixture client"}});
-                self.send(refusal).await;
+            // A request from the server is answered as unsupported, but for the folders it asks
+            // for, when there are some.
+            if let (Some(server_id), Some(method)) = (message.get("id"), message.get("method")) {
+                let answer = if method == "roots/list" && !self.folders.is_empty() {
+                    json!({"jsonrpc": "2.0", "id": server_id, "result": self.listed()})
+                } else {
+                    json!({"jsonrpc": "2.0", "id": server_id,
+                        "error": {"code": -32601, "message": "not supported by the fixture client"}})
+                };
+                self.send(answer).await;
             }
             self.notifications.push(message);
         }
+    }
+
+    /// Its folders, as the protocol lists them.
+    pub fn listed(&self) -> Value {
+        let url = |folder: &PathBuf| format!("file://{}", folder.display());
+        let roots: Vec<Value> = self
+            .folders
+            .iter()
+            .map(|folder| json!({"uri": url(folder)}))
+            .collect();
+        json!({"roots": roots})
     }
 
     pub async fn request(&mut self, method: &str, params: Value) -> Value {

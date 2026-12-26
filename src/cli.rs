@@ -11,6 +11,7 @@ use mcp_client::command_hints;
 
 use crate::bisect;
 use crate::check::{self, CheckEvent, CheckResult, CheckSpec, RunOptions};
+use crate::checkouts::checkout_of;
 use crate::config::{self, Settings};
 use crate::engine::{Engine, CHECK_TOOL};
 use crate::format;
@@ -18,7 +19,6 @@ use crate::green::{self, Ask, GreenStore, Reader};
 use crate::install::{self, Client, Launch, Outcome};
 use crate::newer;
 use crate::on_commit::At;
-use crate::own_programs::checkout_of;
 use crate::ready;
 use crate::routing;
 use crate::runlog::RunStore;

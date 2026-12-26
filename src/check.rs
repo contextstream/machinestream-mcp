@@ -29,12 +29,12 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::billing::{self, Billing, Price, Usage, UsageLine};
+use crate::checkouts;
 use crate::engine::Engine;
 use crate::green::{Beside, GreenStore, Head, LastPassed, Ran, Repo, Seen};
 use crate::how_it_fails::{Likeness, Signs};
 use crate::nothing_there::nothing_there;
 use crate::on_commit::{self, At, Held, Lent};
-use crate::own_programs;
 use crate::routing::purpose::{masked, secret_in};
 use crate::runlog::{self, Capture, RunRecord, RunStore};
 use crate::status;
@@ -665,7 +665,7 @@ fn ms_since(at: Instant) -> u64 {
 /// Why `spec` has nothing to do on the files of `at`: they lack its folder, or a file it names.
 async fn why_not_there(root: &Path, at: &At, spec: &CheckSpec) -> Option<TurnedAway> {
     let folder = resolve_cwd(&on_commit::folder_of(root), spec.cwd.as_deref()).ok()?;
-    let repo = Repo::open(own_programs::checkout_of(root)?).await.ok()?;
+    let repo = Repo::open(checkouts::checkout_of(root)?).await.ok()?;
     let needed = on_commit::needed(&repo, &folder, &spec.command, None).await;
     let path = on_commit::lacks(&repo, at, &folder, &needed).await?;
     let path = status::one_line(&path, 200);

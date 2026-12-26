@@ -4,7 +4,9 @@
 //! asked for its version in the checkout, whatever it names: the engine asks in a folder of its
 //! own that holds the plain versions. Nothing here runs anything.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use crate::checkouts::checkout_of;
 
 /// Whether a hidden file of this name holds versions, a line for each or one alone:
 /// `.tool-versions`, `.ruby-version`, whatever the tool.
@@ -33,24 +35,6 @@ const RUST: &[&str] = &[
     "rustup",
     "clippy-driver",
 ];
-
-/// The top folder of the checkout `folder` is in.
-pub fn checkout_of(folder: &Path) -> Option<&Path> {
-    folder
-        .ancestors()
-        .find(|folder| folder.join(".git").exists())
-}
-
-/// The main checkout of the repository whose linked worktree `top` is: its `.git` is a file
-/// that names a folder in the main one's.
-pub fn main_checkout(top: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(top.join(".git")).ok()?;
-    let folder = top.join(text.strip_prefix("gitdir:")?.trim());
-    let common = std::fs::read_to_string(folder.join("commondir")).ok()?;
-    let common = folder.join(common.trim()).canonicalize().ok()?;
-    let main = common.parent().filter(|_| common.ends_with(".git"))?;
-    Some(main.to_path_buf())
-}
 
 /// Whether the checkout names a program of its own for `tool`, called in `folder`: by its
 /// path, so it is on this machine alone.
@@ -90,6 +74,8 @@ fn has_toolchain_path(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// A checkout with a folder in it.

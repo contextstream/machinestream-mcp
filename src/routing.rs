@@ -26,7 +26,7 @@ pub mod memory;
 mod packages;
 pub mod purpose;
 pub mod rules;
-mod started;
+pub mod started;
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};

@@ -155,7 +155,9 @@ It adds three hooks and one permission to `~/.claude/settings.json` and changes 
 
 ## The tools
 
-Every result leads with the answer and says what to do next. Every tool returns structured content next to the text.
+Every result leads with the answer and says what to do next, as text. A program can have each one as JSON too, with `MACHINESTREAM_STRUCTURED=on`. That is off by default, because Claude Code, Codex and VS Code show their model the JSON alone where there is some.
+
+They are about the checkout your agent works in. When a session of Claude Code moves into a worktree, or anywhere else with `/cd`, the tools go with it, and Codex says with every call where it is. Where nobody can tell, as with agents of one session that each work in a worktree of their own, a tool asks for `cwd`, the absolute path, before it does anything. Every tool that is about a checkout takes that path, for any worktree of the same repository. And where a repository has more than one checkout, each result names its own.
 
 ### `check`
 
@@ -510,6 +512,7 @@ machinestream-mcp serve --http 127.0.0.1:8808 --root /path/to/checkout
 | `MACHINESTREAM_PREPARE` | `off` never has the machine get ready before a check. |
 | `MACHINESTREAM_UPDATE_CHECK` | `off` never asks whether a newer version is out. |
 | `MACHINESTREAM_USAGE_LOG` | A file that gets one JSON line per check, for per-use billing (see [docs/marketplaces.md](docs/marketplaces.md)). |
+| `MACHINESTREAM_STRUCTURED` | `on` gives every tool result as JSON too (`structuredContent`, with a schema for each tool). For programs: several clients then show their model nothing else. |
 | `MACHINESTREAM_LOG` | `debug` writes structured logs to stderr. Nothing but protocol is ever written to stdout. |
 | `MACHINESTREAM_CACHE_DIR` | Where saved runs and the states that passed are kept (default `~/.cache/machinestream`). |
 | `MACHINESTREAM_SETUP_WAIT_SECONDS` | How long a `setup` tool call waits for the browser approval (default 50). |

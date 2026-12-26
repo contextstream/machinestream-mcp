@@ -14,13 +14,13 @@ This is how the install scripts, the Claude Desktop bundle and the stdio Docker 
 
 The marketplace holds one MachineStream account, runs the server with that account's key, and charges its own users for what they use. Two hooks make that possible:
 
-1. **The billing block.** Every `check` result carries, in `structuredContent.billing`:
+1. **The billing block.** Every `check` result carries, in `_meta` under `io.machinestream/billing`:
 
    ```json
    { "credits_estimated": 9, "billable_seconds": 4.2, "free_reason": null, "estimate": true, "credits_per_10s": 20 }
    ```
 
-   `check_parallel` carries one per command under `checks[]`, and their sum in `summary.credits_estimated`. `free_reason` is `cached`, `not_run_remotely`, `ran_locally` or `account_not_charged` when the call costs nothing. A proxy in front of the server can read the block from each tool result and charge its user.
+   That of `check_parallel` has their sum as `credits_estimated` and one block per command under `checks`. `free_reason` is `cached`, `not_run_remotely`, `ran_locally` or `account_not_charged` when the call costs nothing. A proxy in front of the server can read the block from each tool result and charge its user. Clients do not show `_meta` to their model. The whole result as JSON (`structuredContent`) comes only from a server that was started with `MACHINESTREAM_STRUCTURED=on`, since several clients then show their model nothing else.
 
 2. **The usage log.** With `MACHINESTREAM_USAGE_LOG=/path/usage.jsonl` the server appends one JSON line per command:
 
@@ -30,7 +30,7 @@ The marketplace holds one MachineStream account, runs the server with that accou
 
    `key_fingerprint` is a digest of the key the call used, never the key. The file is append-only and each line is written in one piece, so an adapter can tail it. Over HTTP with several keys, the fingerprint tells the accounts apart.
 
-**What an adapter does.** For each of its users it keeps a balance. It forwards the user's MCP requests to the server, reads `billing.credits_estimated` from each `check` or `check_parallel` result (or follows the usage log and joins on `run_id`), and debits the user. It should treat the figure as what it says: an estimate, computed from the published price and the command time the service reports, rounded up per check. The account's own ledger at ContextStream is the authority, and the adapter should reconcile against it.
+**What an adapter does.** For each of its users it keeps a balance. It forwards the user's MCP requests to the server, reads `credits_estimated` from each `check` or `check_parallel` result (or follows the usage log and joins on `run_id`), and debits the user. It should treat the figure as what it says: an estimate, computed from the published price and the command time the service reports, rounded up per check. The account's own ledger at ContextStream is the authority, and the adapter should reconcile against it.
 
 **What this suits.** All checks made with one account run in that account's environment and are paid from its credits, whoever the end user is. That fits a marketplace whose users belong together (one team, one organisation). When each end user should have an environment of their own, use model (a), or [contact us](https://contextstream.io) to talk about your case.
 

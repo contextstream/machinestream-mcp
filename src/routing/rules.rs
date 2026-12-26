@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::PROGRAM;
-use crate::own_programs;
+use crate::checkouts;
 
 /// What the settings files say that a handed-over command must respect.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -246,7 +246,7 @@ fn one_blank(text: &str) -> String {
 /// The folders whose settings hold for a session in `project`: itself, those above it up to
 /// the top of its checkout, and in a linked worktree the main one.
 fn folders_with_settings(project: &Path) -> Vec<PathBuf> {
-    let Some(top) = own_programs::checkout_of(project) else {
+    let Some(top) = checkouts::checkout_of(project) else {
         return vec![project.to_path_buf()];
     };
     let mut folders: Vec<PathBuf> = project
@@ -254,7 +254,7 @@ fn folders_with_settings(project: &Path) -> Vec<PathBuf> {
         .take_while(|folder| folder.starts_with(top))
         .map(Path::to_path_buf)
         .collect();
-    folders.extend(own_programs::main_checkout(top));
+    folders.extend(checkouts::main_checkout(top));
     folders
 }
 

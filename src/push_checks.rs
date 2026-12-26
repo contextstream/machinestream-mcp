@@ -9,9 +9,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::checkouts::checkout_of;
 use crate::for_others::names_somebodys_own;
 use crate::green::{GreenStore, Passing};
-use crate::own_programs::checkout_of;
 use crate::routing::{line, purpose};
 
 pub const FILE: &str = ".machinestream.yml";

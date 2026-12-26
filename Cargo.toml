@@ -23,10 +23,10 @@ path = "src/lib.rs"
 [dependencies]
 # The remote-check engine (snapshot, stream protocol, catalog, device login) is shared
 # with the ContextStream MCP server so results stay identical. See docs/design.md.
-mcp-client = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.214" }
-mcp-tools = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.214" }
-mcp-session = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.214" }
-mcp-types = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.214" }
+mcp-client = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.216" }
+mcp-tools = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.216" }
+mcp-session = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.216" }
+mcp-types = { git = "https://github.com/contextstream/mcp-server", tag = "v1.0.216" }
 
 rmcp = { version = "3.11", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "elicitation"] }
 tokio = { version = "1.43", features = ["full"] }

@@ -24,6 +24,8 @@ pub const ENV_USAGE_LOG: &str = "MACHINESTREAM_USAGE_LOG";
 pub const ENV_CACHE_DIR: &str = "MACHINESTREAM_CACHE_DIR";
 /// `off` keeps no states that passed.
 pub const ENV_LAST_GREEN: &str = "MACHINESTREAM_LAST_GREEN";
+/// `on` gives every tool result as JSON too, for programs.
+pub const ENV_STRUCTURED: &str = "MACHINESTREAM_STRUCTURED";
 
 /// Set by the npm launcher for the program it starts.
 pub const ENV_LAUNCHER: &str = "MACHINESTREAM_MCP_LAUNCHER";
@@ -147,6 +149,17 @@ pub fn export_for_engine() {
 
 pub fn local_fallback_enabled() -> bool {
     env_value(ENV_LOCAL_FALLBACK).is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// Whether a tool's result is given as JSON too. Agents read the text, and several clients show
+/// their model the JSON alone where there is one, so it is for programs that ask for it.
+pub fn structured_results() -> bool {
+    env_value(ENV_STRUCTURED).is_some_and(|value| {
         matches!(
             value.to_ascii_lowercase().as_str(),
             "1" | "true" | "on" | "yes"

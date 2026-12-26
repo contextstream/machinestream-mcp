@@ -334,11 +334,17 @@ fn init_logging() {
     }
 }
 
-fn working_folder(roots: &[PathBuf]) -> PathBuf {
+/// The folder that somebody named for this process.
+fn named_folder(roots: &[PathBuf]) -> Option<PathBuf> {
+    let named = || std::env::var_os("MACHINESTREAM_ROOT").filter(|folder| !folder.is_empty());
     roots
         .first()
         .cloned()
-        .or_else(|| std::env::var_os("MACHINESTREAM_ROOT").map(PathBuf::from))
+        .or_else(|| named().map(PathBuf::from))
+}
+
+fn working_folder(roots: &[PathBuf]) -> PathBuf {
+    named_folder(roots)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -406,7 +412,11 @@ fn main() -> anyhow::Result<()> {
     let code = runtime.block_on(async move {
         Ok::<i32, anyhow::Error>(match cli.command {
             None => {
-                serve_stdio(root).await?;
+                serve_stdio(match named_folder(&cli.root) {
+                    Some(folder) => Roots::Named(folder),
+                    None => Roots::Started(root),
+                })
+                .await?;
                 0
             }
             Some(Command::Setup {
@@ -587,8 +597,8 @@ fn main() -> anyhow::Result<()> {
     std::process::exit(code);
 }
 
-async fn serve_stdio(root: PathBuf) -> anyhow::Result<()> {
-    let server = MachineStream::new(Roots::Fixed(root));
+async fn serve_stdio(roots: Roots) -> anyhow::Result<()> {
+    let server = MachineStream::new(roots);
     server.prefetch().await;
     // It has its client's name now.
     let running = server.clone().serve(rmcp::transport::stdio()).await?;

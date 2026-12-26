@@ -2,9 +2,12 @@
 
 ## 0.6.1
 
+- **A check is about the checkout your agent works in.** When a session of Claude Code moved into a worktree (`EnterWorktree`) or to another folder (`/cd`), the tools went on in the folder it had started in, so `check` could say "passed" for files the agent had not changed. Now they go with the session: the client is asked with each call where it is. Every tool that is about a checkout takes the absolute path of another worktree as `cwd`. Where agents of one session work in worktrees of their own, a call is asked which one it means before anything runs. And where a repository has more than one checkout, each result names its own. The checks that Claude Code types were right before, because they run where they are typed.
+- **Your agent reads what a tool says.** Claude Code, Codex and VS Code show their model only the JSON of a result where it has some. So the output of a failing check, what changed since it last passed and what to do next did not get there, and it took another call to read them. Results are text alone now. `MACHINESTREAM_STRUCTURED=on` brings the JSON back for programs.
+- The saved result of a check that passed no longer says how to find out since when it fails.
 - A check says more of your machine in a checkout with files of a version manager, and still starts nothing of it. No tool is asked for its version in the checkout any more. It is asked in a folder of its own that holds the plain versions the checkout names, so a check runs with the Node or the Python you use there. Before, such a tool was not asked at all.
 - A file whose ends of lines git changes when you commit it goes along as git would commit it. So a check that passed before the commit counts for the commit, and `proof` finds it.
-- The code shared with the ContextStream MCP server is now that of its 1.0.214.
+- The code shared with the ContextStream MCP server is now that of its 1.0.216.
 
 ## 0.6.0
 

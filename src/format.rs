@@ -345,6 +345,7 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
             if result.fails_as_committed() && !was_stopped {
                 next.push_str(" The checkout is as it was committed: if this passed once, `bisect` finds the commit that broke it.");
             } else if result.place == Place::Remote
+                && result.passed() == Some(false)
                 && result.at.is_none()
                 && nobody_knows
                 && !was_stopped

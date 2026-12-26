@@ -30,7 +30,9 @@ src/
   main.rs        the command line
   server.rs      the MCP surface: tools, resources, the prompt, instructions
   check.rs       one or several commands against one snapshot; turned-away answers; local fallback
-  format.rs      result text and structured content; output bounding; run_output selection
+  checkouts.rs   which checkout a folder is in, and which one a call is about
+  client_folders.rs the folders a client has, asked with each call
+  format.rs      result text and its structured form; output bounding; run_output selection
   runlog.rs      saved runs (output and record), pruning
   green.rs       the states that passed: keeping them, comparing with them, going back to one
     index.rs       which states are kept, how commands came out on them, which one is meant
@@ -38,7 +40,7 @@ src/
     compare.rs     what is different, and what may be done about each file
     swap.rs        putting files in place, all of them or none
     git.rs         the git commands this needs
-    say.rs         what it says, as text and as structured content
+    say.rs         what it says, as text and in its structured form
     proof.rs       what passed on exactly the files of a commit
   on_commit.rs   what a check of a commit runs on, and what of the checkout goes along
   bisect.rs      the search for the commit that broke a check: what is asked, and what goes along
@@ -98,6 +100,22 @@ On 2026-07-28 the tool list is marked as not cacheable, so a client sees a chang
 The tree of step 7 is what git would call a commit of exactly these files, changed and new ones included. That is what `proof` rests on: it takes the tree of a commit and looks up the results on it, in every checkout of this machine, since the same tree is the same files anywhere. A check that passed before the commit was made counts for it, and one that was sent with other files does not. The files that a type check takes along and git ignores are no part of that tree: they are kept with the result, and named with it. What an older version noted says nothing of them, so a type check that it saw pass is not told, nor what was asked in the same call. A run may also find what earlier ones left on the service, as one in a person's checkout does, and no record says so. For the commit that is checked out, it also compares the files of the last day's passes with the commit's, and names what is different.
 
 Cancelling the MCP request drops the run's future, which closes its stream.
+
+## Which checkout a call is about
+
+A client starts this server once, in the folder a session starts in. The agent may move on after that, into a worktree where all its changes are, and most clients say nothing of it. A check of the first folder would then pass for files that nobody changed. That is worse than no answer, so the folder of each call comes from whoever knows best (`checkouts.rs`):
+
+1. the call itself, whose `cwd` may be an absolute path;
+2. the client. It is asked for its folders with each call, what the protocol calls roots (`client_folders.rs`). Claude Code lists the folder its session is in at that moment first, so that is followed. Other clients list the folders that are open, and then the one this server was started in stays, when it is one of them. In the newest protocol a server asks nothing by itself: the call is answered with the question (`input_required`), and the client makes it again with the answer. A client that does not is not asked any more. Codex has no roots and says beside each call where it comes from (`sandboxCwd`), to a server that lists `codex/sandbox-state-meta` among its experimental capabilities;
+3. the folder this server was started in. When somebody named it (`--root`, `MACHINESTREAM_ROOT`), only a worktree of its repository takes its place.
+
+Agents of a session that have a worktree of their own are the hard case, because their calls look like those of the session and bring its folder. Claude Code locks such a worktree, and the lock says what for and names its process, which is the one that started this server. So while there are any, a call has to say its folder, and one that does not is told so and runs nothing. Where the repository has more than one checkout, whatever the client, the result names the one it is about.
+
+A call reaches the worktrees of the session's repository, and the checkouts inside the session's folder or one that the client lists. Other repositories are refused: whoever lets an agent use the tool in one project has said nothing of the others.
+
+## What an agent reads
+
+A tool's result may carry JSON beside its text, and the protocol says that the JSON represents the result. Several clients take that by its word and give their model the JSON alone. What a failing check printed, what changed since it passed and what to do next is in the text. So the text is all there is, unless `MACHINESTREAM_STRUCTURED` asks for the JSON, which is for programs. The tools then name a schema too. Without the JSON they name none, because a client may refuse a result that does not keep to it.
 
 ## A check of a commit
 

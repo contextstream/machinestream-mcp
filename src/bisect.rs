@@ -25,12 +25,12 @@ use std::time::Instant;
 use mcp_client::frames::Stop;
 
 use crate::check::{self, CheckSpec};
+use crate::checkouts::checkout_of;
 use crate::engine::Engine;
 use crate::format;
 use crate::green::{Blob, GreenStore, Repo};
 use crate::how_it_fails::failing_part;
 use crate::on_commit::{self, Held};
-use crate::own_programs::checkout_of;
 use crate::runlog::RunStore;
 
 mod report;
