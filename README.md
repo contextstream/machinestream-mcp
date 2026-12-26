@@ -12,6 +12,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-15212a?style=flat-square"></a>
   <a href="https://github.com/contextstream/machinestream-mcp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/contextstream/machinestream-mcp?style=flat-square&label=release&color=0f859d"></a>
   <img alt="Platforms: macOS, Linux and Windows" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-15212a?style=flat-square">
+  <a href="https://www.tensorblock.co/mcp/servers/github-contextstream-machinestream-mcp-03ebc5d5"><img src="https://mcp-index.tensorblock.co/v1/servers/github-contextstream-machinestream-mcp-03ebc5d5/badge.svg" alt="Indexed on TensorBlock MCP Index" /></a>
 </p>
 
 # MachineStream MCP
