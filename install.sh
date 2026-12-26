@@ -107,7 +107,12 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  fetch "$base/$asset" "$tmp/$asset" || fail "could not download $base/$asset"
+  # Packed, it is less than half the size. The first versions have only the plain file. The
+  # checksum is that of the program itself, whichever way it came.
+  if ! { command -v gzip && fetch "$base/$asset.gz" "$tmp/$asset.gz" &&
+    gzip -dc "$tmp/$asset.gz" >"$tmp/$asset"; } >/dev/null 2>&1; then
+    fetch "$base/$asset" "$tmp/$asset" || fail "could not download $base/$asset"
+  fi
   fetch "$base/$SUMS" "$tmp/$SUMS" || fail "could not download $base/$SUMS"
   row "Download" "$asset"
 

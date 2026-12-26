@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime};
 use mcp_client::check_routing::{self, Evidence, Outcome, Store};
 use mcp_client::command_hints::{self, Cache};
 
-use crate::config::Settings;
+use crate::config::{self, Settings};
 use crate::engine::CHECK_TOOL;
 use line::{Check, Here, Takes, Told};
 use memory::{Memory, Side};
@@ -715,7 +715,7 @@ fn ask_in_the_background() {
 /// Start this program once more for one of the hidden `hook` calls that nobody waits for, in
 /// `folder`.
 fn in_the_background(call: &str, folder: Option<&Path>) {
-    let Ok(program) = std::env::current_exe() else {
+    let Ok(program) = config::own_program() else {
         return;
     };
     let mut command = std::process::Command::new(program);

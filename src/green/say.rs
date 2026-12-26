@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::{Change, Choice, LastPassed, Left, Look, Restored, Seen, What};
 use crate::format::{age_text, cut_line, MAX_OUTPUT_BYTES};
+use crate::install::called;
 use crate::status::one_line;
 
 /// Changed files listed in a text, and in the structured form.
@@ -92,8 +93,8 @@ pub fn last_passed_text(last: &LastPassed, reader: Reader, now: DateTime<Utc>) -
     }
     let changed = last.changed.iter().map(|path| path_text(path));
     let next = match reader {
-        Reader::Agent => " last_green with diff: true shows these changes. restore_last_green undoes them all, when the user agrees.",
-        Reader::Person => "\nSee the changes: machinestream-mcp last-green diff. Go back: machinestream-mcp last-green restore.",
+        Reader::Agent => " last_green with diff: true shows these changes. restore_last_green undoes them all, when the user agrees.".to_string(),
+        Reader::Person => format!("\nSee the changes: {0} last-green diff. Go back: {0} last-green restore.", called()),
     };
     format!(
         "This command last passed {age} (state {}). Changed since: {}.{next}",
@@ -189,8 +190,8 @@ pub fn look_text(look: &Look, reader: Reader, now: DateTime<Utc>, max_lines: usi
         return format!(
             "No state of this branch that passed is kept yet. One is kept each time a remote check passes.\nNext: {}",
             match reader {
-                Reader::Agent => "run a check.",
-                Reader::Person => "ask your agent to run a check, or run machinestream-mcp run -- <command>.",
+                Reader::Agent => "run a check.".to_string(),
+                Reader::Person => format!("ask your agent to run a check, or run {} run -- <command>.", called()),
             }
         );
     };
@@ -248,12 +249,11 @@ pub fn look_text(look: &Look, reader: Reader, now: DateTime<Utc>, max_lines: usi
     }
     lines.push(
         match (reader, look.patch.is_some()) {
-            (Reader::Agent, false) => "Next: call last_green with diff: true and look for the cause in the changes. To go back, which undoes them all, ask the user, then call restore_last_green.",
-            (Reader::Agent, true) => "Next: look for the cause in these changes and fix it. To go back instead, which undoes them all, ask the user, then call restore_last_green.",
-            (Reader::Person, false) => "See the changes: machinestream-mcp last-green diff\nGo back:         machinestream-mcp last-green restore",
-            (Reader::Person, true) => "Go back: machinestream-mcp last-green restore",
-        }
-        .to_string(),
+            (Reader::Agent, false) => "Next: call last_green with diff: true and look for the cause in the changes. To go back, which undoes them all, ask the user, then call restore_last_green.".to_string(),
+            (Reader::Agent, true) => "Next: look for the cause in these changes and fix it. To go back instead, which undoes them all, ask the user, then call restore_last_green.".to_string(),
+            (Reader::Person, false) => format!("See the changes: {0} last-green diff\nGo back:         {0} last-green restore", called()),
+            (Reader::Person, true) => format!("Go back: {} last-green restore", called()),
+        },
     );
     lines.join("\n")
 }
@@ -271,10 +271,10 @@ pub fn before_restore_text(look: &Look, now: DateTime<Utc>) -> String {
         What::Deleted => "bring back",
     }));
     lines.extend(not_kept_line(&look.not_kept, "stay as they are"));
-    lines.push(
-        "What is there now is kept first, and machinestream-mcp last-green undo brings it back."
-            .to_string(),
-    );
+    lines.push(format!(
+        "What is there now is kept first, and {} last-green undo brings it back.",
+        called()
+    ));
     lines.join("\n")
 }
 
@@ -369,7 +369,8 @@ pub fn restored_text(done: &Restored, reader: Reader, now: DateTime<Utc>) -> Str
             "What was there before is kept as state {before}. To undo, call restore_last_green with undo: true."
         ),
         Reader::Person => format!(
-            "What was there before is kept as state {before}. Undo: machinestream-mcp last-green undo"
+            "What was there before is kept as state {before}. Undo: {} last-green undo",
+            called()
         ),
     });
     lines.join("\n")

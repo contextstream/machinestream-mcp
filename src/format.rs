@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::check::{CheckResult, Place};
 use crate::green::{last_passed_text, Reader};
+use crate::install::called;
 
 /// Lines of output shown when the caller does not say.
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 200;
@@ -225,7 +226,7 @@ pub fn how_to_find_the_commit(
     let options = [cwd, limit].map(Option::unwrap_or_default).concat();
     // Words are put together again, and what the shell would read is not.
     let command = as_typed(command, " _-./:=@%+,");
-    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: machinestream-mcp bisect {options}{command}")
+    format!("The checkout is as it was committed. If this passed once, this finds the commit that broke it: {} bisect {options}{command}", called())
 }
 
 /// How many output lines to show for `result` when the caller asked for `asked`.

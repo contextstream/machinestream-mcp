@@ -16,7 +16,7 @@ use crate::config::{self, Settings};
 use crate::engine::{Engine, CHECK_TOOL};
 use crate::format;
 use crate::green::{self, Ask, GreenStore, Reader};
-use crate::install::{self, Client, Launch, Outcome};
+use crate::install::{self, called, Client, Launch, Outcome};
 use crate::newer;
 use crate::on_commit::At;
 use crate::ready;
@@ -71,7 +71,7 @@ pub async fn login(no_browser: bool) -> i32 {
                 None => println!("Signed in."),
             }
             println!("The login is saved in {saved}.");
-            println!("Next: machinestream-mcp status");
+            println!("Next: {} status", called());
             0
         }
         LoginState::Failed(reason) => {
@@ -174,13 +174,21 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
             ));
             return EXIT_NOT_RUN;
         }
-        if let Some(reason) = reason {
-            say(&format!("running it here instead ({reason})"));
+        let limit = args.timeout_seconds.map(|limit| {
+            format!("the limit of {limit} s is for a run on MachineStream, so this one has none")
+        });
+        match (reason, limit) {
+            (Some(reason), Some(limit)) => {
+                say(&format!("running it here instead ({reason}); {limit}"))
+            }
+            (Some(reason), None) => say(&format!("running it here instead ({reason})")),
+            (None, Some(limit)) => say(&format!("running it here; {limit}")),
+            (None, None) => {}
         }
         run_here(&args.command, &local_folder(root, args.cwd.as_deref()))
     };
     let Some(engine) = Engine::connect(&settings, root).await else {
-        return here(Some("not signed in; run machinestream-mcp login"));
+        return here(Some(&format!("not signed in; run {} login", called())));
     };
     if !takes_command(&engine, &args.command).await {
         // Not a command remote checks take (or they are off): it runs as it always did.
@@ -464,14 +472,20 @@ async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<
         return match passed_any {
             true => Ok(()),
             false => Err(format!(
-                "no check passed in this checkout in the last day, so nobody knows which ones to run. Say one: machinestream-mcp run --commit {} -- npm test",
+                "no check passed in this checkout in the last day, so nobody knows which ones to run. Say one: {} run --commit {} -- npm test",
+                called(),
                 commit.short()
             )),
         };
     }
     let engine = Engine::connect(&Settings::resolve(), top).await;
-    let engine =
-        engine.ok_or("this machine is not signed in. Sign in with: machinestream-mcp login")?;
+    let signed_out = || {
+        format!(
+            "this machine is not signed in. Sign in with: {} login",
+            called()
+        )
+    };
+    let engine = engine.ok_or_else(signed_out)?;
     let named: Vec<String> = wanted
         .iter()
         .map(|one| format!("`{}`", status::one_line(&one.command, 80)))
@@ -530,7 +544,10 @@ async fn prove(store: &GreenStore, root: &Path, commit: Option<&str>) -> Result<
 pub async fn bisect(root: &Path, ask: bisect::Ask, json: bool) -> i32 {
     const NOT_LOOKED_FOR: i32 = 2;
     let Some(engine) = Engine::connect(&Settings::resolve(), root).await else {
-        eprintln!("This machine is not signed in. Sign in with: machinestream-mcp login");
+        eprintln!(
+            "This machine is not signed in. Sign in with: {} login",
+            called()
+        );
         return NOT_LOOKED_FOR;
     };
     if !json {
@@ -797,8 +814,10 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
         ),
         _ => line(
             false,
-            "credentials: none (run machinestream-mcp login, or set MACHINESTREAM_API_KEY)"
-                .to_string(),
+            format!(
+                "credentials: none (run {} login, or set MACHINESTREAM_API_KEY)",
+                called()
+            ),
         ),
     }
     println!("       API: {}", settings.api_url);
@@ -834,8 +853,10 @@ pub async fn doctor(root: &Path, explain_upload: bool) -> i32 {
                 status: 401 | 403, ..
             }) => line(
                 false,
-                "service: the credential was not accepted (run machinestream-mcp login)"
-                    .to_string(),
+                format!(
+                    "service: the credential was not accepted (run {} login)",
+                    called()
+                ),
             ),
             Err(error) => line(
                 false,
@@ -1069,10 +1090,8 @@ async fn explain_upload_of(root: &Path) -> Result<(), String> {
 
 /// `install <client>`: write, or print, the client's MCP configuration.
 pub fn install(root: &Path, client: Client, print: bool, global: bool, npx: bool) -> i32 {
-    let base = match (npx, std::env::current_exe()) {
-        (false, Ok(binary)) if std::env::var_os(config::ENV_LAUNCHER).is_none() => {
-            Launch::binary(&binary)
-        }
+    let base = match (npx, config::own_program()) {
+        (false, Ok(binary)) if !config::started_by(config::NPX) => Launch::binary(&binary),
         _ => Launch::npx(),
     };
     let launch = install::launch_for(client, base, root);

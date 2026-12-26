@@ -972,13 +972,9 @@ async fn check_runs_nothing_on_this_machine() {
     desk.key = None;
     let nobody = desk.cli(&["check", "touch never"]).await;
     assert_eq!(nobody.code, 75);
-    assert!(
-        nobody
-            .out
-            .contains("Sign in with: machinestream-mcp login."),
-        "{}",
-        nobody.out
-    );
+    let said = &nobody.out;
+    assert!(said.contains("Sign in with: "), "{said}");
+    assert!(said.contains("machinestream-mcp login."), "{said}");
     assert!(!desk.sandbox.project.join("never").exists());
     assert_eq!(desk.types("fixture echo x").await.out, "here: echo x\n");
 }

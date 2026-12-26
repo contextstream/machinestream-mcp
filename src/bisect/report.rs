@@ -9,6 +9,7 @@ use super::search::{just_before, sides_of, End, Found, Looked, Others, Verdict};
 use crate::check::CheckResult;
 use crate::format::{self, age_text, seconds_text};
 use crate::green::{Commit, Reader};
+use crate::install::called;
 use crate::on_commit;
 use crate::status::one_line;
 
@@ -181,7 +182,7 @@ impl Report {
                 format!("{your} checkout holds nothing that is not committed. So when it fails there, it comes out in two ways on the same files, or it needs something that only this machine has.")
             }
             End::Passes(_) if is_agent => "When it fails in the checkout, what is not committed breaks it: `git diff HEAD` shows that.".into(),
-            End::Passes(_) => "When it fails in your checkout, what is not committed breaks it. To see what changed since it passed: machinestream-mcp last-green".into(),
+            End::Passes(_) => format!("When it fails in your checkout, what is not committed breaks it. To see what changed since it passed: {} last-green", called()),
             End::NeverPassed { is_shallow: true, .. } => {
                 "This clone holds only the newest commits. `git fetch --unshallow` brings the others.".into()
             }

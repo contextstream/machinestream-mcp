@@ -79,7 +79,22 @@
         try {
             $download = Join-Path $tmp $asset
             $sumsFile = Join-Path $tmp $Sums
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $download
+            # Packed, it is less than half the size. The first versions have only the plain file.
+            # The checksum is that of the program itself, whichever way it came.
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset.gz" -OutFile "$download.gz"
+                $packed = [IO.File]::OpenRead("$download.gz")
+                $plain = [IO.File]::Create($download)
+                try {
+                    $unpacked = New-Object IO.Compression.GzipStream($packed, [IO.Compression.CompressionMode]::Decompress)
+                    $unpacked.CopyTo($plain)
+                } finally {
+                    $plain.Dispose()
+                    $packed.Dispose()
+                }
+            } catch {
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $download
+            }
             Invoke-WebRequest -UseBasicParsing -Uri "$base/$Sums" -OutFile $sumsFile
             Write-Row 'Download' $asset
 

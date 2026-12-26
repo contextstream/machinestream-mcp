@@ -2,8 +2,10 @@
 # Build and check the release binaries, all of them on Linux x86_64.
 #
 #   scripts/release/build.sh <asset>...   one or more of the five assets named below
-#   scripts/release/build.sh all          all five, then dist/SHA256SUMS
-#   scripts/release/build.sh sums         write dist/SHA256SUMS for the five assets in dist/
+#   scripts/release/build.sh all          all five, then what `sums` does
+#   scripts/release/build.sh sums         write dist/SHA256SUMS for the five assets in dist/, and
+#                                         each one packed beside it (.gz), which is what the
+#                                         install scripts, the launcher and the plugin fetch
 #
 # Each binary is written to dist/<asset> and checked before the script says OK. No macOS or
 # Windows machine is used. This is the way the engine's own releases are built
@@ -62,6 +64,12 @@ write_sums() {
     [ -s "$dist/$asset" ] || die "dist/$asset is missing: build it first"
   done
   (cd "$dist" && sha256sum "${ASSETS[@]}" > "$SUMS")
+  # The checksum is that of the program itself, whichever way it came.
+  local asset
+  for asset in "${ASSETS[@]}"; do
+    gzip -9 -n -c "$dist/$asset" > "$dist/$asset.gz"
+    gzip -dc "$dist/$asset.gz" | cmp -s - "$dist/$asset" || die "$asset.gz does not unpack to $asset"
+  done
   log "wrote dist/$SUMS"
 }
 

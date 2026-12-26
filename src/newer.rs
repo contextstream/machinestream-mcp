@@ -94,7 +94,12 @@ fn parts(version: &str) -> Option<[u32; 3]> {
 
 /// What to tell somebody when `version` is out.
 pub fn sentence(version: &str) -> String {
-    let how = if std::env::var_os(config::ENV_LAUNCHER).is_some() {
+    let how = if config::started_by(config::PLUGIN) {
+        match crate::routing::claude::started_us() {
+            true => "Update the plugin with: claude plugin update machinestream@machinestream",
+            false => "Update the MachineStream plugin where you installed it",
+        }
+    } else if config::started_by(config::NPX) {
         "Get it from https://github.com/contextstream/machinestream-mcp/releases/latest"
     } else if cfg!(windows) {
         "Upgrade with: irm https://machinestream.io/install.ps1 | iex"

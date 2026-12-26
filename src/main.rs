@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use machinestream_mcp::bisect;
@@ -76,7 +76,7 @@ enum Command {
         /// A folder inside the repository to run in.
         #[arg(long, value_name = "DIR")]
         cwd: Option<String>,
-        /// Stop the command after this many seconds.
+        /// Stop the command after this many seconds on MachineStream. One that runs here has no limit.
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: Option<u64>,
         /// Run on exactly the files of this commit, and leave the checkout as it is.
@@ -334,6 +334,16 @@ fn init_logging() {
     }
 }
 
+/// Whether `folder` is that of the plugin that started this program, and not a project.
+fn is_the_plugins(folder: &Path) -> bool {
+    let plugin = std::env::var_os(config::ENV_PLUGIN_ROOT).map(PathBuf::from);
+    let plugin = plugin.and_then(|plugin| plugin.canonicalize().ok());
+    let folder = folder.canonicalize().ok();
+    plugin
+        .zip(folder)
+        .is_some_and(|(plugin, folder)| folder.starts_with(plugin))
+}
+
 /// The folder that somebody named for this process.
 fn named_folder(roots: &[PathBuf]) -> Option<PathBuf> {
     let named = || std::env::var_os("MACHINESTREAM_ROOT").filter(|folder| !folder.is_empty());
@@ -414,7 +424,7 @@ fn main() -> anyhow::Result<()> {
             None => {
                 serve_stdio(match named_folder(&cli.root) {
                     Some(folder) => Roots::Named(folder),
-                    None => Roots::Started(root),
+                    None => Roots::Started(Some(root).filter(|root| !is_the_plugins(root))),
                 })
                 .await?;
                 0

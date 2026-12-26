@@ -98,7 +98,7 @@ Run either command again to upgrade. You need git, and a ContextStream account (
 
 <br>
 
-**From a release.** Download the binary for your platform from the [releases page](https://github.com/contextstream/machinestream-mcp/releases), check it against `SHA256SUMS`, make it executable and put it on your `PATH`.
+**From a release.** Download the binary for your platform from the [releases page](https://github.com/contextstream/machinestream-mcp/releases) (the `.gz` is the same file, packed), check it against `SHA256SUMS`, make it executable and put it on your `PATH`.
 
 **From source.** `cargo build --release`, then use `target/release/machinestream-mcp`.
 

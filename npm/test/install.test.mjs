@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 import { artifactFor } from "../launcher.mjs";
 
@@ -96,9 +97,14 @@ test("install.sh installs, upgrades on a rerun, and keeps nothing that fails its
   const asset = artifactFor();
   let binary = fakeBinary("1.0.0");
   let sums = null;
+  let packed = () => null;
+  let plain = 0;
   const server = createServer((request, response) => {
     if (request.url === `/${asset}`) {
+      plain += 1;
       response.end(binary);
+    } else if (request.url === `/${asset}.gz` && packed()) {
+      response.end(packed());
     } else if (request.url === "/SHA256SUMS") {
       response.end(sums ?? `${createHash("sha256").update(binary).digest("hex")}  ${asset}\n`);
     } else {
@@ -133,6 +139,19 @@ test("install.sh installs, upgrades on a rerun, and keeps nothing that fails its
     assert.equal(second.status, 0, second.stderr);
     assert.match(second.stdout, /machinestream-mcp 1\.1\.0/);
     assert.deepEqual(await readFile(target), binary);
+
+    // Newer versions have it packed, and then the plain one is not fetched.
+    binary = fakeBinary("1.2.0");
+    packed = () => gzipSync(binary);
+    plain = 0;
+    const third = await install();
+    assert.match(third.stdout, /machinestream-mcp 1\.2\.0/, third.stderr);
+    assert.deepEqual([await readFile(target), plain], [binary, 0]);
+    // What does not unpack is as good as not there.
+    binary = fakeBinary("1.3.0");
+    packed = () => gzipSync(binary).subarray(0, 40);
+    assert.match((await install()).stdout, /machinestream-mcp 1\.3\.0/);
+    assert.deepEqual([await readFile(target), plain], [binary, 1]);
 
     // A download that does not match its checksum is refused, and what was installed stays.
     const installed = binary;

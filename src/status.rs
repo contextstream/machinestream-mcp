@@ -14,6 +14,7 @@ use crate::engine::Engine;
 use crate::first_check;
 use crate::format::{age_text, long_text, seconds_text};
 use crate::green::Reader;
+use crate::install::called;
 use crate::newer;
 use crate::on_commit;
 use crate::routing;
@@ -175,6 +176,8 @@ pub struct Status {
     pub sends_checks: Option<bool>,
     /// A newer version of this program that is out.
     pub newer: Option<String>,
+    /// Whether Claude Code starts this server twice.
+    pub is_there_twice: bool,
 }
 
 impl Status {
@@ -231,6 +234,7 @@ impl Status {
             local_fallback: config::local_fallback_enabled(),
             sends_checks: None,
             newer: None,
+            is_there_twice: false,
         }
     }
 
@@ -256,16 +260,16 @@ impl Status {
 
     /// For a person: what to type.
     fn next_command(&self) -> String {
-        const SETUP: &str = "machinestream-mcp setup";
+        let setup = format!("{} setup", called());
         match &self.account {
-            Account::SignedOut => SETUP.to_string(),
-            Account::Rejected => format!("sign in again with {SETUP}"),
+            Account::SignedOut => setup,
+            Account::Rejected => format!("sign in again with {setup}"),
             Account::Unreachable(_) => {
                 "try again shortly. Until then checks run on this machine, as without MachineStream."
                     .to_string()
             }
             Account::Known { checks, .. } if !checks.enabled && checks.available => {
-                format!("{SETUP} (it shows the price and turns remote checks on after a yes)")
+                format!("{setup} (it shows the price and turns remote checks on after a yes)")
             }
             Account::Known { checks, .. } if !checks.enabled => {
                 "remote checks are unavailable for this account, so run checks on this machine."
@@ -280,7 +284,7 @@ impl Status {
                     Some(true) => "nothing is left to set up. To run a check yourself:",
                     _ => "ask your agent for a check, or run one yourself:",
                 };
-                format!("{agent} machinestream-mcp check '{first}'")
+                format!("{agent} {} check '{first}'", called())
             }
         }
     }
@@ -449,6 +453,9 @@ impl Status {
         }
         if let Some(version) = &self.newer {
             lines.push(newer::sentence(version));
+        }
+        if self.is_there_twice {
+            lines.push("Claude Code starts this server twice: for its MachineStream plugin, and for an entry of its own. The user takes the entry out with: claude mcp remove machinestream --scope user".to_string());
         }
         lines.push(format!("Next: {}", self.next_step()));
         lines.join("\n")
@@ -649,6 +656,7 @@ mod tests {
             local_fallback: false,
             sends_checks: None,
             newer: None,
+            is_there_twice: false,
         }
     }
 

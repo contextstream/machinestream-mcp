@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+- **It installs from inside your agent.** In Claude Code that takes one line: `/plugin install machinestream --marketplace contextstream/machinestream-mcp`. This repository is a marketplace for the plugins of Claude Code, Codex and Copilot CLI now, and an extension of Gemini CLI. The plugin brings the server and three skills: `setup`, `verify-changes` and `what-broke-it`. The README has the line for each client.
+- The download is less than half as large, about 10 MB. The programs of a release also come packed, and the install scripts, the npm launcher and the plugin take those.
+- Where a message names a command for you to type, it works where you are: with the path of the program when its name is not on your `PATH`, also right after an upgrade.
+- `setup` leaves Claude Code alone when its plugin brings the server already, and `status` says so when Claude Code starts it twice.
+- In a client that does not say which project a call is about, the tools ask for the folder up front.
+- `machinestream-mcp run --timeout-seconds` says so when the command runs on your machine, where that limit does not count.
+
 ## 0.6.1
 
 - **A check is about the checkout your agent works in.** When a session of Claude Code moved into a worktree (`EnterWorktree`) or to another folder (`/cd`), the tools went on in the folder it had started in, so `check` could say "passed" for files the agent had not changed. Now they go with the session: the client is asked with each call where it is. Every tool that is about a checkout takes the absolute path of another worktree as `cwd`. Where agents of one session work in worktrees of their own, a call is asked which one it means before anything runs. And where a repository has more than one checkout, each result names its own. The checks that Claude Code types were right before, because they run where they are typed.

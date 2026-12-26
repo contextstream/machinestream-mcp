@@ -383,3 +383,80 @@ async fn a_call_does_not_reach_other_repositories() {
     assert!(text.contains("another repository"), "{text}");
     assert_eq!(desk.fake.hellos().len(), 0, "nothing was sent");
 }
+
+/// Some clients start the server of a plugin in the plugin's folder, which is no project, though
+/// it may lie in a checkout.
+#[tokio::test]
+async fn a_server_that_a_plugin_started_asks_which_project() {
+    let desk = Desk::new().await;
+    let main = desk.files_of(&desk.main).await;
+    let plugin = desk.aside.join("plugins/machinestream");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let mut command = desk.sandbox.command(&desk.fake, Some(KEY));
+    command
+        .current_dir(&plugin)
+        .env("MACHINESTREAM_PLUGIN_ROOT", &plugin);
+    let mut client = McpClient::start(command).await;
+    let ran = desk.fake.hellos().len();
+    for (tool, arguments) in [
+        ("check", json!({"command": "fixture echo x"})),
+        ("last_green", json!({})),
+        ("status", json!({})),
+    ] {
+        let asked = client.call(tool, arguments).await;
+        assert_eq!(asked["isError"], true, "{tool}: {asked}");
+        let text = text_of(&asked);
+        assert!(text.contains("Call it again with `cwd`"), "{tool}: {text}");
+    }
+    assert_eq!(desk.fake.hellos().len(), ran, "nothing was run for them");
+    let named = json!({"command": "fixture echo x", "cwd": desk.main});
+    client.call("check", named).await;
+    assert_eq!(desk.checked(), main);
+    // What an account has to do with is said without it.
+    let setup = client.call("setup", json!({})).await;
+    assert_ne!(setup["isError"], true, "{setup}");
+
+    // So the tools ask for it from the start, of a client that has no other way to say it.
+    let asks = |list: &Value| -> Vec<String> {
+        let tools = list["result"]["tools"].as_array().unwrap().iter();
+        let required = |tool: &&Value| {
+            let all = tool["inputSchema"]["required"].as_array();
+            all.is_some_and(|all| all.contains(&json!("cwd")))
+        };
+        let name = |tool: &Value| tool["name"].as_str().unwrap().to_string();
+        tools.filter(required).map(name).collect()
+    };
+    let list = client.request("tools/list", json!({})).await;
+    let about_a_checkout = [
+        "check",
+        "check_parallel",
+        "status",
+        "last_green",
+        "restore_last_green",
+        "proof",
+        "bisect",
+    ];
+    assert_eq!(asks(&list), about_a_checkout);
+    let from_the_plugin = || {
+        let mut command = desk.sandbox.command(&desk.fake, Some(KEY));
+        command
+            .current_dir(&plugin)
+            .env("MACHINESTREAM_PLUGIN_ROOT", &plugin);
+        command
+    };
+    for (name, can) in [
+        ("codex-mcp-client", json!({})),
+        ("an-editor", json!({"roots": {}})),
+    ] {
+        let mut other = McpClient::start_as(name, from_the_plugin(), can).await;
+        let list = other.request("tools/list", json!({})).await;
+        assert!(asks(&list).is_empty(), "{name}");
+    }
+
+    // A client that says beside a call where it is has nothing to be asked.
+    let folder = url::Url::from_file_path(&desk.main).unwrap().to_string();
+    let call = json!({"name": "check", "arguments": {"command": "fixture echo y"},
+        "_meta": {"codex/sandbox-state-meta": {"sandboxCwd": folder}}});
+    client.request("tools/call", call).await;
+    assert_eq!(desk.checked(), main);
+}

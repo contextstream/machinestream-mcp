@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Extensions,
-    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock,
+    Extensions, GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
     InputRequiredResult, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
     ProgressToken, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
@@ -35,6 +35,7 @@ use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format::{self, OutputQuery};
 use crate::green::{self, Ask, GreenStore, Reader};
+use crate::install;
 use crate::newer;
 use crate::on_commit::At;
 use crate::ready;
@@ -79,8 +80,9 @@ pub fn instructions(last_green: bool, sends_checks: bool) -> String {
 /// How a session's working folder is chosen.
 #[derive(Debug, Clone)]
 pub enum Roots {
-    /// One session (stdio), whose client started this process in this folder.
-    Started(PathBuf),
+    /// One session (stdio), whose client started this process in this folder. `None`: in a folder
+    /// that has nothing to do with it, as some clients do with the server of a plugin.
+    Started(Option<PathBuf>),
     /// One session (stdio), about the folder that somebody named for it.
     Named(PathBuf),
     /// Folders HTTP sessions may work in; the first is the default.
@@ -88,10 +90,16 @@ pub enum Roots {
 }
 
 impl Roots {
-    /// The folder of the one session this process serves.
+    /// Whether this process serves the one session that started it.
+    fn is_local(&self) -> bool {
+        !matches!(self, Self::Allowed(_))
+    }
+
+    /// The folder of that session, as far as it is known from the start.
     fn own(&self) -> Option<&Path> {
         match self {
-            Self::Started(folder) | Self::Named(folder) => Some(folder),
+            Self::Started(folder) => folder.as_deref(),
+            Self::Named(folder) => Some(folder),
             Self::Allowed(_) => None,
         }
     }
@@ -155,6 +163,26 @@ const CWD: &str = "The folder to run in, relative to the working folder (its def
 
 /// `cwd` of a tool that is about a checkout as a whole.
 const CHECKOUT: &str = "The checkout it is about, when you work in another worktree than the one this session was started in: its absolute path.";
+
+/// `cwd` where neither the client nor the folder of this server says which project it is about.
+const ALWAYS_NAMED: &str = "The absolute path of the folder you work in. This server cannot tell which project a call is about without it.";
+
+/// Have every call of `tool` name its folder.
+fn ask_for_the_folder(tool: &mut Tool) {
+    let mut schema = (*tool.input_schema).clone();
+    let Some(folder) = schema
+        .get_mut("properties")
+        .and_then(|all| all.get_mut("cwd"))
+    else {
+        return;
+    };
+    folder["description"] = json!(ALWAYS_NAMED);
+    let required = schema.entry("required").or_insert_with(|| json!([]));
+    if let Some(required) = required.as_array_mut() {
+        required.push(json!("cwd"));
+    }
+    tool.input_schema = Arc::new(schema);
+}
 
 fn check_tool_definition() -> Tool {
     Tool::new(
@@ -464,8 +492,8 @@ pub fn builtin_tools() -> Vec<Tool> {
 }
 
 /// Put the folders that a call of `name` names in the form its tool takes them. The call is about
-/// the folder that comes back, and the `cwd` that is left in `args` starts there. `None`: it says
-/// nothing of a folder, and gets an answer all the same.
+/// the folder that comes back, and the `cwd` that is left in `args` starts there. `None`: nobody
+/// said which folder, and the tool has an answer all the same.
 fn placed(session: &Session, name: &str, args: &mut JsonObject) -> Result<Option<Here>, String> {
     let cwd = arg_string(args, "cwd")?.filter(|cwd| !cwd.trim().is_empty());
     match name {
@@ -484,9 +512,13 @@ fn placed(session: &Session, name: &str, args: &mut JsonObject) -> Result<Option
         }
         STATUS | SETUP => {
             args.remove("cwd");
-            cwd.map(|cwd| session.here(Some(&cwd))).transpose()
+            match (&cwd, session.here_as_far_as_known()) {
+                (None, None) if name == STATUS => session.here(None).map(Some),
+                (None, here) => Ok(here),
+                (Some(cwd), _) => session.here(Some(cwd)).map(Some),
+            }
         }
-        _ => Ok(None),
+        _ => Ok(session.here_as_far_as_known()),
     }
 }
 
@@ -1044,13 +1076,14 @@ impl MachineStream {
 
     /// Whether Claude Code on this machine started this server for itself.
     fn is_claude_codes_own(&self) -> bool {
-        self.core.roots.own().is_some() && routing::claude::started_us()
+        self.core.roots.is_local() && routing::claude::started_us()
     }
 
     /// Where the files of passing checks are kept. Nowhere over HTTP: several accounts may
     /// share a folder there, and none is to put another state of its files in place.
     fn green(&self) -> Option<GreenStore> {
-        self.core.roots.own().and_then(|_| GreenStore::enabled())
+        let is_local = self.core.roots.is_local();
+        is_local.then(GreenStore::enabled).flatten()
     }
 
     /// What is known of the session of a call before the call says anything. `Err`: the client has
@@ -1065,7 +1098,8 @@ impl MachineStream {
             is_named: matches!(self.core.roots, Roots::Named(_)),
             ..Known::default()
         };
-        if known.started.is_none() || !WITH_A_FOLDER.contains(&request.name.as_ref()) {
+        let is_local = self.core.roots.is_local();
+        if !is_local || !WITH_A_FOLDER.contains(&request.name.as_ref()) {
             return Ok(known);
         }
         if let Some(folder) = checkouts::said_by_codex(&context.meta) {
@@ -1080,6 +1114,16 @@ impl MachineStream {
         Ok(known)
     }
 
+    /// Whether nobody but the call can say where a session is: this process was not started there,
+    /// and the client neither lists its folders nor says it beside a call.
+    fn never_knows_where(&self, context: &RequestContext<RoleServer>) -> bool {
+        let lists = |client: ClientCapabilities| client.roots.is_some();
+        let is_codex = |client: Implementation| client.name.contains("codex");
+        matches!(self.core.roots, Roots::Started(None))
+            && !context.client_capabilities().is_some_and(lists)
+            && !context.client_info().is_some_and(is_codex)
+    }
+
     /// The folder a call of `name` is about, with its arguments put as the tool takes them from
     /// there. An error is for whoever called.
     fn place(
@@ -1091,8 +1135,7 @@ impl MachineStream {
         // Over HTTP the folders are those this server allows.
         let Roots::Allowed(allowed) = &self.core.roots else {
             let session = Session::new(known, routing::started::is_above);
-            let here = placed(&session, name, args)?;
-            return Ok(here.or_else(|| session.here_as_far_as_known()));
+            return placed(&session, name, args);
         };
         let takes_a_folder = matches!(name, CHECK | CHECK_PARALLEL | BISECT);
         let cwd = arg_string(args, "cwd")?;
@@ -1151,8 +1194,11 @@ impl MachineStream {
                     .map_err(|reason| McpError::invalid_params(reason, None))?;
                 (settings, here.unwrap_or(root), true)
             }
-            (Roots::Started(root) | Roots::Named(root), _) => {
-                (base, here.unwrap_or_else(|| root.clone()), false)
+            (Roots::Started(_) | Roots::Named(_), _) => {
+                let own = || self.core.roots.own().map(Path::to_path_buf);
+                // Nobody said where the session is, so this is for what holds anywhere.
+                let root = here.or_else(own).unwrap_or_else(|| PathBuf::from("."));
+                (base, root, false)
             }
         };
         let engine = self.engine_for(&settings, &root).await;
@@ -1373,6 +1419,7 @@ impl MachineStream {
         status.newer = newer;
         if self.is_claude_codes_own() {
             status.sends_checks = routing::claude::sends_checks();
+            status.is_there_twice = install::is_there_twice();
         }
         if !scope.http && status.ready() {
             routing::ready_again();
@@ -1469,9 +1516,9 @@ impl MachineStream {
                 status: 401 | 403, ..
             }) => {
                 return structured_result(
-                    "The service did not accept this credential. Run `machinestream-mcp login` in a terminal (or correct MACHINESTREAM_API_KEY), then call setup again.",
+                    format!("The service did not accept this credential. Run `{} login` in a terminal (or correct MACHINESTREAM_API_KEY), then call setup again.", install::called()),
                     json!({"ready": false, "state": "credential_rejected", "signed_in": false,
-                        "next_step": "Run machinestream-mcp login, then call setup again."}),
+                        "next_step": format!("Run {} login, then call setup again.", install::called())}),
                 )
             }
             Err(error) => {
@@ -2003,6 +2050,15 @@ impl ServerHandler for MachineStream {
             .last_listed
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(listed);
+        if self.never_knows_where(&context) {
+            let is_about_one = |tool: &&mut Tool| {
+                WITH_A_FOLDER.contains(&tool.name.as_ref()) && tool.name != SETUP
+            };
+            tools
+                .iter_mut()
+                .filter(is_about_one)
+                .for_each(ask_for_the_folder);
+        }
         if !config::structured_results() {
             // A tool that names a form for its result has to give it.
             tools.iter_mut().for_each(|tool| tool.output_schema = None);
@@ -2032,7 +2088,7 @@ impl ServerHandler for MachineStream {
             let top = checkouts::checkout_of(&here.root)?;
             (here.is_elsewhere || checkouts::has_others(top)).then(|| top.to_path_buf())
         });
-        let named = named.filter(|_| self.core.roots.own().is_some());
+        let named = named.filter(|_| self.core.roots.is_local());
         let here = here.map(|here| here.root);
         let scope = self.scope_in(&context.extensions, here).await?;
         let started = Instant::now();

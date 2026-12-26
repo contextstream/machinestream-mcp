@@ -27,8 +27,31 @@ pub const ENV_LAST_GREEN: &str = "MACHINESTREAM_LAST_GREEN";
 /// `on` gives every tool result as JSON too, for programs.
 pub const ENV_STRUCTURED: &str = "MACHINESTREAM_STRUCTURED";
 
-/// Set by the npm launcher for the program it starts.
+/// What started this program, when that is a launcher: [`NPX`] or [`PLUGIN`].
 pub const ENV_LAUNCHER: &str = "MACHINESTREAM_MCP_LAUNCHER";
+/// The npm launcher. The program lies in a place that changes with every version.
+pub const NPX: &str = "npx";
+/// A plugin of an agent's client. The program lies in the data folder the plugin has there.
+pub const PLUGIN: &str = "plugin";
+/// The folder of the plugin that started this program.
+pub const ENV_PLUGIN_ROOT: &str = "MACHINESTREAM_PLUGIN_ROOT";
+
+/// This program's own path, as it is to be called.
+pub fn own_program() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(what_is_there_now)
+}
+
+/// Linux says ` (deleted)` behind the path of a program that was replaced while it runs, which is
+/// what an upgrade does. The new one is there by the same name.
+fn what_is_there_now(path: PathBuf) -> PathBuf {
+    let before = path
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"));
+    match before.map(PathBuf::from) {
+        Some(before) if before.is_file() && !path.exists() => before,
+        _ => path,
+    }
+}
 
 /// The engine reads these two itself.
 const ENGINE_DEVICE_PORTAL: &str = "CONTEXTSTREAM_DEVICE_PORTAL";
@@ -147,6 +170,11 @@ pub fn export_for_engine() {
     }
 }
 
+/// Whether the launcher called `name` started this program.
+pub fn started_by(name: &str) -> bool {
+    env_value(ENV_LAUNCHER).is_some_and(|launcher| launcher == name)
+}
+
 pub fn local_fallback_enabled() -> bool {
     env_value(ENV_LOCAL_FALLBACK).is_some_and(|value| {
         matches!(
@@ -219,6 +247,23 @@ pub fn redact(text: &str, secret: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_was_replaced_is_called_by_its_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        let gone = path("tool (deleted)");
+        assert_eq!(
+            what_is_there_now(gone.clone()),
+            gone,
+            "nothing took its place"
+        );
+        std::fs::write(path("tool"), "").unwrap();
+        assert_eq!(what_is_there_now(gone.clone()), path("tool"));
+        assert_eq!(what_is_there_now(path("tool")), path("tool"));
+        std::fs::write(&gone, "").unwrap();
+        assert_eq!(what_is_there_now(gone.clone()), gone, "that is its name");
+    }
 
     #[test]
     fn api_urls_are_normalized() {

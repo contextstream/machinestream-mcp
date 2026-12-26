@@ -1,0 +1,11 @@
+{
+  "name": "machinestream",
+  "version": "0.6.0",
+  "description": "Your agent's tests, type checks, linters and builds, run remotely on the exact state of your checkout.",
+  "mcpServers": {
+    "machinestream": {
+      "command": "node",
+      "args": ["${extensionPath}${/}npm${/}bin${/}machinestream-mcp.mjs"]
+    }
+  }
+}

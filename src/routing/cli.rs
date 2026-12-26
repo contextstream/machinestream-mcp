@@ -9,11 +9,11 @@ use super::memory::{self, now, Memory, Side};
 use super::{purpose, Keep, Machine, Session, Stays, ENV_SWITCH, PROGRAM};
 use crate::check::{CheckResult, CheckSpec, RunOptions, NOT_STOOD_BY};
 use crate::cli::{run_there, say, Ended, Voice, EXIT_NOT_RUN};
-use crate::config::{Settings, ENV_LAUNCHER};
+use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format;
 use crate::green::{self, GreenStore, Reader};
-use crate::install;
+use crate::install::called;
 
 /// Options of `check`.
 #[derive(Debug, Default)]
@@ -172,8 +172,8 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
     let Some(engine) = Engine::connect(&Settings::resolve(), &folder).await else {
         let why = "this machine is not signed in to MachineStream";
         super::sent_back(&folder, command, Keep::All(memory::PAUSE), why);
-        let next = "Sign in with: machinestream-mcp login";
-        return not_run(args, &format!("nothing ran: {why}"), Some(next));
+        let next = format!("Sign in with: {} login", called());
+        return not_run(args, &format!("nothing ran: {why}"), Some(&next));
     };
     let spec = CheckSpec {
         command: command.to_string(),
@@ -204,11 +204,11 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
         };
         // What a person at a shell can do as well, not only an agent with the tools.
         let next = match result.reason_code {
-            Some("not_signed_in") => Some("Sign in with: machinestream-mcp login"),
-            Some("checks_off") => Some("Turn them on with: machinestream-mcp setup"),
-            _ => result.next_step.as_deref(),
+            Some("not_signed_in") => Some(format!("Sign in with: {} login", called())),
+            Some("checks_off") => Some(format!("Turn them on with: {} setup", called())),
+            _ => result.next_step.clone(),
         };
-        return not_run(args, &why, next);
+        return not_run(args, &why, next.as_deref());
     }
     super::ran_there(
         &folder,
@@ -440,20 +440,16 @@ pub fn possible() -> Result<PathBuf, String> {
     if cfg!(windows) {
         return Err("Claude Code on Windows cannot hand checks over by itself yet. Your agent can call the check tool.".into());
     }
-    if std::env::var_os(ENV_LAUNCHER).is_some() {
+    if config::started_by(config::NPX) {
         return Err("This program was started by npx, from a place that changes with every version. Install it first: curl -fsSL https://machinestream.io/install.sh | sh".into());
     }
-    std::env::current_exe()
+    config::own_program()
         .map_err(|error| format!("This program's own path could not be read ({error})."))
 }
 
 /// What a person types to turn it on: with this program's path when its name is not enough.
 pub fn turn_on_command() -> String {
-    let program = std::env::current_exe()
-        .ok()
-        .filter(|_| !install::on_path(PROGRAM))
-        .map_or_else(|| PROGRAM.to_string(), |path| super::shell_word(&path));
-    format!("{program} routing on")
+    format!("{} routing on", called())
 }
 
 /// Offer it in a setup, once remote checks are on. `agree` asks the person; it is not called
@@ -477,10 +473,10 @@ pub fn offer(asked_for: bool, agree: impl FnOnce() -> bool) -> (bool, String) {
         return (was_on, reason);
     }
     if !was_on && !asked_for && !agree() {
-        return (false, format!("Claude Code: runs its checks here. Have them sent by themselves any time with: {PROGRAM} routing on"));
+        return (false, format!("Claude Code: runs its checks here. Have them sent by themselves any time with: {} routing on", called()));
     }
     match turn_on(&file) {
-        Ok(_) => (true, format!("Claude Code: sends the checks it types to MachineStream by itself (stop it with: {PROGRAM} routing off)")),
+        Ok(_) => (true, format!("Claude Code: sends the checks it types to MachineStream by itself (stop it with: {} routing off)", called())),
         Err(reason) => (false, format!("Claude Code: {reason}")),
     }
 }
@@ -500,7 +496,7 @@ pub fn turn_on(file: &SettingsFile) -> Result<Vec<String>, String> {
         format!("Added to {}:", file.path.display()),
         "  a hook that hands a typed check over, and two that note how long one took here".into(),
         format!("  a permission for `{PROGRAM} check`, which runs nothing on this machine"),
-        format!("Stop it with `{PROGRAM} routing off`. Keep one command here with {ENV_SWITCH}=off in front of it."),
+        format!("Stop it with `{} routing off`. Keep one command here with {ENV_SWITCH}=off in front of it.", called()),
     ];
     if file.contextstream_does_it() {
         lines.push("The ContextStream MCP's hook hands checks over here as well. Either of them may take a check.".into());
@@ -525,15 +521,16 @@ fn overview(file: &SettingsFile, root: &Path) -> Vec<String> {
             lines.push(format!("  Settings: {}", file.path.display()));
             if !program.is_file() {
                 lines.push(format!(
-                    "  Its program is gone ({}), so nothing is sent. Set it again with: {PROGRAM} routing on",
-                    program.display()
+                    "  Its program is gone ({}), so nothing is sent. Set it again with: {} routing on",
+                    program.display(),
+                    called()
                 ));
             }
         }
         State::Off => {
             lines.push("Off: Claude Code runs its checks as they are typed.".to_string());
             match possible() {
-                Ok(_) => lines.push(format!("  Turn it on with: {PROGRAM} routing on")),
+                Ok(_) => lines.push(format!("  Turn it on with: {} routing on", called())),
                 Err(reason) => lines.push(format!("  {reason}")),
             }
             if file.contextstream_does_it() {
@@ -575,7 +572,8 @@ pub fn in_the_way(root: &Path) -> Option<String> {
     let settings = Settings::resolve();
     if !settings.signed_in() {
         return Some(format!(
-            "nobody is signed in. Sign in with: {PROGRAM} login"
+            "nobody is signed in. Sign in with: {} login",
+            called()
         ));
     }
     if super::Switch::in_env() == Some(super::Switch::Off) {
@@ -592,7 +590,8 @@ pub fn in_the_way(root: &Path) -> Option<String> {
         .is_none()
     {
         return Some(format!(
-            "remote checks are off for this account. Turn them on with: {PROGRAM} setup"
+            "remote checks are off for this account. Turn them on with: {} setup",
+            called()
         ));
     }
     let checkout = mcp_client::check_routing::checkout_key(root);
@@ -617,8 +616,8 @@ pub fn in_the_way(root: &Path) -> Option<String> {
 }
 
 fn sandbox_advice() -> String {
-    let program = std::env::current_exe()
-        .map_or_else(|_| PROGRAM.to_string(), |path| super::shell_word(&path));
+    let program =
+        config::own_program().map_or_else(|_| PROGRAM.to_string(), |path| super::shell_word(&path));
     format!("Claude Code runs commands in a sandbox without a network. Let this one out with \"sandbox\": {{\"excludedCommands\": [\"{program} check *\"]}} in its settings.")
 }
 
@@ -651,7 +650,8 @@ fn explained(file: &SettingsFile, root: &Path, line: &str) -> Vec<String> {
             each(&changed.checks, &mut lines);
             if file.state() == State::Off {
                 lines.push(format!(
-                    "But it is off in Claude Code. Turn it on with: {PROGRAM} routing on"
+                    "But it is off in Claude Code. Turn it on with: {} routing on",
+                    called()
                 ));
             }
         }

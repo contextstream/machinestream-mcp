@@ -10,8 +10,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use crate::config;
+use crate::routing::{claude, shell_word, PROGRAM};
+
 /// The name this server is registered under in a client.
 pub const ENTRY_NAME: &str = "machinestream";
+
+const NPM_PACKAGE: &str = "@contextstream/machinestream-mcp";
 
 /// The folder Claude Code was told to use, when that is not the home folder and `~/.claude`.
 pub const ENV_CLAUDE_FOLDER: &str = "CLAUDE_CONFIG_DIR";
@@ -178,7 +183,7 @@ impl Launch {
     pub fn npx() -> Self {
         Self {
             command: "npx".into(),
-            args: vec!["-y".into(), "@contextstream/machinestream-mcp".into()],
+            args: vec!["-y".into(), NPM_PACKAGE.into()],
             env: Vec::new(),
         }
     }
@@ -269,6 +274,49 @@ pub fn detected(client: Client, folders: &Folders, on_path: &dyn Fn(&str) -> boo
         }
         Client::ClaudeDesktop => config.join("Claude").is_dir(),
     }
+}
+
+/// How a person calls this program in a terminal: by its name, or by its path where the name is
+/// not on the PATH.
+pub fn called() -> &'static str {
+    static CALLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CALLED.get_or_init(|| {
+        // The npm launcher is in other packages as well, which start it without npx.
+        let is_npx = std::env::var_os("npm_command").is_some_and(|command| command == "exec");
+        if is_npx && config::started_by(config::NPX) {
+            return format!("npx -y {NPM_PACKAGE}");
+        }
+        // Under another name it is a test, and on Windows a path in quotes is no command.
+        let is_it = |path: &PathBuf| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with(PROGRAM) && cfg!(unix)
+        };
+        match config::own_program().ok().filter(is_it) {
+            Some(path) if !on_path(PROGRAM) => typed(&path, dirs::home_dir().as_deref()),
+            _ => PROGRAM.to_string(),
+        }
+    })
+}
+
+/// `path` as a person types it, short where it lies below the home folder.
+fn typed(path: &Path, home: Option<&Path>) -> String {
+    let below = home.and_then(|home| path.strip_prefix(home).ok());
+    match below.map(shell_word) {
+        // In quotes a shell takes the sign for what it is.
+        Some(below) if !below.starts_with('\'') => format!("~/{below}"),
+        _ => shell_word(path),
+    }
+}
+
+/// Whether Claude Code has this server twice: from the plugin that started this program, and as an
+/// entry among its own servers.
+pub fn is_there_twice() -> bool {
+    let by_the_plugin = config::started_by(config::PLUGIN) && claude::started_us();
+    let servers = || -> Option<Value> {
+        let text = std::fs::read_to_string(Folders::here().claude).ok()?;
+        serde_json::from_str(&text).ok()
+    };
+    by_the_plugin && servers().is_some_and(|servers| servers["mcpServers"][ENTRY_NAME].is_object())
 }
 
 /// Whether a command called `name` is in one of the PATH's folders.
@@ -518,6 +566,20 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&config).unwrap();
         (dir, project, Folders::new(&home, &config, None, None))
+    }
+
+    #[test]
+    fn a_path_is_typed_as_a_shell_takes_it() {
+        let home = Some(Path::new("/home/x"));
+        for (path, typed_as) in [
+            ("/home/x/.local/bin/tool", "~/.local/bin/tool"),
+            ("/home/x/my bin/tool", "'/home/x/my bin/tool'"),
+            ("/home/xy/tool", "/home/xy/tool"),
+            ("/opt/tool", "/opt/tool"),
+        ] {
+            assert_eq!(typed(Path::new(path), home), typed_as);
+        }
+        assert_eq!(typed(Path::new("/home/x/tool"), None), "/home/x/tool");
     }
 
     #[test]
