@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.contextstream/machinestream-mcp",
+  "name": "io.contextstream/machinestream-mcp",
   "title": "MachineStream",
   "description": "Remote builds, tests, lints and type checks for AI coding agents, on your exact checkout.",
   "version": "0.7.0",

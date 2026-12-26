@@ -6,7 +6,7 @@ This page is for people who list or host `machinestream-mcp` for others: MCP mar
 
 The [GitHub release](https://github.com/contextstream/machinestream-mcp/releases/latest) includes native binaries and a Claude Desktop bundle. The default server runs locally over stdio and sends supported checks to a remote Linux worker. Use the repository URL in a directory that asks for a public source. A website, API base URL or developer’s checkout is never the public MCP endpoint.
 
-For the [official registry](https://modelcontextprotocol.io/registry/quickstart), `server.json` points directly to the versioned [MCPB package](https://modelcontextprotocol.io/registry/package-types). Verify the bundle’s release URL and checksum. Use [GitHub Actions with OIDC](https://modelcontextprotocol.io/registry/authentication) for the `contextstream` organization namespace. The registry’s interactive GitHub device flow currently grants only a personal namespace. This route works independently of npm. Offer an `npx` command only after the scoped package is public.
+For the [official registry](https://modelcontextprotocol.io/registry/quickstart), `server.json` points directly to the versioned [MCPB package](https://modelcontextprotocol.io/registry/package-types). Verify the bundle’s release URL and checksum. The `io.contextstream` namespace uses [DNS authentication](https://modelcontextprotocol.io/registry/authentication) for `contextstream.io`. This route works independently of npm. Offer an `npx` command only after the scoped package is public.
 
 For the [Claude directory](https://claude.com/docs/connectors/building/submission), include the local server in the plugin. The connector form expects a remote HTTPS service.
 
@@ -16,7 +16,7 @@ For the [Claude directory](https://claude.com/docs/connectors/building/submissio
 
 Each user has their own ContextStream account. They give the server their API key (`MACHINESTREAM_API_KEY`, or the `Authorization: Bearer` header over HTTP), or sign in through the `setup` tool. Their checks run in their own account's environment and are paid with their own Context Credits. The marketplace bills nothing; it only distributes the server.
 
-This is how the install scripts, the Claude Desktop bundle and the stdio Docker image work. The npm launcher and the MCP registry entry (`server.json`, which names that bundle) work the same way; they are not published yet.
+The install scripts, the Claude Desktop bundle and the stdio Docker image all work this way. The [public MCP Registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.contextstream%2Fmachinestream-mcp/versions/latest) uses that same bundle.
 
 ### (b) Marketplace-paid, billed per credit. Works today with one account.
 
@@ -83,8 +83,8 @@ The image holds git (a snapshot needs it) and no language toolchains. MachineStr
 
 | File | For |
 | --- | --- |
-| `server.json` | The official MCP registry (`io.github.contextstream/machinestream-mcp`), with the Claude Desktop bundle of the release; not published yet |
-| `package.json`, `npm/` | The npm launcher (`npx -y @contextstream/machinestream-mcp`), not published yet |
+| `server.json` | The official MCP registry (`io.contextstream/machinestream-mcp`), with the Claude Desktop bundle of the release |
+| `package.json`, `npm/` | The npm launcher for `@contextstream/machinestream-mcp` |
 | `mcpb/manifest.json` | The Claude Desktop bundle, with the project folder and an optional API key as user settings |
 | `.claude-plugin/marketplace.json`, `.agents/plugins/marketplace.json` | The marketplace that this repository is, for Claude Code and Copilot CLI, and for Codex |
 | `plugins/machinestream/` | The plugin, with a manifest for Claude Code and one in the open format of [agent-plugins.org](https://agent-plugins.org) |

@@ -19,13 +19,13 @@ Nothing here runs by itself.
 
    The install scripts download from `releases/latest/download/`, so a published release is what `curl -fsSL https://machinestream.io/install.sh | sh` installs from then on. Install it that way once and run `machinestream-mcp --version`. The site serves copies of `install.sh` and `install.ps1` from this repository: update them there when they change here.
 5. Pack the Claude Desktop bundle with `scripts/release/bundle.sh` and add it to the release (`gh release upload vX.Y.Z dist/machinestream-mcp.mcpb`). Its launcher downloads the binary from the release, so do this after step 4. The script writes the bundle's checksum into `server.json`. Then let the plugin fetch the new version, with checksums of its own: `node scripts/release/version.mjs --plugin dist/SHA256SUMS`. Commit both. This is what brings the version to people who have the plugin, so it comes after the release and never before: until then there is nothing to fetch.
-6. Publish the entry in the MCP registry, which names the bundle of step 5. Its name belongs to this GitHub organization, so it takes the token of one of the organization's owners, with `read:org` and nothing more:
+6. Publish the entry in the MCP registry under `io.contextstream/machinestream-mcp`. It points to the verified bundle from step 5. Use the authorized domain signer for `contextstream.io` and the publisher’s [DNS login](https://modelcontextprotocol.io/registry/authentication). Supply signing material via the protected file input. Never put a key in an argument, log or shell history.
 
    ```sh
-   mcp-publisher login github --token <the token>
-   mcp-publisher publish
+   mcp-publisher validate server.json
+   mcp-publisher publish server.json
+   mcp-publisher logout
    ```
-
 7. When the npm package is wanted: `npm pack`, add the file to the release as well, and publish exactly that file. It takes a sign-in to npm that may publish for `@contextstream`, and no checkout:
 
    ```sh

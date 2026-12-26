@@ -55,6 +55,8 @@ irm https://machinestream.io/install.ps1 | iex
 
 Select your editor, sign in and review the price before enabling remote checks. Restart your client. Already using [ContextStream MCP](#machinestream-mcp-or-contextstream-mcp)? It includes remote checks and uses the same login and credits.
 
+**Using Cline CLI?** Install the binary first. If Cline has no MachineStream entry yet, add it with `cline mcp add machinestream -- machinestream-mcp`. If the install directory is outside your PATH, substitute the full path printed by the installer. Check that the server is enabled before your first request.
+
 **Prefer a plugin?** In Claude Code on macOS or Linux, type `/plugin install machinestream --marketplace contextstream/machinestream-mcp`, run `/reload-plugins`, then ask “Set up MachineStream.” See [Codex, Copilot CLI and Gemini CLI](#as-a-plugin) for their commands.
 
 ### Run your first check
@@ -137,7 +139,7 @@ Both installers follow the same steps.
 2. Install it for your user, without `sudo` or administrator rights (`~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\MachineStream\bin` on Windows).
 3. Run `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself, and offers to run a first check of the project you are in, at the price it names.
 
-Run the installer again to upgrade. You can also download the [Claude Desktop bundle](https://github.com/contextstream/machinestream-mcp/releases/latest/download/machinestream-mcp.mcpb) for Node.js 20 or newer.
+Run the installer again to upgrade. The [official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers/io.contextstream%2Fmachinestream-mcp/versions/latest) lists MachineStream under `io.contextstream/machinestream-mcp`. You can also download the [Claude Desktop bundle](https://github.com/contextstream/machinestream-mcp/releases/latest/download/machinestream-mcp.mcpb) for Node.js 20 or newer.
 
 | Option | Meaning |
 | --- | --- |
