@@ -1,5 +1,10 @@
 # Changelog
 
+## Plugin for 0.7.0
+
+- On macOS and Linux, install the server in Claude Code, Codex or Copilot CLI with three skills for setup, verifying changes and finding a regression. Gemini CLI can install the server as an extension. See the [installation commands](README.md#as-a-plugin).
+- Standalone setup respects Claude Code project settings. The plugin leaves shell hooks and other client registrations to the standalone installer.
+
 ## 0.7.0
 
 - **A check is about the checkout your agent works in.** The tools went on in the folder that the session had started in. After Claude Code had moved into a worktree (`EnterWorktree`) or to another folder (`/cd`), or when an agent had a worktree of its own, `check` could say "passed" for files that nobody had changed. Now each call names its folder, the absolute path as `cwd`, which any agent knows of itself. In doubt nothing runs, and the answer asks for it: always in Claude Code, and elsewhere when the repository has more than one checkout. A folder that is not there, or is of another project, is refused and never replaced. Each of these results names its checkout. The checks that Claude Code types were right before, because they run where they are typed.

@@ -1,0 +1,23 @@
+{
+  "name": "machinestream",
+  "displayName": "MachineStream",
+  "version": "0.7.0",
+  "description": "Your agent's tests, type checks, linters and builds, run remotely on the exact state of your checkout.",
+  "author": {
+    "name": "ContextStream",
+    "url": "https://contextstream.io"
+  },
+  "homepage": "https://machinestream.io/docs",
+  "repository": "https://github.com/contextstream/machinestream-mcp",
+  "license": "MIT",
+  "keywords": ["testing", "ci", "build", "lint", "type-check", "remote", "bisect"],
+  "documentationUrl": "https://machinestream.io/docs",
+  "supportUrl": "https://machinestream.io/docs/support",
+  "privacyPolicyUrl": "https://contextstream.io/privacy",
+  "termsOfServiceUrl": "https://contextstream.io/terms",
+  "mcpServers": {
+    "machinestream": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/start"
+    }
+  }
+}

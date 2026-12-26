@@ -1,0 +1,37 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "machinestream",
+  "version": "0.7.0",
+  "description": "Your agent's tests, type checks, linters and builds, run remotely on the exact state of your checkout.",
+  "author": {
+    "name": "ContextStream",
+    "url": "https://contextstream.io"
+  },
+  "homepage": "https://machinestream.io/docs",
+  "repository": "https://github.com/contextstream/machinestream-mcp",
+  "license": "MIT",
+  "keywords": ["testing", "ci", "build", "lint", "type-check", "remote", "bisect"],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "MachineStream",
+        "shortDescription": "Your agent's checks, run remotely",
+        "longDescription": "MachineStream runs your agent's tests, type checks, linters and builds remotely, on the exact state of your checkout: committed, uncommitted and untracked files. It returns the same exit code and output your machine gives, says whether a failure is yours, and finds the commit that broke a test. Checks are billed in Context Credits by run time, and nothing is turned on before you say yes.",
+        "developerName": "ContextStream",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://machinestream.io",
+        "privacyPolicyURL": "https://contextstream.io/privacy",
+        "termsOfServiceURL": "https://contextstream.io/terms",
+        "defaultPrompt": [
+          "Set up MachineStream.",
+          "Verify my changes with MachineStream.",
+          "This test used to pass. Find out what broke it."
+        ],
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      }
+    }
+  }
+}

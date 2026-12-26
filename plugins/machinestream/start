@@ -1,0 +1,146 @@
+#!/bin/sh
+# Starts the MachineStream MCP server for this plugin.
+#
+# The first time, it gets the program for this machine: the one that belongs to the version in
+# VERSION, from the project's GitHub release. It is kept only when it has the checksum that
+# stands in SHA256SUMS beside this file, and it lives in the plugin's own data folder.
+#
+#   MACHINESTREAM_MCP_BINARY   a program to start instead; nothing is fetched then
+
+set -u
+
+RELEASES=https://github.com/contextstream/machinestream-mcp/releases/download
+
+# The client reads the program's answers on stdout, so what this script says goes to stderr.
+say() { printf 'machinestream: %s\n' "$*" >&2; }
+
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
+
+# Some clients start a plugin's server in the plugin's folder. This tells the program that the
+# folder is not the project, so that it asks where that is.
+MACHINESTREAM_PLUGIN_ROOT=$here
+MACHINESTREAM_MCP_LAUNCHER=plugin
+export MACHINESTREAM_PLUGIN_ROOT MACHINESTREAM_MCP_LAUNCHER
+
+if [ -n "${MACHINESTREAM_MCP_BINARY:-}" ]; then
+  exec "$MACHINESTREAM_MCP_BINARY" "$@"
+fi
+
+version=$(cat "$here/VERSION") || exit 1
+data=${CLAUDE_PLUGIN_DATA:-${PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/machinestream/plugin}}
+
+
+# Whether the first version is older than the second one.
+is_older() {
+  awk -v one="$1" -v other="$2" 'BEGIN {
+    split(one, a, "."); split(other, b, ".")
+    for (i = 1; i <= 3; i++) if (a[i] + 0 != b[i] + 0) exit !(a[i] + 0 < b[i] + 0)
+    exit 1
+  }'
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{ print $1 }'
+  else openssl dgst -sha256 "$1" | awk '{ print $NF }'
+  fi
+}
+
+# The name of the program for this machine.
+name_here() {
+  case $(uname -s) in
+    Linux)
+      if ldd --version 2>&1 | grep -qi musl; then
+        say "there is no Linux program for musl. Use a glibc system or build from source"
+        return 1
+      fi
+      os=linux ;;
+    Darwin) os=macos ;;
+    *) say "there is no program for $(uname -s) here. See https://machinestream.io/docs"; return 1 ;;
+  esac
+  case $(uname -m) in
+    x86_64 | amd64) cpu=x64 ;;
+    aarch64 | arm64) cpu=arm64 ;;
+    *) say "there is no program for $(uname -m). See https://machinestream.io/docs"; return 1 ;;
+  esac
+  printf 'machinestream-mcp-%s-%s' "$os" "$cpu"
+}
+
+download() { # download <url> <file>
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --proto "$protocols" --connect-timeout 15 --max-time 300 --speed-limit 1000 --speed-time 60 --retry 1 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q --timeout=60 --tries=2 -O "$2" "$1"
+  else say "curl or wget is needed to get the program"; return 1
+  fi
+}
+
+# A shared home may serve several platforms. Publish one file per platform and
+# version, so an old download finishing late cannot replace a newer one.
+name=$(name_here) || exit 1
+prefix=$data/machinestream-mcp-plugin-${name#machinestream-mcp-}-
+latest() {
+  program= there=
+  for candidate in "$prefix"*; do
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    found=${candidate#"$prefix"}
+    case "$found" in *[!0-9.]*|'') continue ;; esac
+    if [ -z "$there" ] || is_older "$there" "$found"; then
+      program=$candidate there=$found
+    fi
+  done
+}
+
+get() {
+  sum=$(awk -v name="$name" '$2 == name { print $1 }' "$here/SHA256SUMS")
+  [ -n "$sum" ] || { say "SHA256SUMS does not have $name"; return 1; }
+  # A mirror on this machine is for the tests.
+  protocols='=https'
+  from=$RELEASES/v$version
+  case ${MACHINESTREAM_RELEASE_BASE_URL:-} in
+    '') ;;
+    http://127.0.0.1:*) protocols='=https,http' from=$MACHINESTREAM_RELEASE_BASE_URL ;;
+    https://*) from=$MACHINESTREAM_RELEASE_BASE_URL ;;
+  esac
+  mkdir -p "$data" || { say "could not make $data"; return 1; }
+  # Only clear abandoned downloads. A parallel start may still be using its own.
+  find "$data" -maxdepth 1 -type f -name '.new.machinestream-*' -mtime +0 -exec rm -f {} + 2>/dev/null || :
+  new=$(mktemp "$data/.new.machinestream-XXXXXXXX") || return 1
+  trap 'rm -f "$new" "$new.gz"' EXIT
+  say "getting version $version of the program (once, about 10 MB)"
+  if ! download "$from/$name.gz" "$new.gz" || ! gzip -dc "$new.gz" >"$new"; then
+    say "could not get $from/$name.gz"
+    return 1
+  fi
+  if [ "$(sha256_of "$new")" != "$sum" ]; then
+    say "what came does not have the checksum it should have, and was not kept"
+    return 1
+  fi
+  chmod 755 "$new" && mv -f "$new" "$prefix$version"
+}
+
+if [ "${1:-}" = --fetch ]; then
+  trap '' HUP PIPE
+  get
+  exit $?
+fi
+
+latest
+if [ -z "$there" ] || is_older "$there" "$version"; then
+  # Some clients end the entire process group at their startup deadline. Give
+  # the bounded download a session of its own so the next call can use it.
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh "$0" --fetch </dev/null >&2 &
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die $!' sh "$0" --fetch </dev/null >&2 &
+  else
+    (trap '' HUP INT TERM PIPE; get) </dev/null >&2 &
+  fi
+  if ! wait $!; then
+    latest
+    [ -n "$program" ] || exit 1
+    say "starting the one that is there"
+  fi
+  latest
+fi
+
+[ -n "$program" ] || exit 1
+exec "$program" "$@"
