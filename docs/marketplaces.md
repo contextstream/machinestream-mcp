@@ -78,6 +78,8 @@ The image holds git (a snapshot needs it) and no language toolchains. MachineStr
 | `server.json` | The official MCP registry (`io.github.contextstream/machinestream-mcp`), with the Claude Desktop bundle of the release; not published yet |
 | `package.json`, `npm/` | The npm launcher (`npx -y @contextstream/machinestream-mcp`), not published yet |
 | `mcpb/manifest.json` | The Claude Desktop bundle, with the project folder and an optional API key as user settings |
+| `.claude-plugin/marketplace.json`, `.agents/plugins/marketplace.json` | The marketplace that this repository is, for Claude Code and Copilot CLI, and for Codex |
+| `plugins/machinestream/` | The plugin, with a manifest for Claude Code and one in the open format of [agent-plugins.org](https://agent-plugins.org) |
 | `gemini-extension.json` | The extension for Gemini CLI, which takes the source of the newest release and starts the npm launcher in it |
 | `Dockerfile` | Container platforms |
 | `smithery.yaml` | Smithery (stdio start command and its settings) |

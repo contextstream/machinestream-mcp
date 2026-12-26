@@ -33,7 +33,13 @@ curl -fsSL https://machinestream.io/install.sh | sh
 irm https://machinestream.io/install.ps1 | iex
 ```
 
-The installer puts one binary on your machine, connects the MCP clients you pick, signs you in, and shows the price before anything is turned on. In Claude Code you then work as usual: [the checks it types run remotely by themselves](#claude-code-checks-go-there-by-themselves). In any other agent, say: **"Run my tests with MachineStream."**
+**Inside Claude Code**
+
+```text
+/plugin install machinestream --marketplace contextstream/machinestream-mcp
+```
+
+The installer puts one binary on your machine, connects the MCP clients you pick, signs you in, and shows the price before anything is turned on. With the plugin, say **"Set up MachineStream."** and your agent takes you through the same steps. [Codex, Copilot CLI and Gemini CLI](#as-a-plugin) take it from this repository too. In Claude Code you then work as usual: [the checks it types run remotely by themselves](#claude-code-checks-go-there-by-themselves). In any other agent, say: **"Run my tests with MachineStream."**
 
 <br>
 
@@ -94,6 +100,44 @@ Run either command again to upgrade. You need git, and a ContextStream account (
 | `MACHINESTREAM_INSTALL_DIR=/some/bin` | Install there |
 | `MACHINESTREAM_NO_SETUP=1` | Install only; run `machinestream-mcp setup` yourself later |
 | `MACHINESTREAM_DRY_RUN=1` | Say what would be done, and do nothing |
+
+### As a plugin
+
+Your agent's client can fetch it itself. That brings the server and three skills: `setup`, `verify-changes` and `what-broke-it`.
+
+| Agent | What to type |
+| --- | --- |
+| Claude Code | `/plugin install machinestream --marketplace contextstream/machinestream-mcp` |
+| Codex | `codex plugin marketplace add contextstream/machinestream-mcp`<br>`codex plugin add machinestream@machinestream` |
+| Copilot CLI | `copilot plugin marketplace add contextstream/machinestream-mcp`<br>`copilot plugin install machinestream@machinestream` |
+| Gemini CLI | `gemini extensions install https://github.com/contextstream/machinestream-mcp` (the server alone, with Node.js) |
+
+Then say to it: **"Set up MachineStream."** The first start fetches the program for your machine, about 10 MB, from this repository's release, and keeps it only when it has the checksum that is written in the plugin. That is for macOS and Linux. On Windows use the installer.
+
+Use one of the two, the installer or the plugin. Should Claude Code have both, `status` says so.
+
+<details>
+<summary><strong>For a whole team, in Claude Code</strong></summary>
+
+<br>
+
+Commit this in the repository's `.claude/settings.json`. It names no path of your machine:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "machinestream": {
+      "source": { "source": "github", "repo": "contextstream/machinestream-mcp" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": { "machinestream@machinestream": true }
+}
+```
+
+Whoever opens the project and trusts it then has the marketplace, and installs the plugin once: `/plugin install machinestream@machinestream`. Everybody signs in for themselves.
+
+</details>
 
 <details>
 <summary><strong>Other ways to install, and connecting one client by hand</strong></summary>
@@ -547,7 +591,7 @@ The key is never printed. Logs and error messages show a short fingerprint of it
 
 **Where do checks run?** On Linux, in an isolated environment of your account's own. A project that needs macOS or Windows to build or test should run those checks locally.
 
-**How do I upgrade or remove it?** Run the install command again to upgrade; `status` says when there is something newer. To remove it, run `machinestream-mcp routing off`, then delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login. What it kept is in `~/.cache/machinestream`.
+**How do I upgrade or remove it?** Run the install command again to upgrade, or `claude plugin update machinestream@machinestream` for the plugin; `status` says when there is something newer. To remove it, run `machinestream-mcp routing off`, then delete the binary and the `machinestream` entry from your client's MCP file; `machinestream-mcp logout` forgets the saved login. What it kept is in `~/.cache/machinestream`.
 
 ## Development
 

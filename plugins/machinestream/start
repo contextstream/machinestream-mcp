@@ -1,0 +1,111 @@
+#!/bin/sh
+# Starts the MachineStream MCP server for this plugin.
+#
+# The first time, it gets the program for this machine: the one that belongs to the version in
+# VERSION, from the project's GitHub release. It is kept only when it has the checksum that
+# stands in SHA256SUMS beside this file, and it lives in the plugin's own data folder.
+#
+#   MACHINESTREAM_MCP_BINARY   a program to start instead; nothing is fetched then
+
+set -u
+
+RELEASES=https://github.com/contextstream/machinestream-mcp/releases/download
+
+# The client reads the program's answers on stdout, so what this script says goes to stderr.
+say() { printf 'machinestream: %s\n' "$*" >&2; }
+
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
+
+# Some clients start a plugin's server in the plugin's folder. This tells the program that the
+# folder is not the project, so that it asks where that is.
+MACHINESTREAM_PLUGIN_ROOT=$here
+MACHINESTREAM_MCP_LAUNCHER=plugin
+export MACHINESTREAM_PLUGIN_ROOT MACHINESTREAM_MCP_LAUNCHER
+
+if [ -n "${MACHINESTREAM_MCP_BINARY:-}" ]; then
+  exec "$MACHINESTREAM_MCP_BINARY" "$@"
+fi
+
+version=$(cat "$here/VERSION") || exit 1
+data=${CLAUDE_PLUGIN_DATA:-${PLUGIN_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/machinestream/plugin}}
+program=$data/machinestream-mcp
+
+# Whether the first version is older than the second one.
+is_older() {
+  awk -v one="$1" -v other="$2" 'BEGIN {
+    split(one, a, "."); split(other, b, ".")
+    for (i = 1; i <= 3; i++) if (a[i] + 0 != b[i] + 0) exit !(a[i] + 0 < b[i] + 0)
+    exit 1
+  }'
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{ print $1 }'
+  else openssl dgst -sha256 "$1" | awk '{ print $NF }'
+  fi
+}
+
+# The name of the program for this machine.
+name_here() {
+  case $(uname -s) in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+    *) say "there is no program for $(uname -s) here. See https://machinestream.io/docs"; return 1 ;;
+  esac
+  case $(uname -m) in
+    x86_64 | amd64) cpu=x64 ;;
+    aarch64 | arm64) cpu=arm64 ;;
+    *) say "there is no program for $(uname -m). See https://machinestream.io/docs"; return 1 ;;
+  esac
+  printf 'machinestream-mcp-%s-%s' "$os" "$cpu"
+}
+
+download() { # download <url> <file>
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --proto "$protocols" --retry 2 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
+  else say "curl or wget is needed to get the program"; return 1
+  fi
+}
+
+get() {
+  name=$(name_here) || return 1
+  sum=$(awk -v name="$name" '$2 == name { print $1 }' "$here/SHA256SUMS")
+  [ -n "$sum" ] || { say "SHA256SUMS does not have $name"; return 1; }
+  # A mirror on this machine is for the tests.
+  protocols='=https'
+  from=$RELEASES/v$version
+  case ${MACHINESTREAM_RELEASE_BASE_URL:-} in
+    '') ;;
+    http://127.0.0.1:*) protocols='=https,http' from=$MACHINESTREAM_RELEASE_BASE_URL ;;
+    https://*) from=$MACHINESTREAM_RELEASE_BASE_URL ;;
+  esac
+  mkdir -p "$data" || { say "could not make $data"; return 1; }
+  new=$data/.new.$$
+  say "getting version $version of the program (once, about 10 MB)"
+  if download "$from/$name.gz" "$new.gz" && gzip -dc "$new.gz" >"$new"; then
+    if [ "$(sha256_of "$new")" = "$sum" ]; then
+      # Put in place in one step, so that nobody starts half a program.
+      chmod 755 "$new" && mv -f "$new" "$program" && printf '%s\n' "$version" >"$data/version" && got=yes
+    else
+      say "what came does not have the checksum it should have, and was not kept"
+    fi
+  else
+    say "could not get $from/$name.gz"
+  fi
+  rm -f "$new" "$new.gz"
+  [ "${got:-}" = yes ]
+}
+
+there=$(cat "$data/version" 2>/dev/null)
+if [ ! -x "$program" ] || [ -z "$there" ] || is_older "$there" "$version"; then
+  # A client may lose its patience on a slow line. What was begun is finished all the same, so
+  # that the next start finds it.
+  (trap '' HUP INT TERM; get) </dev/null >&2 &
+  if ! wait $!; then
+    [ -x "$program" ] || exit 1
+    say "starting the one that is there"
+  fi
+fi
+
+exec "$program" "$@"

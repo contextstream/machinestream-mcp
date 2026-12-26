@@ -185,6 +185,8 @@ Other clients can change a command in a hook as well, but run it in a sandbox wi
 
 **`tools/list` never waits on the network.** The catalog is read in the background and cached in memory and on disk; a listing answers with what is known and a change is announced with `notifications/tools/list_changed`.
 
+**The plugin follows a release.** It names a version and has the checksums of its programs, so it can only be written when that release is out, and is committed after it. Until then its users have the one before. Its starter is a shell script, so that nothing has to be installed first. It goes on with the program it has when a newer one cannot be fetched, and never goes back to an older one.
+
 **The login is the shared one.** The saved login lives where the ContextStream MCP keeps it, so signing in once covers both. The file is written with owner-only permissions, through a temporary file, never through a symlink, and keys this project does not know are preserved.
 
 ## What the engine does that is worth knowing
