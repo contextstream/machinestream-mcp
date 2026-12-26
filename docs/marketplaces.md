@@ -6,7 +6,15 @@ This page is for people who list or host `machinestream-mcp` for others: MCP mar
 
 The [GitHub release](https://github.com/contextstream/machinestream-mcp/releases/latest) includes native binaries and a Claude Desktop bundle. The default server runs locally over stdio and sends supported checks to a remote Linux worker. Use the repository URL in a directory that asks for a public source. A website, API base URL or developer’s checkout is never the public MCP endpoint.
 
-For the [official registry](https://modelcontextprotocol.io/registry/quickstart), `server.json` points directly to the versioned [MCPB package](https://modelcontextprotocol.io/registry/package-types). Verify the bundle’s release URL and checksum. The `io.contextstream` namespace uses [DNS authentication](https://modelcontextprotocol.io/registry/authentication) for `contextstream.io`. This route works independently of npm. Offer an `npx` command only after the scoped package is public.
+For the [official registry](https://modelcontextprotocol.io/registry/quickstart), `server.json` points directly to the versioned [MCPB package](https://modelcontextprotocol.io/registry/package-types). Verify the bundle’s release URL and checksum. The `io.contextstream` namespace uses [DNS authentication](https://modelcontextprotocol.io/registry/authentication) for `contextstream.io`.
+
+Directories that install from npm can use [`@contextstream/machinestream-mcp`](https://www.npmjs.com/package/@contextstream/machinestream-mcp). Launch the local stdio server with Git and Node.js 20 or newer.
+
+```sh
+npx -y --ignore-scripts @contextstream/machinestream-mcp@0.7.0
+```
+
+Leave credentials out of the listing. Let each user run `setup` from their MCP client. See the [client configuration](../README.md#install) and [available tools](../README.md#the-tools).
 
 For the [Claude directory](https://claude.com/docs/connectors/building/submission), include the local server in the plugin. The connector form expects a remote HTTPS service.
 

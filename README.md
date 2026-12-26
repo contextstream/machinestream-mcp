@@ -55,6 +55,30 @@ irm https://machinestream.io/install.ps1 | iex
 
 Select your editor, sign in and review the price before enabling remote checks. Restart your client. Already using [ContextStream MCP](#machinestream-mcp-or-contextstream-mcp)? It includes remote checks and uses the same login and credits.
 
+<details>
+<summary><strong>Already using npx?</strong> Add MachineStream to your MCP configuration</summary>
+
+With Git and Node.js 20 or newer, you can launch the [npm package](https://www.npmjs.com/package/@contextstream/machinestream-mcp) directly. For clients such as Cursor that use `mcpServers`, merge this entry into your configuration, keeping any existing servers.
+
+```json
+{
+  "mcpServers": {
+    "machinestream": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "--ignore-scripts",
+        "@contextstream/machinestream-mcp@0.7.0"
+      ]
+    }
+  }
+}
+```
+
+Restart the client and ask it to run `status`, then `setup`. The first launch downloads the native binary and verifies it against the release checksums. To upgrade, change the pinned version and restart.
+
+</details>
+
 **Using Kiro?** With Git and Node.js 20 or newer installed, add the local server and ask Kiro to run `setup`. The link uses the versioned GitHub release and leaves tool approvals with you.
 
 [![Add to Kiro](https://kiro.dev/images/add-to-kiro.svg)](https://kiro.dev/launch/mcp/add?name=machinestream&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22--ignore-scripts%22%2C%22https%3A%2F%2Fgithub.com%2Fcontextstream%2Fmachinestream-mcp%2Freleases%2Fdownload%2Fv0.7.0%2Fcontextstream-machinestream-mcp-0.7.0-registry.tgz%22%5D%2C%22disabled%22%3Afalse%2C%22autoApprove%22%3A%5B%5D%7D)
@@ -161,7 +185,7 @@ Your agent's client can fetch it itself. That brings the server and three skills
 | Claude Code | `/plugin install machinestream --marketplace contextstream/machinestream-mcp` |
 | Codex | `codex plugin marketplace add contextstream/machinestream-mcp`<br>`codex plugin add machinestream@machinestream` |
 | Copilot CLI | `copilot plugin marketplace add contextstream/machinestream-mcp`<br>`copilot plugin install machinestream@machinestream` |
-| Gemini CLI | `gemini extensions install https://github.com/contextstream/machinestream-mcp` (the server alone, with Node.js) |
+| [Gemini CLI](https://geminicli.com/extensions/?name=contextstreammachinestream-mcp) | `gemini extensions install https://github.com/contextstream/machinestream-mcp` (the server alone, with Node.js) |
 
 Then say to it: **"Set up MachineStream."** The first start fetches the program for your machine, about 10 MB, from this repository's release, and keeps it only when it has the checksum that is written in the plugin. That is for macOS and Linux. On Windows use the installer.
 
