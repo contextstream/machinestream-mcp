@@ -265,6 +265,10 @@ fn closing_lines(result: &CheckResult, command: &str, build: Option<&str>) -> Ve
     if result.fails_as_committed() {
         lines.push(format::how_to_find_the_commit(command, None, None));
     }
+    // By its path, for the permission that Claude Code has for it.
+    let program = config::own_program().map(|program| super::shell_word(&program));
+    let program = program.unwrap_or_else(|_| PROGRAM.to_string());
+    lines.extend(format::how_to_run_it_again(result, &program, command));
     if let Some(build) = build.filter(|_| result.passed() == Some(false)) {
         lines.push(format!(
             "If files of the last build are missing, run both on one line: {build} && {command}"

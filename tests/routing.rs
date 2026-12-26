@@ -310,6 +310,48 @@ async fn a_build_says_where_its_files_are_and_a_check_after_it_how_to_have_them(
     assert!(!failed.out.contains(hint), "{}", failed.out);
 }
 
+/// The same files give the same result without a run. For a check that does not always come out the
+/// same, that would be the end of it.
+#[tokio::test]
+async fn a_failure_that_was_kept_says_how_to_run_it_again() {
+    let desk = Desk::routed().await;
+    let broken = desk.sandbox.project.join("src/broken.rs");
+    std::fs::write(&broken, "x\n").unwrap();
+    let own = env!("CARGO_BIN_EXE_machinestream-mcp");
+    let check = format!("{own} check 'npx tsc --noEmit'");
+    let first = desk.types(&check).await;
+    assert_eq!(first.code, 1, "{}", first.out);
+    assert!(!first.out.contains("--fresh"), "{}", first.out);
+    let kept = desk.types(&check).await;
+    assert!(kept.out.contains(", from cache"), "{}", kept.out);
+    let again = format!("{own} check --fresh 'npx tsc --noEmit'");
+    assert!(kept.out.contains(&again), "{}", kept.out);
+    // As it is told, and without a question: the permission is for that path.
+    let allowed = desk.settings()["permissions"]["allow"].to_string();
+    assert!(
+        allowed.contains(&format!("Bash({own} check *)")),
+        "{allowed}"
+    );
+    let ran = desk.types(&again).await;
+    assert!(ran.out.contains(", ran remotely"), "{}", ran.out);
+
+    let mut client = McpClient::start(desk.command()).await;
+    let ask = json!({"command": "npx tsc --noEmit"});
+    let kept = text_of(&client.call("check", ask).await);
+    assert!(kept.contains(", from cache"), "{kept}");
+    assert!(
+        kept.contains("with fresh: true it runs once more"),
+        "{kept}"
+    );
+    // One that passed has nothing to look for.
+    std::fs::remove_file(broken).unwrap();
+    for _ in 0..2 {
+        let passed = desk.types(&check).await;
+        assert_eq!(passed.code, 0, "{}", passed.out);
+        assert!(!passed.out.contains("--fresh"), "{}", passed.out);
+    }
+}
+
 #[tokio::test]
 async fn what_the_service_does_not_run_runs_here_when_it_is_typed_again() {
     let desk = Desk::routed().await;

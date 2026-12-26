@@ -1065,7 +1065,7 @@ impl MachineStream {
 
     /// Start reading the catalog, so the first `tools/list` finds it ready.
     pub async fn prefetch(&self) {
-        if let Some(root) = self.core.roots.own() {
+        if let Some(root) = self.core.start.started.as_deref() {
             let settings = Settings::resolve();
             if let Some(engine) = self.engine_for(&settings, root).await {
                 self.core
@@ -1077,7 +1077,7 @@ impl MachineStream {
 
     /// Have the machine ready for the first check of the session that starts now ([`ready`]).
     pub fn get_ready(&self, client: Option<&str>) {
-        let Some(root) = self.core.roots.own() else {
+        let Some(root) = self.core.start.started.as_deref() else {
             return;
         };
         let in_claude_code = self.is_claude_codes_own() || client.is_some_and(is_claude_code);
@@ -1222,7 +1222,7 @@ impl MachineStream {
                 (settings, root, true)
             }
             (Roots::Started(_) | Roots::Named(_), _) => {
-                let own = || self.core.roots.own().map(Path::to_path_buf);
+                let own = || self.core.start.started.clone();
                 // Nobody said where the session is, so this is for what holds anywhere.
                 let root = here.or_else(own).unwrap_or_else(|| PathBuf::from("."));
                 (base, root, false)

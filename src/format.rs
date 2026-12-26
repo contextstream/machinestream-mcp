@@ -207,6 +207,26 @@ pub fn before_the_changes(result: &CheckResult) -> Option<String> {
     }
 }
 
+/// `text` as one word of a shell.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Whether `result` is a failure that was kept from an earlier run. Somebody who makes the same
+/// call again may want to see whether it always comes out so.
+fn is_a_kept_failure(result: &CheckResult) -> bool {
+    result.cached && result.passed() == Some(false) && result.was_stopped().is_none()
+}
+
+/// What to type to have such a failure of `command` run once more. `program` is this one, as the
+/// shell calls it.
+pub fn how_to_run_it_again(result: &CheckResult, program: &str, command: &str) -> Option<String> {
+    let again = format!("{program} check --fresh {}", quoted(command));
+    is_a_kept_failure(result).then(|| {
+        format!("That is the result kept for these files. To see whether it always comes out so: {again}")
+    })
+}
+
 /// What to type when `command`, run in the folder `cwd` with a time limit, fails on what is
 /// committed.
 pub fn how_to_find_the_commit(
@@ -218,7 +238,7 @@ pub fn how_to_find_the_commit(
         let is_plain = |c: char| c.is_ascii_alphanumeric() || plain.contains(c);
         match text.chars().all(is_plain) {
             true => text.to_string(),
-            false => format!("'{}'", text.replace('\'', "'\\''")),
+            false => quoted(text),
         }
     };
     let cwd = cwd.map(|cwd| format!("--cwd {} ", as_typed(cwd, "_-./")));
@@ -352,6 +372,9 @@ fn render(result: &CheckResult, max_output_lines: Option<usize>, parallel: bool)
                 && !was_stopped
             {
                 next.push_str(" To see whether it failed before your changes, make the same call with `commit: \"HEAD\"`: nothing has to be stashed.");
+            }
+            if is_a_kept_failure(result) {
+                next.push_str(" This is the result kept for these exact files: with fresh: true it runs once more, for a check that may not always come out so.");
             }
             lines.push(String::new());
             lines.push(next);

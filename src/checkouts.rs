@@ -212,7 +212,11 @@ fn now_in(folder: &Path) -> Result<PathBuf, Unplaced> {
 impl Known {
     /// A session whose server starts in `folder`, now.
     pub fn new(folder: Option<PathBuf>) -> Self {
-        let started = folder.map(|folder| std::path::absolute(&folder).unwrap_or(folder));
+        let whole = |folder: PathBuf| {
+            let real = canonical(&folder).or_else(|| std::path::absolute(&folder).ok());
+            real.unwrap_or(folder)
+        };
+        let started = folder.map(whole);
         let top = started.as_deref().and_then(top_of);
         Self {
             repository: top.as_deref().and_then(repository_of),
@@ -698,6 +702,7 @@ mod tests {
             (Said::Has(vec![gone]), false),
             (Said::Has(vec!["vscode-remote://ssh/x".into()]), false),
             (Said::NoAnswer, true),
+            (Said::NoAnswer, false),
         ] {
             let mut known = desk.session();
             (known.said, known.is_claude_code) = (said, is_claude_code);

@@ -11,6 +11,7 @@
 - `check_parallel` takes the files of `with` from the folder that the call names, as `check` does.
 - A check says more of your machine in a checkout with files of a version manager, and still starts nothing of it. No tool is asked for its version in the checkout any more. It is asked in a folder of its own that holds the plain versions the checkout names, so a check runs with the Node or the Python you use there. Before, such a tool was not asked at all.
 - A file whose ends of lines git changes when you commit it goes along as git would commit it. So a check that passed before the commit counts for the commit, and `proof` finds it.
+- A failure that comes from the cache says how to run the check once more on the same files, for one that does not always come out so: `fresh: true`, or `machinestream-mcp check --fresh 'npm test'`.
 - Where a message names a command for you to type, it works where you are: with the path of the program when its name is not on your `PATH`, also right after an upgrade.
 - `setup` leaves Claude Code alone when its plugin brings the server already, and `status` says so when Claude Code starts it twice.
 - `machinestream-mcp run --timeout-seconds` says so when the command runs on your machine, where that limit does not count. And the saved result of a check that passed no longer says how to find out since when it fails.
