@@ -9,21 +9,39 @@
 </p>
 
 <p align="center">
-  <strong>Your agent's tests, type checks, linters and builds, run remotely.</strong><br>
-  One small MCP server. The same exit code and output your machine gives.
-</p>
-
-<p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-15212a?style=flat-square"></a>
   <a href="https://github.com/contextstream/machinestream-mcp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/contextstream/machinestream-mcp?style=flat-square&label=release&color=0f859d"></a>
   <img alt="Platforms: macOS, Linux and Windows" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-15212a?style=flat-square">
 </p>
 
-Four agents ran **1,361 Pydantic tests each** in separate checkouts. All four finished in **3.16 seconds** in our [December 24 benchmark](https://machinestream.io/docs#benchmarks). The machines were warm and none of the results came from cache.
+# MachineStream MCP
 
-**[Run your first remote check](https://machinestream.io/try?utm_source=github&utm_medium=referral&utm_campaign=remote-checks)** · Open to every ContextStream account. Starter includes 10,000 credits per month, with no card required.
+**Run your agents’ builds and tests without tying up your laptop.**
 
-**macOS and Linux**
+MachineStream MCP is an open-source [Model Context Protocol](https://modelcontextprotocol.io/) server that sends supported checks to a warm Linux machine. Your agent gets the checkout path, exit code and failures in the same conversation. You can keep editing while another agent tests its own Git worktree.
+
+**[Run your first check](https://machinestream.io/try?utm_source=github&utm_medium=referral&utm_campaign=remote-checks)** · [Install](#install) · [Benchmarks](#benchmarks) · [Pricing](#pricing) · [What gets uploaded](#what-leaves-your-machine) · [Nine tools](#the-tools)
+
+<p align="center">
+  <a href="https://machinestream.io/media/river-square.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="https://machinestream.io/assets/d7ceb364-current.webp">
+      <img src="assets/ten-agents.gif" width="484" height="484" alt="Ten agents overwhelm a laptop. The available dev box is too small. With MachineStream, cargo test and npm run build run remotely while the developer keeps editing.">
+    </picture>
+  </a>
+  <br>
+  <sub><a href="https://machinestream.io/media/river-square.mp4">Ten agents, one laptop · 24 seconds</a> · <a href="https://machinestream.io/#benchmarks">Watch a recorded check</a></sub>
+</p>
+
+In our [Pydantic benchmark](#benchmarks), four agents ran **1,361 tests each** in separate checkouts. All four finished in **3.16 seconds**. Each checkout reused a previous build. None reused a test result.
+
+## Install
+
+You need Git, a project you can send to a remote machine and a [ContextStream account](https://machinestream.io/#start). **Starter includes 10,000 credits a month, no card required.** You can use just MachineStream, without setting up code search or indexing.
+
+Run one of these commands in your project folder.
+
+**macOS or Linux**
 
 ```sh
 curl -fsSL https://machinestream.io/install.sh | sh
@@ -35,35 +53,71 @@ curl -fsSL https://machinestream.io/install.sh | sh
 irm https://machinestream.io/install.ps1 | iex
 ```
 
-**Inside Claude Code on macOS and Linux**
+Select your editor, sign in and review the price before enabling remote checks. Restart your client. Already using [ContextStream MCP](#machinestream-mcp-or-contextstream-mcp)? It includes remote checks and uses the same login and credits.
 
-```text
-/plugin install machinestream --marketplace contextstream/machinestream-mcp
+**Prefer a plugin?** In Claude Code on macOS or Linux, type `/plugin install machinestream --marketplace contextstream/machinestream-mcp`, run `/reload-plugins`, then ask “Set up MachineStream.” See [Codex, Copilot CLI and Gemini CLI](#as-a-plugin) for their commands.
+
+### Run your first check
+
+In Claude Code, Cursor, Codex or another connected client, open a checkout with a change you want to test. Try this prompt.
+
+> Use MachineStream’s check tool to run one quick test or type check in this repo. Pass the absolute path of this checkout as cwd. Show me the command, where it ran, the checkout and the exit code.
+
+**Look for the path you edited and a remote result.** A failing test with the right path and exit code is a successful connection. A local fallback tells you what to fix before trying again.
+
+For a Rust project, you can also test directly from your terminal.
+
+```sh
+machinestream-mcp doctor --explain-upload
+machinestream-mcp run --no-local -- cargo check
 ```
 
-The installer connects the clients you pick and offers [automatic Claude Code checks](#claude-code-checks-go-there-by-themselves). With the plugin, reload your plugins and say **"Set up MachineStream."** Your agent helps you sign in and shows the price before you agree. [Codex, Copilot CLI and Gemini CLI](#as-a-plugin) can also install from this repository.
+The first command previews which files would be sent. The second requires a remote result. If the command cannot run remotely, `--no-local` returns exit 75. For another project, substitute a [supported command](https://machinestream.io/docs/support) such as `npm test` or `pytest`.
 
-<br>
+> [!IMPORTANT]
+> **Using worktrees? Upgrade to [0.7.0](https://github.com/contextstream/machinestream-mcp/releases/tag/v0.7.0) or later.** In 0.6.0 a check could pass in the original checkout after an agent moved to another worktree. Rerun the installer, restart the client and pass the edited worktree’s absolute path as `cwd`.
 
-<p align="center">
-  <a href="https://machinestream.io/media/four-agents.mp4">
-    <img src="assets/film-preview.webp" alt="Four AI agents each run a full workspace check on MachineStream, side by side. None of them runs on the laptop." width="280">
-  </a>
-  <br>
-  <sub>Four agents, four full workspace checks, none of them on your machine.<br><a href="https://machinestream.io/media/four-agents.mp4"><strong>Watch the film</strong></a> (61 seconds)</sub>
-</p>
+## Benchmarks
 
-<br>
+We measured these workloads through the live service on **December 24, 2026**. The four-agent column times all four checkouts together, from simultaneous launch until the last answer. Each agent ran the entire workload in its row.
 
-## What it does
+| Project | Work per agent | Warm edit | New worktree | Four agents | Cache hit | Fastest four-agent run |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pydantic · Python | 1,361 tests | 3.15 s | 5.04 s | **3.16 s** | 0.32 s | 3.16 s |
+| Vue core · TypeScript | 2,300 tests | 6.48 s | 7.10 s | **9.65 s** | 0.23 s | 8.11 s |
+| Ruff · Rust | 49 crates | 11.78 s | 13.86 s | **13.30 s** | 0.41 s | 12.92 s |
+| Excalidraw · Vite | 2,776 modules | 26.78 s | 32.63 s | **28.22 s** | 0.34 s | 27.73 s |
 
-[MachineStream](https://machinestream.io) runs a build, test, lint or type-check command remotely, on the exact state of your checkout: committed, uncommitted and untracked files. This server gives your agent that as five tools, and four more for what comes after: two go back to the last state that passed, one says what passed on a commit, and one finds the commit that broke a check.
+These are end-to-end measurements of specific changes. The first four times come from the trial with the middle warm-edit time of three passing trials per project. The last column shows the fastest four-agent time across those trials. Vue required nine attempts to obtain three complete passing trials. A new worktree can reuse a sibling’s build. Only the cache-hit column reused a result.
+
+[Method and workloads](https://machinestream.io/docs#benchmarks) · [Recorded commands and output](https://machinestream.io/benchmarks/2026-12-24.json) · [Trial archive](https://machinestream.io/benchmarks/2026-12-24-trials.json.gz) · [See four agents check Ruff](https://machinestream.io/media/four-agents.mp4)
+
+## Pricing
+
+MachineStream is included in every ContextStream plan. Builds, tests, search and indexing draw from one balance. An agent can run a whole test suite as one command.
+
+| Plan | Monthly price | Monthly Context Credits |
+| --- | ---: | ---: |
+| Starter | $0 | 10,000 |
+| Pro | $19 | 25,000 |
+| Elite | $49 | 100,000 |
+| Team | $79 per person | 200,000 per seat, pooled |
+
+**Two credits per active command second**, rounded up to the next half second for each check. Four concurrent 10-second commands use 80 credits. A five-minute build on each of 20 workdays uses 12,000 credits. A failed remote test uses credits for the time it ran. Cache hits, uploads, machine preparation, idle time and local checks cost zero.
+
+Five Team members share 1,000,000 credits for $395 a month. Each person can use several agents on one seat. There are no automatic overage charges.
+
+Use [the calculator](https://machinestream.io/pricing#estimator) to estimate a month. The benchmark includes round-trip time. Billing counts only active execution. The MCP result’s `billing` block is an estimate. See the [console](https://console.machinestream.io/runs) for the actual charge.
+
+## What a result looks like
+
+This check caught an uncommitted Rust error. The agent can see which file changed since the last pass and read the full output locally. The path is illustrative.
 
 ```text
-> check {"command": "cargo check", "cwd": "~/shop"}
+> check {"command": "cargo check", "cwd": "/home/me/shop"}
 
 Failed (exit 101) in 0.4 s, ran remotely.
-Checkout: ~/shop
+Checkout: /home/me/shop
 Run 20261226-034056-1db5. Full output (30 lines): ~/.cache/machinestream/runs/20261226-034056-1db5.log
 This command last passed 1 s ago (state a97b5e1f7b). Changed since: src/lib.rs. [...]
 
@@ -75,32 +129,21 @@ Failures:
 Next: fix the failures and run the check again.
 ```
 
-That is a real result: an uncommitted edit, checked remotely, with the compiler errors extracted as structured failures.
+## Installation options
 
-- **Exact.** A check sees your working tree as it is now, not your last commit.
-- **Ready.** When a session starts, or an agent comes back after a break, the machine wakes and takes your project over in the background. The first check does not wait for that.
-- **By itself.** Claude Code goes on typing `npm test`. A small hook sends it there, with no tool to remember and no permission question.
-- **Honest.** When the service cannot run a command faithfully it says so, and the command runs on your machine as it always did.
-- **Free to repeat.** The same command on unchanged files comes back from the cache at no cost.
-- **A way back.** The files of each passing check are kept on your machine, uncommitted work included. When something fails that passed before, the result names the files changed since, and [one step puts them back](#last_green).
-- **Proof for the pull request.** What passed on exactly the files of a commit, in a few lines for its description. When a new file never made it into the commit, [it says that instead](#proof).
-- **Any commit, beside your work.** A check runs on [a branch, a tag or a pull request](#on-a-commit) that nobody checked out, and your files stay as they are. [`bisect`](#bisect) finds the commit that broke a test the same way.
+Both installers follow the same steps.
 
-## Install
+1. Download the binary for your machine from this repository's [releases](https://github.com/contextstream/machinestream-mcp/releases) and verify the release’s SHA-256 checksum.
+2. Install it for your user, without `sudo` or administrator rights (`~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\MachineStream\bin` on Windows).
+3. Run `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself, and offers to run a first check of the project you are in, at the price it names.
 
-The two commands at the top are all most people need. Each one:
-
-1. downloads the binary for your machine from this repository's [releases](https://github.com/contextstream/machinestream-mcp/releases) and checks it against the release's SHA-256 checksums;
-2. installs it for your user, without `sudo` or administrator rights (`~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\MachineStream\bin` on Windows);
-3. runs `machinestream-mcp setup`, which finds your MCP clients, connects the ones you pick, signs you in through the browser, shows the price and your balance, and turns remote checks on only after you say yes. Then it asks whether Claude Code may send its checks by itself, and offers to run a first check of the project you are in, at the price it names.
-
-Run either command again to upgrade. You need git, and a ContextStream account (free to start; MachineStream runs through it).
+Run the installer again to upgrade. You can also download the [Claude Desktop bundle](https://github.com/contextstream/machinestream-mcp/releases/latest/download/machinestream-mcp.mcpb) for Node.js 20 or newer.
 
 | Option | Meaning |
 | --- | --- |
-| `MACHINESTREAM_VERSION=0.1.0` | Install that version, not the latest |
+| `MACHINESTREAM_VERSION=0.7.0` | Pin the installer to that version |
 | `MACHINESTREAM_INSTALL_DIR=/some/bin` | Install there |
-| `MACHINESTREAM_NO_SETUP=1` | Install only; run `machinestream-mcp setup` yourself later |
+| `MACHINESTREAM_NO_SETUP=1` | Install now and run `machinestream-mcp setup` later |
 | `MACHINESTREAM_DRY_RUN=1` | Say what would be done, and do nothing |
 
 ### As a plugin
@@ -172,7 +215,7 @@ Whoever opens the project and trusts it then has the marketplace, and installs t
 
 If you already use the ContextStream MCP on this machine you are signed in: both read the same saved login.
 
-## Claude Code: checks go there by themselves
+### Automatic checks in Claude Code
 
 A tool only helps when the agent picks it, and in the shell habits win: it types `npm test`. So on macOS and Linux, `setup` offers to let Claude Code hand such commands over. From then on it types what it always typed, and reads the answer it always read:
 
@@ -202,6 +245,19 @@ MACHINESTREAM=off npm test                   # keep one command here
 It adds three hooks and one permission to `~/.claude/settings.json` and changes nothing else in that file. A check it sends costs what any check costs. If you use the ContextStream MCP, its own hook already does this, and `setup` leaves it to that one.
 
 ## The tools
+
+| Ask your agent to… | MCP tools |
+| --- | --- |
+| Connect your account and check readiness, price or balance | [`setup`](#setup), [`status`](#status) |
+| Test the current edit or [a specific commit](#on-a-commit) | [`check`](#check), [`check_parallel`](#check_parallel) |
+| Read the full output of a saved run | [`run_output`](#run_output) |
+| See what changed since a pass or restore it with your approval | [`last_green`](#last_green), [`restore_last_green`](#restore_last_green) |
+| Show what passed on exactly the files in a commit | [`proof`](#proof) |
+| Find the commit that broke a check without switching branches | [`bisect`](#bisect) |
+
+<details>
+<summary><strong>Tool arguments, example responses, prompts and checks on push</strong></summary>
+
 
 Every result leads with the answer and says what to do next, as text. A program can have each one as JSON too, with `MACHINESTREAM_STRUCTURED=on`. That is off by default, because Claude Code, Codex and VS Code show their model the JSON alone where there is some.
 
@@ -423,6 +479,8 @@ Then commit it and turn the repository on in the [console](https://console.machi
 - **Instructions for the model**, sent when the client connects: use `check` instead of the shell for builds, tests, lints and type checks; run locally when a result says so; never send commands that deploy, publish or need secrets.
 - **Tools your account's catalog defines.** If the service defines more tools for your account, they are listed beside these exactly as the service describes them.
 
+</details>
+
 ## MachineStream MCP or ContextStream MCP?
 
 They use the same account and the same service. Pick by how much you want.
@@ -437,10 +495,10 @@ They use the same account and the same service. Pick by how much you want.
 | Finds the right files and recalls saved decisions | No | Yes |
 | Tools your agent sees | Nine | The full ContextStream set |
 | Account | Your ContextStream account | The same account |
-| Install | The two commands at the top of this page | See [its README](https://github.com/contextstream/mcp-server#readme) |
+| Install | [Standalone installer](#install) | See [its README](https://github.com/contextstream/mcp-server#readme) |
 | Choose it when | You want your agent's checks off your machine, and only that | You also want your agent to know your code and the decisions behind it |
 
-You can run both. They share the login and the account setting that turns checks on.
+They share your login, credit balance and the account setting for remote checks. If you already use ContextStream MCP, try its remote checks before installing a second server.
 
 ## What leaves your machine
 
@@ -502,15 +560,9 @@ Files that are already committed are not withheld: if the service asks for the l
 
 More on how checks are kept apart on the service: [machinestream.io/security](https://machinestream.io/security). The public description of what a check sends: [machinestream.io/docs#data](https://machinestream.io/docs#data).
 
-## Pricing
-
-Remote checks are paid with your ContextStream account's Context Credits, by remote command time, rounded up per check. Results served from the cache, checks that never start, checks handed back to your machine, local runs and getting the machine ready cost nothing. The current price is on [machinestream.io/pricing](https://machinestream.io/pricing); `status` shows the price the API publishes for your account and your balance.
-
-Every check result carries a `billing` block with an estimate (`credits_estimated`, `billable_seconds`, `free_reason`). It is computed on the client from the published price. Your account's ledger is the authority.
-
 ## When a check is not run remotely
 
-MachineStream is built around one rule: give back the same exit code, the same passes and failures and the same output your machine would. When the service cannot promise that, it does not guess. The result says that it did not run, gives the reason in plain words, and says which command to run locally. That happens when, for example:
+When a remote check cannot run, the result explains why and lists the command you can run locally. Common reasons include the following.
 
 - the command is not a shape the service takes, or it would change your source files;
 - the project needs a tool version or environment the service cannot match;
@@ -575,17 +627,17 @@ The key is never printed. Logs and error messages show a short fingerprint of it
 
 ## FAQ
 
-**Do I need an account?** Yes. MachineStream runs through a ContextStream account, and remote checks are off until you turn them on. `setup` does both steps.
+**Do I need an account?** Yes. Signing up on MachineStream enables remote checks. With an existing ContextStream account, `setup` asks before enabling them.
 
 **Which languages and tools?** `status` lists the languages your account can run, as the API reports them. The versions and tools are on [machinestream.io/docs/support](https://machinestream.io/docs/support).
 
 **Why did my check come back "not run remotely"?** The result gives the service's reason word for word. The usual ones are in [When a check is not run remotely](#when-a-check-is-not-run-remotely).
 
-**Will a result differ from my machine?** That is the one thing MachineStream is built not to do. When the service cannot match your machine it hands the check back.
+**Will a result differ from my machine?** Remote workers run Linux. A check that depends on an unsupported toolchain, local service or another operating system may need to run locally.
 
-**What if MachineStream is down?** Checks answer "run it locally", and your agent runs them as before. Nothing waits on the service.
+**What if MachineStream is down?** Your agent can run checks locally. The CLI falls back automatically unless you pass `--no-local`.
 
-**Can this server run commands on my machine?** Not unless you set `MACHINESTREAM_LOCAL_FALLBACK=1`.
+**Can this server run commands on my machine?** The stdio MCP server can run a check locally if you set `MACHINESTREAM_LOCAL_FALLBACK=1`. The separate `run` CLI allows local execution by default. HTTP mode never runs checks locally.
 
 **Do Codex, Cursor and the others send checks by themselves too?** Not yet: this is for Claude Code on macOS and Linux. In the others the agent calls the `check` tool.
 
