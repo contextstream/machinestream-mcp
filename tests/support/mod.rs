@@ -9,6 +9,8 @@
 //! - `fixture fail`: prints a compiler-style error and exits 101, with one extracted failure.
 //! - `fixture build`: a build that passes; its files stay with the service.
 //! - `fixture gate`: exits 1 when a changed file has `broken` in its name, else 0.
+//! - `fixture dice <letters>`: each run comes out as the next letter says: `p` passes, `f` fails one
+//!   test, `g` that one and another, `x` is declined. The last letter stands for all that follow.
 //! - `fixture refuse`, or any command holding `#refuse`: the stream declines it (exit 75).
 //! - `fixture break`: prints some output, then drops the connection.
 //! - `fixture credits`: the API answers that the account is out of credits.
@@ -698,6 +700,33 @@ where
             let frame = result(json!({"ran": true, "exit": 0, "seconds": 0.3,
                 "ran_seconds": 0.2, "cache": "miss", "engine": "build"}));
             send_frame(&mut sink, b'J', &frame).await;
+        }
+        Some("dice") => {
+            let letters: Vec<char> = words[2].chars().collect();
+            let earlier = {
+                let hellos = state.hellos.lock().unwrap();
+                let is_it = |hello: &&Value| hello["command"] == command.as_str();
+                hellos.iter().filter(is_it).count() - 1
+            };
+            let letter = letters[earlier.min(letters.len() - 1)];
+            if letter == 'x' {
+                let frame = result(json!({"ran": false, "exit": 75, "reason": "no more dice"}));
+                send_frame(&mut sink, b'J', &frame).await;
+                return true;
+            }
+            let failed: &[&str] = match letter {
+                'f' => &["rounds to the cent"],
+                'g' => &["rounds to the cent", "sorts the basket"],
+                _ => &[],
+            };
+            let mut said = "TAP version 13\nok 1 - adds taxes\n".to_string();
+            for (at, name) in failed.iter().enumerate() {
+                said.push_str(&format!("not ok {} - {name}\n", at + 2));
+            }
+            send_frame(&mut sink, b'O', said.as_bytes()).await;
+            let frame = json!({"ran": true, "exit": i32::from(!failed.is_empty()),
+                "seconds": 1.2, "ran_seconds": 1.0, "cache": "miss"});
+            send_frame(&mut sink, b'J', &result(frame)).await;
         }
         Some("gate") if is_one_of(&state.empty_trees) => {
             let said = b"error: no test target named `gate` in default-run packages\n";

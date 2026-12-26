@@ -37,3 +37,4 @@ pub mod server;
 pub mod setup;
 pub mod setup_cli;
 pub mod status;
+pub mod steady;

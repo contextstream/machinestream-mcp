@@ -639,6 +639,42 @@ pub(crate) async fn run_checks_with_stop(
     results
 }
 
+/// Seconds to wait, one after another, while the service takes no more checks. It counts those of
+/// a minute, and a row of quick ones may come to more.
+const WAITS: &[u64] = &[2, 4, 8, 15, 15, 15, 30];
+
+/// What is said then.
+pub const IT_WAITS: &str =
+    "The service takes no more checks for the moment. So this waits, and goes on.";
+
+/// Run one command of a row of them. When the service takes no more for the moment, `waits` is
+/// told, and it is tried again.
+pub(crate) async fn run_in_a_row(
+    engine: &Arc<Engine>,
+    store: &RunStore,
+    spec: &CheckSpec,
+    options: &RunOptions,
+    stop: &frames::Stop,
+    waits: &(dyn Fn() + Sync),
+) -> CheckResult {
+    let spec = std::slice::from_ref(spec);
+    let mut left = WAITS.iter();
+    loop {
+        let run = run_checks_with_stop(engine, store, spec, options, None, stop.clone());
+        let result = run.await.remove(0);
+        let is_busy = result.reason_code == Some("busy") && !stop.is_set();
+        let Some(wait) = left.next().filter(|_| is_busy) else {
+            return result;
+        };
+        waits();
+        let mut stopped = stop.clone();
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(*wait)) => {}
+            () = stopped.given() => return result,
+        }
+    }
+}
+
 enum Outcome {
     Ran {
         frame: Box<Value>,

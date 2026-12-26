@@ -453,6 +453,7 @@ pub fn check_output_schema() -> Value {
                 "changed_count": {"type": "integer"}
             }}, {"type": "null"}], "description": "For a command that failed: when it last passed in this checkout, and what is different since."},
             "on_last_commit": {"anyOf": [{"type": "object", "properties": {"passed": {"type": "boolean"}, "run_id": {"type": "string"}, "nothing": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "What was not there yet, so that nothing was checked: a new test, for example."}, "otherwise": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "How it failed there, when that was another failure."}}}, {"type": "null"}], "description": "For a command that failed with changes in the checkout: how it came out on the last commit without them. Null when that is not known: `commit: \"HEAD\"` tells it."},
+            "repeated": crate::steady::schema(),
             "billing": {
                 "type": "object",
                 "properties": {
