@@ -723,8 +723,13 @@ async fn trouble_with_the_service_is_met_once_and_not_with_every_command() {
         }
         let next = desk.types("fixture echo c").await;
         assert_eq!(next.out, "here: echo c\n", "{status}");
+        // The shell really runs this line. Use the local fixture so an empty
+        // project cannot make npx fetch a compiler from the registry.
+        let bin = desk.sandbox.home.join("bin");
+        std::os::unix::fs::symlink("fixture", bin.join("npx")).unwrap();
         let other = desk.types("npx tsc --version").await;
         assert_eq!(other.line, "npx tsc --version", "{status}");
+        assert_eq!(other.out, "here: tsc --version\n", "{status}");
     }
 
     // What the account may not have is about one program.
