@@ -12,6 +12,8 @@ The lines for Codex and Copilot CLI are in the [README of the project](https://g
 
 Then say to your agent: **"Set up MachineStream."** In Claude Code, `/machinestream:setup` does the same. It signs you in through the browser, shows the price and asks. Until you say yes, nothing is sent and nothing costs.
 
+Once connected, ask your agent to run one quick test with MachineStream and show the checkout, where it ran and the exit code. [See what a remote result looks like](https://machinestream.io/try?utm_source=github&utm_medium=referral&utm_campaign=remote-checks&utm_content=docs#start).
+
 ## What your agent gets
 
 - `check` and `check_parallel` run one command, or several at once, and say whether a failure is yours or was there before.

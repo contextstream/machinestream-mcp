@@ -19,7 +19,9 @@
   <img alt="Platforms: macOS, Linux and Windows" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-15212a?style=flat-square">
 </p>
 
-<br>
+Four agents ran **1,361 Pydantic tests each** in separate checkouts. All four finished in **3.16 seconds** in our [December 24 benchmark](https://machinestream.io/docs#benchmarks). The machines were warm and none of the results came from cache.
+
+**[Run your first remote check](https://machinestream.io/try?utm_source=github&utm_medium=referral&utm_campaign=remote-checks)** · Open to every ContextStream account. Starter includes 10,000 credits per month, with no card required.
 
 **macOS and Linux**
 
