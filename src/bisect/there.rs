@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use mcp_client::frames::Stop;
 
@@ -19,9 +18,6 @@ use crate::status::one_line;
 
 /// Characters of how it fails on a commit, or of what is not there.
 const WHY_CHARS: usize = 200;
-/// Seconds to wait, one after another, while the service takes no more checks. It counts those of
-/// a minute, and a search of quick ones may come to more.
-const WAITS: &[u64] = &[2, 4, 8, 15, 15, 15, 30];
 
 pub struct There<'a> {
     pub engine: &'a Arc<Engine>,
@@ -117,27 +113,6 @@ impl There<'_> {
     }
 
     async fn run_on(&self, commit: &Commit, fresh: bool) -> CheckResult {
-        let mut waits = WAITS.iter();
-        let mut stop = self.stop.clone();
-        loop {
-            let result = self.try_on(commit, fresh).await;
-            let is_busy = result.reason_code == Some("busy") && !self.stop.is_set();
-            let Some(wait) = waits.next().filter(|_| is_busy) else {
-                return result;
-            };
-            if !self.said_it_waits.swap(true, Ordering::Relaxed) {
-                (self.hears)(Said::Goes(
-                    "The service takes no more checks for the moment. So this waits, and goes on.",
-                ));
-            }
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(*wait)) => {}
-                () = stop.given() => return result,
-            }
-        }
-    }
-
-    async fn try_on(&self, commit: &Commit, fresh: bool) -> CheckResult {
         let options = RunOptions {
             timeout_seconds: self.timeout_seconds,
             fresh,
@@ -149,10 +124,13 @@ impl There<'_> {
             short_lived: false,
             sessions: self.sessions,
         };
-        let spec = std::slice::from_ref(&self.spec);
-        let stop = self.stop.clone();
-        let run = check::run_checks_with_stop(self.engine, self.store, spec, &options, None, stop);
-        run.await.remove(0)
+        let waits = || {
+            if !self.said_it_waits.swap(true, Ordering::Relaxed) {
+                (self.hears)(Said::Goes(check::IT_WAITS));
+            }
+        };
+        let (engine, store, spec) = (self.engine, self.store, &self.spec);
+        check::run_in_a_row(engine, store, spec, &options, &self.stop, &waits).await
     }
 
     /// `None`: its output is gone, so nobody can tell.

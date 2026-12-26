@@ -15,6 +15,7 @@ use machinestream_mcp::ready;
 use machinestream_mcp::routing;
 use machinestream_mcp::server::{MachineStream, Roots};
 use machinestream_mcp::setup_cli;
+use machinestream_mcp::steady;
 use rmcp::ServiceExt;
 
 /// MCP server for MachineStream: remote builds, tests, lints and type checks for AI coding
@@ -91,6 +92,10 @@ enum Command {
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
         fresh: bool,
+        /// Run it so many times on exactly the same files, and say how often it failed: for a test
+        /// that may be flaky. It ends with 0 when all of them passed.
+        #[arg(long, value_name = "TIMES", value_parser = clap::value_parser!(u64).range(2..=steady::MOST))]
+        times: Option<u64>,
         /// Do not run the command here when it is not run remotely (exit 75 instead).
         #[arg(long)]
         no_local: bool,
@@ -106,6 +111,9 @@ enum Command {
         /// Run again even if the same command already ran on exactly these files.
         #[arg(long)]
         fresh: bool,
+        /// Run it so many times on exactly the same files, and say how often it failed.
+        #[arg(long, value_name = "TIMES", conflicts_with = "taken", value_parser = clap::value_parser!(u64).range(2..=steady::MOST))]
+        times: Option<u64>,
         /// Say nothing beside the output of a command that ran.
         #[arg(long)]
         quiet: bool,
@@ -461,6 +469,7 @@ fn main() -> anyhow::Result<()> {
                 with,
                 timeout_seconds,
                 fresh,
+                times,
                 no_local,
                 command,
             }) => {
@@ -473,6 +482,7 @@ fn main() -> anyhow::Result<()> {
                         with,
                         timeout_seconds,
                         fresh,
+                        times,
                         no_local,
                     },
                 )
@@ -483,6 +493,7 @@ fn main() -> anyhow::Result<()> {
             }) => routing::cli::status(&key),
             Some(Command::Check {
                 fresh,
+                times,
                 quiet,
                 taken,
                 hold,
@@ -494,6 +505,7 @@ fn main() -> anyhow::Result<()> {
                     routing::cli::check(routing::cli::CheckArgs {
                         command,
                         fresh,
+                        times,
                         quiet,
                         taken,
                         hold,

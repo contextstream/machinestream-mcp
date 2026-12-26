@@ -219,7 +219,26 @@ While it runs, the newest output lines arrive as MCP progress notifications, and
 
 A failed check is a result, not a tool error. So is a check that was not run remotely: it says so, with the reason, and "Run this command locally: ...".
 
-<sub>Arguments: `command` and `cwd` (required), `timeout_seconds`, `commit` and `with` (below), `fresh` (run again even if the same command already ran on exactly these files), `max_output_lines`.</sub>
+<sub>Arguments: `command` and `cwd` (required), `timeout_seconds`, `times`, `commit` and `with` (below), `fresh` (run again even if the same command already ran on exactly these files), `max_output_lines`.</sub>
+
+#### Does a test fail intermittently?
+
+Repeat the smallest command that shows the problem. Each run starts after the previous one finishes.
+
+```sh
+machinestream-mcp run --times 12 -- npm test
+machinestream-mcp check --times 12 'npm test'
+```
+
+An agent can ask `check` for the same thing.
+
+```json
+{ "command": "npm test", "cwd": "/home/me/shop", "times": 12 }
+```
+
+Choose 2 to 50 runs. Each requests a fresh remote check at the usual price. There is no local fallback. You can also name a commit. If the files change, the series stops and excludes the changed run from the counts. A run that already started can still cost credits.
+
+The report gives the number of passes and failures, the tests that failed most often and an excerpt from the first failure. A clean sample can miss a rare failure. The command exits zero only if every requested run passes. Otherwise it returns the first failure's exit code, or 75 for an incomplete sample with no observed failure.
 
 #### On a commit
 
@@ -526,6 +545,7 @@ machinestream-mcp                      # the MCP server on stdin and stdout
 machinestream-mcp setup                # connect your clients, sign in, get ready
 machinestream-mcp status [--json]      # ready or not, price, balance, your last 7 days, recent runs (exit 0 when ready)
 machinestream-mcp run -- cargo test    # run remotely, stream the output, exit with the command's status
+machinestream-mcp run --times 5 -- cargo test     # count passes and failures on the same files
 machinestream-mcp run --commit REF -- cargo test   # on a commit, a branch or a tag, beside your work
 machinestream-mcp bisect cargo test    # find the commit that broke it
 machinestream-mcp check 'cargo test'   # as `run`, but never on this machine

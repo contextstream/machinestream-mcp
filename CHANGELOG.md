@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Use `check` with `times`, or `run` and `check` with `--times`, to repeat a remote check 2 to 50 times on the same files. The report counts failures and names the tests that failed. A partial sample cannot pass.
+
 ## Plugin for 0.7.0
 
 - On macOS and Linux, install the server in Claude Code, Codex or Copilot CLI with three skills for setup, verifying changes and finding a regression. Gemini CLI can install the server as an extension. See the [installation commands](README.md#as-a-plugin).

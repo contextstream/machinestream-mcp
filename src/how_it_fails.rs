@@ -299,6 +299,11 @@ impl Signs {
         }
     }
 
+    /// The names of the tests that failed.
+    pub fn tests(&self) -> impl Iterator<Item = &str> {
+        self.tests.iter().map(String::as_str)
+    }
+
     /// Whether they tell which test failed.
     pub fn name_a_test(&self) -> bool {
         !self.tests.is_empty()

@@ -24,6 +24,7 @@ use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
+use crate::steady;
 
 /// The exit status of a command that was handed back and not run (`--no-local`).
 pub const EXIT_NOT_RUN: i32 = 75;
@@ -140,6 +141,8 @@ pub struct RunArgs {
     pub with: Vec<String>,
     pub timeout_seconds: Option<u64>,
     pub fresh: bool,
+    /// Run it so many times, to see whether it always comes out the same.
+    pub times: Option<u64>,
     pub no_local: bool,
 }
 
@@ -163,9 +166,10 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         },
     };
     let here = |reason: Option<&str>| {
-        if args.no_local || at.is_some() {
+        if args.no_local || args.times.is_some() || at.is_some() {
             let why = match &at {
                 Some(at) => format!("the checkout is not commit {}", at.commit.short()),
+                None if args.times.is_some() => "--times".to_string(),
                 None => "--no-local".to_string(),
             };
             let reason = reason.map(|reason| format!(" ({reason})"));
@@ -206,6 +210,12 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         short_lived: true,
         sessions: true,
     };
+    if let Some(times) = args.times {
+        return match again_and_again(&engine, &spec, options, times).await {
+            Ok(status) => status,
+            Err(reason) => here(Some(&reason)),
+        };
+    }
     let started = Instant::now();
     let result = match run_there(&engine, spec, &options, Voice::Person, None).await {
         Ended::Done { result, .. } => result,
@@ -246,6 +256,53 @@ pub async fn run(root: &Path, args: RunArgs) -> i32 {
         say(next);
     }
     here(result.reason.as_deref())
+}
+
+/// Run a command so many times on the same files, with a line for each run and the report at the
+/// end. The status to end with, or why the service did not run it.
+pub(crate) async fn again_and_again(
+    engine: &Arc<Engine>,
+    spec: &CheckSpec,
+    options: RunOptions,
+    times: u64,
+) -> Result<i32, String> {
+    println!(
+        "Running `{}` {times} times on the same files.\n",
+        status::one_line(&spec.command, 120)
+    );
+    let hears = |line: String| println!("  {line}");
+    let store = RunStore::default();
+    let (stopper, stop) = mcp_client::frames::stop_switch();
+    let asked = asked_to_stop();
+    let runs = steady::run(engine, &store, spec, options, times, &hears, stop);
+    tokio::pin!(runs);
+    let mut status = None;
+    let done = tokio::select! {
+        done = &mut runs => done,
+        with = asked => {
+            status = Some(with);
+            stopper.stop();
+            match tokio::time::timeout(STOP_WAIT, &mut runs).await {
+                Ok(done) => done,
+                Err(_) => return Ok(with),
+            }
+        }
+    };
+    match done {
+        Ok(report) => {
+            println!("\n{}", report.text(None, false));
+            Ok(status.unwrap_or(report.exit_code()))
+        }
+        Err(_) if status.is_some() => Ok(status.unwrap_or(EXIT_NOT_RUN)),
+        Err(result) => {
+            if let Some(next) = &result.next_step {
+                say(next);
+            }
+            Err(result
+                .reason
+                .unwrap_or_else(|| "no reason was given".to_string()))
+        }
+    }
 }
 
 /// How long a stopped run is given to tell the service. On a call's own stream that takes no

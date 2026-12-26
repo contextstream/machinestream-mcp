@@ -424,9 +424,9 @@ pub fn check_output_schema() -> Value {
         "properties": {
             "command": {"type": "string"},
             "cwd": {"type": "string", "description": "Folder inside the repository the command was for; empty for the root."},
-            "ran": {"type": "boolean", "description": "Whether the command ran (remotely, or here when the local fallback is on). False means: run it locally."},
+            "ran": {"type": "boolean", "description": "Whether the command ran (remotely, or here when the local fallback is on). Only use a local fallback when run_locally contains a command."},
             "exit_code": {"anyOf": [{"type": "integer"}, {"type": "null"}], "description": "The command's own exit status."},
-            "passed": {"anyOf": [{"type": "boolean"}, {"type": "null"}], "description": "exit_code is 0. Null when it did not run."},
+            "passed": {"anyOf": [{"type": "boolean"}, {"type": "null"}], "description": "True when the check or all requested repetitions passed. Null for an unrun check or an incomplete sample with no observed failure."},
             "timed_out": {"type": "boolean", "description": "Its timeout_seconds stopped it, so nobody knows how it comes out."},
             "seconds": {"anyOf": [{"type": "number"}, {"type": "null"}], "description": "Seconds the service reports for the check."},
             "wall_seconds": {"anyOf": [{"type": "number"}, {"type": "null"}], "description": "Seconds the whole call took as seen from this machine, with the snapshot and transfer."},
@@ -442,7 +442,7 @@ pub fn check_output_schema() -> Value {
             "with": {"type": "array", "items": {"type": "string"}, "description": "Files of the checkout that went onto that commit, from the repository's top."},
             "reason": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "Why it was not run remotely."},
             "reason_code": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-            "run_locally": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The command to run on this machine when ran is false. Null for a check of a commit: this machine holds other files."},
+            "run_locally": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The command to run on this machine when ran is false. Null for repeated checks and checks on a commit."},
             "withheld": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "reason": {"type": "string"}}}, "description": "Paths left on this machine and not sent."},
             "last_passed": {"anyOf": [{"type": "object", "properties": {
                 "state": {"type": "string", "description": "The id of the kept state it passed on."},
@@ -453,6 +453,7 @@ pub fn check_output_schema() -> Value {
                 "changed_count": {"type": "integer"}
             }}, {"type": "null"}], "description": "For a command that failed: when it last passed in this checkout, and what is different since."},
             "on_last_commit": {"anyOf": [{"type": "object", "properties": {"passed": {"type": "boolean"}, "run_id": {"type": "string"}, "nothing": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "What was not there yet, so that nothing was checked: a new test, for example."}, "otherwise": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "How it failed there, when that was another failure."}}}, {"type": "null"}], "description": "For a command that failed with changes in the checkout: how it came out on the last commit without them. Null when that is not known: `commit: \"HEAD\"` tells it."},
+            "repeated": crate::steady::schema(),
             "billing": {
                 "type": "object",
                 "properties": {

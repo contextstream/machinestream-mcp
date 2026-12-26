@@ -43,6 +43,7 @@ use crate::routing;
 use crate::runlog::RunStore;
 use crate::setup::{self, Login, LoginState};
 use crate::status::{self, Status};
+use crate::steady;
 
 pub const SERVER_NAME: &str = "machinestream";
 pub const SERVER_TITLE: &str = "MachineStream";
@@ -150,6 +151,17 @@ fn structured_result(text: impl Into<String>, structured: Value) -> CallToolResu
     result
 }
 
+/// A local result cannot be compared with the other runs in the sample.
+fn repeat_declined(result: &CheckResult) -> CallToolResult {
+    let mut structured = format::structured_check(result, false);
+    structured["run_locally"] = Value::Null;
+    let status = format::status_line(result);
+    structured_result(
+        format!("{status} No repeat checks ran. Retry remotely."),
+        structured,
+    )
+}
+
 /// A failure of the tool itself (bad arguments, a broken local file), which the caller reads.
 fn tool_error(text: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(text)])
@@ -216,6 +228,7 @@ fn check_tool_definition() -> Tool {
                 "commit": {"type": "string", "maxLength": 250, "description": "Run on exactly the files of this commit (an id, a branch or a tag) instead of the checkout's. The checkout is not touched. Good for another branch, a pull request that was fetched, or a commit without the changes on top of it."},
                 "with": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 500}, "description": "With `commit`: files or folders of the checkout that go onto the commit as they are now, named from the folder the command runs in. To see whether a new test catches the bug, run it on `HEAD` with only the test's file: it has to fail there."},
                 "fresh": {"type": "boolean", "description": "Run again even if the same command already ran on exactly these files (bypasses the result cache)."},
+                "times": {"type": "integer", "minimum": 2, "maximum": steady::MOST, "description": "Run it so many times on exactly the same files, one after another, and say how often it failed and which tests. For a test that may be flaky, and to see whether a repair of one holds. Each run costs what a check does, so make the command as narrow as it goes."},
                 "max_output_lines": {"type": "integer", "minimum": 0, "maximum": 2000, "description": "How many of the last output lines to return. Default: 200 for a failing command, 30 for a passing one. The full output is always saved; read more with `run_output`."}
             },
             "required": ["command"],
@@ -708,6 +721,8 @@ pub struct CheckArguments {
     pub commit: Option<String>,
     pub with: Vec<String>,
     pub fresh: bool,
+    /// Run it so many times, to see whether it always comes out the same.
+    pub times: Option<u64>,
     pub max_output_lines: Option<usize>,
 }
 
@@ -721,6 +736,7 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
             "commit",
             "with",
             "fresh",
+            "times",
             "max_output_lines",
         ],
     )?;
@@ -734,6 +750,7 @@ pub fn parse_check_arguments(args: &JsonObject) -> Result<CheckArguments, String
         commit,
         with,
         fresh: arg_bool(args, "fresh")?.unwrap_or(false),
+        times: arg_integer(args, "times", 2, steady::MOST)?,
         max_output_lines: arg_integer(args, "max_output_lines", 0, 2000)?.map(|n| n as usize),
     })
 }
@@ -1346,6 +1363,9 @@ impl MachineStream {
         };
         let Some(engine) = scope.engine.clone() else {
             let result = check::not_signed_in(&arguments.spec);
+            if arguments.times.is_some() {
+                return repeat_declined(&result);
+            }
             let rendered = format::render_check(&result, arguments.max_output_lines);
             return structured_result(rendered.text, format::structured_check(&result, false));
         };
@@ -1365,6 +1385,12 @@ impl MachineStream {
             short_lived: false,
             sessions: !scope.http,
         };
+        if let Some(times) = arguments.times {
+            let (spec, most) = (&arguments.spec, arguments.max_output_lines);
+            return self
+                .check_again_and_again(&engine, &scope, spec, options, times, most, context)
+                .await;
+        }
         let specs = [arguments.spec];
         let Some(mut results) = self
             .run_with_progress(&engine, &scope.store, &specs, &options, context)
@@ -1381,6 +1407,60 @@ impl MachineStream {
             rendered.text,
             format::structured_check(&result, rendered.truncated),
         )
+    }
+
+    /// `check` with `times`: whether the command always comes out the same.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_again_and_again(
+        &self,
+        engine: &Arc<Engine>,
+        scope: &Scope,
+        spec: &CheckSpec,
+        options: RunOptions,
+        times: u64,
+        max_output_lines: Option<usize>,
+        context: &RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let (events, inbox) = tokio::sync::mpsc::unbounded_channel();
+        let forwarder = context
+            .meta
+            .get_progress_token()
+            .map(|token| tokio::spawn(forward_progress(context.peer.clone(), token, 1, inbox)));
+        let hears = |message: String| {
+            let _ = events.send(CheckEvent::Notice { index: 0, message });
+        };
+        let is_of_the_checkout = options.at.is_none();
+        let stop = mcp_client::frames::Stop::never();
+        let runs = steady::run(engine, &scope.store, spec, options, times, &hears, stop);
+        let done = tokio::select! {
+            done = runs => Some(done),
+            // Dropping them stops the one that is under way.
+            () = context.ct.cancelled() => None,
+        };
+        if let Some(forwarder) = forwarder {
+            forwarder.abort();
+        }
+        match done {
+            None => tool_error("check was cancelled before all of its runs were made."),
+            Some(Err(turned_away)) => repeat_declined(&turned_away),
+            Some(Ok(report)) => {
+                let last = report.runs.last();
+                if let Some(last) = last.filter(|_| is_of_the_checkout && !scope.http) {
+                    ran_there(engine, last, last.wall_seconds);
+                }
+                let mut structured = report.stands_for_it().map_or_else(
+                    || json!({}),
+                    |run| format::structured_check(run, report.truncated(max_output_lines)),
+                );
+                if report.ended.is_some() && report.first_failure().is_none() {
+                    structured["passed"] = Value::Null;
+                    structured["exit_code"] = Value::Null;
+                }
+                structured["repeated"] = report.structured();
+                structured["billing"] = json!(report.billing());
+                structured_result(report.text(max_output_lines, true), structured)
+            }
+        }
     }
 
     async fn tool_check_parallel(

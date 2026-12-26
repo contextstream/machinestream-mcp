@@ -119,6 +119,12 @@ A call reaches the repository the session was started in, and what lies in the f
 
 A tool's result may carry JSON beside its text, and the protocol says that the JSON represents the result. Several clients take that by its word and give their model the JSON alone. What a failing check printed, what changed since it passed and what to do next is in the text. So the text is all there is, unless `MACHINESTREAM_STRUCTURED` asks for the JSON, which is for programs. The tools then name a schema too. Without the JSON they name none, because a client may refuse a result that does not keep to it.
 
+## Repeating a check
+
+The CLI and the MCP tool call the same loop in `steady`. The loop requests 2 to 50 fresh remote runs in sequence. Each attempt uses the normal snapshot and withholding rules. A cached result, a missing tree ID, or a tree different from the first stops the series. The excluded attempt still contributes its reported cost. A refusal before any run returns the service's reason. Local fallback is disabled.
+
+The report keeps each accepted run's ID and status, groups failure names by frequency and shows output from the first failure. The other logs remain available by run ID. The first failure sets the exit status. With only passes, a short sample returns 75 and leaves `passed` and `exit_code` null. The `repeated` field gives the observed counts, the reason a series ended early and the cost. Its `always_the_same` field describes pass or fail across a complete sample and is null for an incomplete one. No result predicts the next run.
+
 ## A check of a commit
 
 The service asks for what it lacks of a tree, and a repository has the trees of all its commits. So a check can run on any of them: the snapshot of step 4 says the commit's tree in place of the checkout's, with nothing on top (`on_commit.rs`). Files that somebody names go on top of it, as the snapshot found them, and so do the generated files of a type check. Those are of the checkout, though: Next.js, for example, writes one that imports every page, and a page that the commit does not have would fail the check there. So one that imports a file of the checkout which the commit lacks stays out.

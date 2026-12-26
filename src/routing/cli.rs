@@ -8,7 +8,7 @@ use super::claude::{self, Done, SettingsFile, State};
 use super::memory::{self, now, Memory, Side};
 use super::{purpose, Keep, Machine, Session, Stays, ENV_SWITCH, PROGRAM};
 use crate::check::{CheckResult, CheckSpec, RunOptions, NOT_STOOD_BY};
-use crate::cli::{run_there, say, Ended, Voice, EXIT_NOT_RUN};
+use crate::cli::{again_and_again, run_there, say, Ended, Voice, EXIT_NOT_RUN};
 use crate::config::{self, Settings};
 use crate::engine::Engine;
 use crate::format;
@@ -20,6 +20,8 @@ use crate::install::called;
 pub struct CheckArgs {
     pub command: String,
     pub fresh: bool,
+    /// Run it so many times, to see whether it always comes out the same.
+    pub times: Option<u64>,
     /// Say nothing beside the output of a command that ran.
     pub quiet: bool,
     /// The line goes on with the command itself when this ends with anything but 0. So end
@@ -190,6 +192,12 @@ async fn run_check(args: &CheckArgs, held: Option<std::fs::File>) -> Came {
         short_lived: true,
         sessions: true,
     };
+    if let Some(times) = args.times {
+        return match again_and_again(&engine, &spec, options, times).await {
+            Ok(status) => Came::To(status),
+            Err(why) => not_run(args, &format!("nothing ran: {why}"), None),
+        };
+    }
     let (result, printed) = match run_there(&engine, spec, &options, voice, held).await {
         Ended::Done { result, printed } => (result, printed),
         Ended::Stopped(status) => return Came::To(status),
