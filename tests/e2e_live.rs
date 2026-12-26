@@ -83,7 +83,19 @@ async fn a_real_check_through_the_stdio_interface() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let project = tiny_crate(dir.path(), marker);
+    let project = tiny_crate(dir.path(), marker).canonicalize().unwrap();
+    let sibling = dir.path().join("other");
+    git(
+        &project,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let sibling = sibling.canonicalize().unwrap();
 
     // A clean environment and a throwaway home, with the toolchain still reachable: the
     // engine reports the local rustc version so the service can match it.
@@ -100,6 +112,8 @@ async fn a_real_check_through_the_stdio_interface() {
             "CARGO_HOME",
             std::env::var_os("CARGO_HOME").unwrap_or_else(|| home.join(".cargo").into()),
         )
+        // This client inspects JSON in addition to the text an agent reads.
+        .env("MACHINESTREAM_STRUCTURED", "on")
         .env("MACHINESTREAM_API_KEY", &key)
         .current_dir(&project)
         .kill_on_drop(true);
@@ -107,7 +121,7 @@ async fn a_real_check_through_the_stdio_interface() {
         command.env("MACHINESTREAM_API_URL", url);
     }
     std::fs::create_dir_all(dir.path().join("home")).unwrap();
-    let mut client = McpClient::start(command).await;
+    let mut client = McpClient::start_as("claude-code", command, json!({})).await;
 
     println!("== tools/list");
     let list = client.request("tools/list", json!({})).await;
@@ -132,7 +146,11 @@ async fn a_real_check_through_the_stdio_interface() {
     println!("== check: cargo check");
     let started = Instant::now();
     let first = client
-        .call_with_progress("check", json!({"command": "cargo check"}), "e2e-1")
+        .call_with_progress(
+            "check",
+            json!({"command": "cargo check", "cwd": project}),
+            "e2e-1",
+        )
         .await;
     println!("    {}", shown(&first, 2));
     println!(
@@ -147,6 +165,7 @@ async fn a_real_check_through_the_stdio_interface() {
         structured["reason"]
     );
     assert_eq!(structured["where"], "remote");
+    assert_eq!(structured["checkout"], project.to_str().unwrap());
     assert_eq!(structured["exit_code"], 0, "{}", text_of(&first));
     assert_eq!(structured["passed"], true);
     assert_eq!(structured["cached"], false, "a new tree cannot be cached");
@@ -155,7 +174,7 @@ async fn a_real_check_through_the_stdio_interface() {
 
     println!("== check: cargo check (exact repeat)");
     let repeat = client
-        .call("check", json!({"command": "cargo check"}))
+        .call("check", json!({"command": "cargo check", "cwd": project}))
         .await;
     println!("    {}", shown(&repeat, 1));
     assert_eq!(
@@ -174,14 +193,18 @@ async fn a_real_check_through_the_stdio_interface() {
         0
     );
 
-    println!("== check: cargo check (after a failing edit, uncommitted)");
-    std::fs::write(project.join("src/lib.rs"), failing_source(marker)).unwrap();
+    // Only the linked worktree fails. A check accidentally sent from the original
+    // folder would return its cached pass.
+    println!("== check: cargo check (a failing edit in another worktree)");
+    std::fs::write(sibling.join("src/lib.rs"), failing_source(marker)).unwrap();
     let failed = client
-        .call("check", json!({"command": "cargo check"}))
+        .call("check", json!({"command": "cargo check", "cwd": sibling}))
         .await;
     println!("    {}", shown(&failed, 8));
     let structured = &failed["structuredContent"];
     assert_eq!(structured["ran"], true, "{}", structured["reason"]);
+    assert_eq!(structured["checkout"], sibling.to_str().unwrap());
+    assert_ne!(structured["tree"], first["structuredContent"]["tree"]);
     assert_eq!(structured["passed"], false);
     assert_ne!(structured["exit_code"], 0);
     assert_ne!(failed["isError"], true, "a failed check is a result");
@@ -203,23 +226,31 @@ async fn a_real_check_through_the_stdio_interface() {
 
     println!("== run_output: grep the saved run");
     let grep = client
-        .call("run_output", json!({"grep": "^error", "max_lines": 5}))
+        .call(
+            "run_output",
+            json!({"run_id": structured["run_id"], "grep": "^error", "max_lines": 5}),
+        )
         .await;
     println!("    {}", shown(&grep, 3));
+    assert_ne!(grep["isError"], true, "{}", text_of(&grep));
+    assert_eq!(
+        grep["structuredContent"]["checkout"],
+        sibling.to_str().unwrap()
+    );
     assert!(grep["structuredContent"]["matches"].as_u64().unwrap() >= 1);
 
-    println!("== check_parallel: cargo check + cargo test (edit reverted)");
-    std::fs::write(project.join("src/lib.rs"), passing_source(marker)).unwrap();
+    println!("== check_parallel: cargo check + cargo test (original checkout)");
     let started = Instant::now();
     let parallel = client
         .call(
             "check_parallel",
-            json!({"checks": [{"command": "cargo check"}, {"command": "cargo test"}]}),
+            json!({"cwd": project, "checks": [{"command": "cargo check"}, {"command": "cargo test"}]}),
         )
         .await;
     println!("    {}", shown(&parallel, 1));
     println!("    (call took {:.1} s)", started.elapsed().as_secs_f64());
     let structured = &parallel["structuredContent"];
+    assert_eq!(structured["checkout"], project.to_str().unwrap());
     let checks = structured["checks"].as_array().unwrap();
     assert_eq!(checks.len(), 2);
     for check in checks {

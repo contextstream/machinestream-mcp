@@ -1008,7 +1008,13 @@ async fn a_plugin_never_writes_its_own_path_to_settings_or_hooks() {
     let file = sandbox
         .home
         .join("machinestream-mcp-plugin-linux-x64-0.7.0");
-    std::fs::copy(env!("CARGO_BIN_EXE_machinestream-mcp"), &file).unwrap();
+    // Give the binary a plugin name without opening it for writing. A concurrent
+    // child can inherit a copy's write descriptor and make the first exec fail
+    // with ETXTBSY. The temporary directory may be on another filesystem.
+    let binary = env!("CARGO_BIN_EXE_machinestream-mcp");
+    if std::fs::hard_link(binary, &file).is_err() {
+        std::fs::copy(binary, &file).unwrap();
+    }
     for args in [
         &["setup", "--yes", "--skip-login"][..],
         &["install", "cursor"],

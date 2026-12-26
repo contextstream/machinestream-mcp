@@ -624,6 +624,12 @@ cargo test          # unit tests, and the server against a fake API and stream o
 npm test            # the install scripts and the launcher
 ```
 
+The optional live test uses a temporary Git repository and a linked worktree. Only the worktree has a failing edit. Use a temporary directory outside any existing checkout so the test cannot inherit its workspace settings. With remote checks enabled and `MACHINESTREAM_API_KEY` set in your environment, run the following command. It spends credits on real checks.
+
+```sh
+MACHINESTREAM_E2E=1 cargo test --test e2e_live -- --ignored
+```
+
 The parts that decide what a check sends and how its result is read (the snapshot, the stream protocol, the tool catalog, sign-in) are the engine crates of the open-source [`contextstream/mcp-server`](https://github.com/contextstream/mcp-server), pinned by tag. [docs/design.md](docs/design.md) explains the split. See also [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
